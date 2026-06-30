@@ -1,0 +1,8 @@
+task_id: acme__widgets-102
+repo_url: https://github.com/acme/widgets
+base_commit: 89abcdef0123456789abcdef0123456789abcdef
+issue_text: normalize() off-by-one on the last bucket boundary.
+verifier:
+  checks:
+  - python -m pytest -rA 'tests/test_norm.py::test_boundary' 'tests/test_norm.py::test_basic'
+sandbox: docker

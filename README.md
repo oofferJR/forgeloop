@@ -1,0 +1,336 @@
+# ForgeLoop
+
+An **execution-grounded self-improvement loop** for coding agents.
+
+The thesis (not negotiable): the judge is never a model asking *"does this look good?"* — the
+judge is **reality**: compilers, tests, linters. An agent proposes a patch, the verifier runs
+real tools against it in a disposable workspace, and *every* trajectory — passing and failing —
+is stored as training data.
+
+```
+Task (repo + issue + verifier commands)
+   -> Sandbox: clone into disposable workspace
+   -> Agent: propose a patch
+   -> Verifier: run real tools (the judge)
+   -> on fail: feed errors back, retry  (repair loop)
+   -> store trajectory  ->  build SFT / DPO / repair datasets
+```
+
+## Status — all four batches DONE (proven end-to-end on real hardware)
+
+What works **today**, fully offline (no Docker, no API key, no network):
+
+**Batch 1 — core loop**
+
+- `Task` / `Trajectory` schemas (Pydantic), loaded from YAML
+- `LocalSandbox` — disposable git workspace, clean reset between attempts
+- Path-safety layer — `allowed_paths` / `forbidden_paths`, traversal + workspace-escape blocked
+- `CommandVerifier` — runs `setup` + `checks`, captures stdout/stderr/exit, classifies failure
+- Multi-attempt repair loop (failed patch + tool output fed into the next attempt)
+- Trajectory storage + **dataset export** (SFT / DPO / repair JSONL) from real runs
+- Two runnable example tasks that go **fail -> pass** against real toolchains:
+  - `examples/tasks/python_empty_input.yaml` — verified with `python`
+  - `examples/tasks/rust_empty_parser.yaml` — verified with `cargo test`
+
+**Batch 2 — providers, isolation, task sources** (all DONE)
+
+- `DockerSandbox` — real isolation boundary; verifier runs inside a container, `--network none` by default
+- Providers: `MockProvider` (scripted, offline), `AnthropicProvider` (real boss, optional),
+  and `OpenAICompatibleProvider` (local worker fleet — vLLM/Ollama/llama.cpp, optional)
+- Registry-driven role wiring via `configs/models.yaml` (`build_providers`), with deterministic retry
+- **Synthetic bug-injection generator** (`forgeloop generate`) — mutate a passing repo into verified fail→pass tasks
+- **Task ingestion** (`forgeloop ingest`) — SWE-bench instances (offline) and live GitHub issues
+
+**Batch 3 — agents, memory, routing** (all DONE)
+
+- **Repo memory** — symbol index (tree-sitter, or a stdlib `ast`/regex fallback), lexical retrieval, structured lessons store
+- **Distinct agents + state machine** (`forgeloop run --stateful`) — planner / navigator / debugger / reviewer around the coder: PLAN→LOCALIZE→PATCH→VERIFY→DEBUG→REVIEW
+- **Model router** (`forgeloop run --route`) — cheap specialist ↔ boss escalation; never returns a key absent from the config
+
+**Batch 4 — training & the closed loop** (all DONE, proven on a real GPU)
+
+- **Dataset formatter** (`forgeloop format-data`) — harvested SFT/DPO/repair JSONL → chat-format training files
+- **LoRA / QLoRA trainer** (`forgeloop train`) — fp16 LoRA (or 4-bit QLoRA on CUDA); default base Qwen2.5-Coder-0.5B
+- **HF-local provider** (`provider: hf`) — load a trained adapter back in as a worker, closing the loop
+- **Model registry + A/B eval gate** (`forgeloop eval`) — promote a challenger only if it beats the incumbent on held-out tasks
+- **Continuous loop** (`forgeloop loop`) — generate → solve → harvest → (train → eval → promote) → repeat
+
+> **LocalSandbox is NOT a security boundary.** It runs commands on the host (no fs/network
+> isolation). Fine for trusted, self-generated tasks. Untrusted repos need `DockerSandbox`
+> (see below). The framework prints a warning whenever LocalSandbox is used.
+
+### DockerSandbox — the isolation boundary
+
+`DockerSandbox` is the drop-in isolated sandbox: it prepares the git workspace on the host
+(reusing host git for reset/patch/diff, exactly like LocalSandbox) and runs all verifier
+`setup` + `checks` **inside a Docker container** with the workspace bind-mounted at `/workspace`
+and, by default, `--network none`. Use it for untrusted or real-world repos.
+
+```yaml
+# task.yaml
+sandbox: docker
+verifier:
+  image: python:3.12-slim   # optional; defaults per language (python/rust), else debian:stable-slim
+  network: false            # default — container has no network; set true to allow it
+  checks:
+    - python test_parser.py
+```
+
+Requires Docker (`docker --version` must work). If Docker is absent, `forgeloop run` fails with a
+clear "install Docker Desktop" error rather than silently running on the host. Verifier images
+live in `docker/` (`python.Dockerfile`, `rust.Dockerfile`); see `docker/README.md`. `LocalSandbox`
+is **not** an isolation boundary — `DockerSandbox` is.
+
+### E2BSandbox — Firecracker microVM isolation (untrusted repos)
+
+For genuinely untrusted, real-world repos, `E2BSandbox` runs verifier `setup` + `checks` inside an
+**E2B Firecracker microVM** — a guest with its *own kernel*, so a kernel-level escape that would
+defeat Docker (shared host kernel) only burns a throwaway VM. It prepares the git workspace on the
+host (reusing host git for reset/patch/diff, exactly like Docker/Local) and syncs the working tree
+into the guest before each check; `--network`-equivalent access stays off unless `verifier.network:
+true`. (Modal/gVisor are alternative microVM backends; E2B is the one wired up.)
+
+```yaml
+# task.yaml
+sandbox: e2b
+verifier:
+  e2b_template: my-python-template   # optional; an E2B template id/alias (see below)
+```
+
+Requires the e2b SDK (`pip install e2b-code-interpreter` or `pip install e2b`) and the `E2B_API_KEY`
+env var. If either is missing, `forgeloop run` fails with a clear error rather than silently running
+on the host — use `sandbox: docker` or `sandbox: local` if you don't have E2B.
+
+The guest boots from an **E2B template** — a prebuilt E2B sandbox identified by an E2B template
+id/alias, which is **not** the same as a Docker image. (`verifier.image`, the Docker image used by
+`DockerSandbox` and set by the SWE-Gym/R2E-Gym ingest, is *not* used to boot the microVM.) Resolution
+order: `verifier.e2b_template` → the `E2B_TEMPLATE` env var → E2B's stock `base` template. For a repo
+whose tests need specific deps, [build a matching E2B template](https://e2b.dev/docs) and pin it via
+`verifier.e2b_template`.
+
+Once `E2B_API_KEY` is set, prove the live path in one command with the bundled smoke — it boots a
+real microVM, runs a command inside the guest, asserts the output, and always tears the VM down
+(with no key set it exits non-zero with a clear instruction instead of hanging):
+
+```bash
+python scripts/e2b_smoke.py
+```
+
+`examples/tasks/python_e2b.yaml` is a ready `sandbox: e2b` sample task (the empty-input fix, scripted
+fail→pass) that runs its check inside a real microVM once the key is set:
+
+```bash
+python -m forgeloop.cli run examples/tasks/python_e2b.yaml
+```
+
+## Quickstart
+
+```bash
+cd forgeloop
+python -m venv .venv && . .venv/Scripts/activate   # Windows; use .venv/bin/activate on *nix
+pip install -e .
+
+# offline demo — proves the whole loop in Python (fail -> pass):
+forgeloop run examples/tasks/python_empty_input.yaml
+
+# same loop, Rust toolchain as the judge:
+forgeloop run examples/tasks/rust_empty_parser.yaml
+```
+
+Outputs land in `runs/<task_id>/<timestamp>/` (trajectory.json + report.json) and append rows to
+`dataset/{sft,dpo,repair}.jsonl`.
+
+## Real models — boss (Anthropic) + local worker fleet
+
+Tasks without a `mock:` block resolve each role through `configs/models.yaml`. Supported
+providers: `mock`, `anthropic`, and `openai`/`local`/`vllm`/`ollama` (all OpenAI-compatible).
+
+```bash
+# real boss model (needs ANTHROPIC_API_KEY + pip install anthropic):
+forgeloop run examples/tasks/python_live_wired.yaml --models configs/models.yaml
+
+# prove the registry-driven path end to end, fully offline (no network, no API key):
+forgeloop run examples/tasks/python_live_wired.yaml --models configs/models.test.yaml
+```
+
+**Local worker (vLLM / Ollama / llama.cpp / LM Studio)** — point a model key at any
+OpenAI-compatible server. The provider POSTs `{base_url}/chat/completions` and uses `requests`
+if installed, else stdlib `urllib` (no extra dependency required). Network calls retry on
+transient errors (connection/timeout/429/5xx) with deterministic backoff.
+
+```yaml
+# configs/models.yaml
+models:
+  coder:
+    provider: local
+    model: qwen2.5-coder-7b
+    base_url: http://localhost:8000/v1
+    api_key_env: OPENAI_API_KEY   # local servers usually ignore the key
+    max_tokens: 4096
+    temperature: 0.0
+    price_in: 0.0                 # optional $/million-token for cost tracking
+    price_out: 0.0
+```
+
+## Generate — synthetic bug-injection tasks
+
+Mint tasks by *breaking* a repo that already passes. Point `generate` at a passing source
+repo plus its verifier `--checks`; it confirms the clean repo passes, then applies small
+mutations (e.g. remove an empty-input guard, flip a comparison, raise instead of return).
+Each mutation that actually makes the checks **fail** is emitted as a self-contained task
+whose fix is the original code — a guaranteed fail→pass trajectory. Mutations that don't
+break anything (or break the harness) are skipped.
+
+```bash
+forgeloop generate --repo path/to/passing_repo --language python \
+    --checks "python -m pytest -rA test_parser.py" --out examples/tasks/generated/ --n 5
+```
+
+## Ingestion — tasks from the real world
+
+Beyond synthetic bug-injection (`generate`), forgeloop can mint tasks from real sources.
+
+**SWE-bench instances (offline).** Map a SWE-bench JSON array or JSONL file of instances
+into task YAMLs. Each instance's `FAIL_TO_PASS` + `PASS_TO_PASS` node ids become a
+best-effort `python -m pytest <ids...>` check; `repo`/`base_commit`/`problem_statement`
+map to `repo_url`/`base_commit`/`issue_text`. These are untrusted real repos, so the
+emitted tasks default to `sandbox: docker`.
+
+```bash
+forgeloop ingest --swebench tests/fixtures/swebench_sample.json --out examples/tasks/ingested/
+```
+
+**Executable corpora — SWE-Gym / R2E-Gym / SWE-smith.** Ingest large public sets of real,
+runnable SWE-bench-shaped tasks. They reuse the swebench mapper, and — unlike plain swebench
+ingest — when a row ships a per-instance docker image (under `image` / `docker_image` /
+`image_name` / `environment`) it is set on `verifier.image` so the docker sandbox runs the
+repo's tests in the environment built to pass them. The offline path reads a local JSON/JSONL
+file (no deps); the hub path lazily uses the optional `datasets` package and the network.
+
+```bash
+# offline: a local JSON/JSONL dump (no extra deps, no network)
+forgeloop ingest --swegym tests/fixtures/swegym_sample.json --source r2e-gym \
+    --out examples/tasks/ingested/
+
+# hub: pull from a registry key (needs: pip install datasets, + network)
+forgeloop ingest --swegym r2e-gym --split train --limit 50 --out examples/tasks/ingested/
+```
+
+Registry keys: `swegym`, `swegym-lite`, `r2e-gym`, `swe-smith`. The mapped HF dataset ids are
+a best-effort convenience — confirm the exact id on the hub, or pass a full name via
+`--hf-dataset`.
+
+**GitHub issues (live, gated).** Build a task from a live issue. Uses the `gh` CLI when
+it is on PATH, else the GitHub REST API over stdlib `urllib` (honors `GITHUB_TOKEN`). The
+`base_commit` is resolved to the default branch's HEAD. Issues carry no test directives,
+so pass `--checks` (repeatable) or wire them into the emitted YAML afterward.
+
+```bash
+forgeloop ingest --github psf/requests --issue 1234 \
+    --checks "python -m pytest tests/test_x.py" --out examples/tasks/req-1234.yaml
+```
+
+If neither `gh` nor network is available, the command fails with a clear error. Neither
+`gh` nor `requests` is a hard dependency — the REST fallback is pure standard library.
+
+## Training & the self-improving loop — on your own GPU
+
+The loop harvests verified trajectories; this turns them into a specialist and feeds it back in.
+
+```bash
+# 1. format harvested trajectories into training files
+forgeloop format-data                       # -> dataset/train/{sft_chat,dpo_pairs}.jsonl
+
+# 2. train a LoRA specialist (QLoRA 4-bit on CUDA, fp16 LoRA otherwise; default Qwen2.5-Coder-0.5B)
+forgeloop train --config configs/training.yaml --dry-run   # validate config + data, no torch
+forgeloop train --config configs/training.yaml             # the real run -> models/forgeloop-sft-lora
+
+# 3. use the trained adapter as a worker (provider: hf in configs/models.hf.yaml)
+forgeloop run <task>.yaml --models configs/models.hf.yaml
+
+# 4. A/B-gate the challenger vs the base before promoting
+forgeloop eval --tasks <held_out>.yaml --models configs/models.yaml --challenger configs/models.hf.yaml
+
+# the whole flywheel in one command (generate -> solve -> harvest [-> train -> gate -> promote]):
+forgeloop loop --repo path/to/passing_repo --checks "python test_parser.py" \
+    --out runs/genetic --models configs/models.anthropic.yaml --no-mock --iterations 3
+```
+
+**Windows / local-model note.** On some Windows torch builds, `torch` must be imported before
+pydantic or its native DLLs collide (segfault). Run any command that loads a local model
+(`provider: hf`) or trains **through the ML shim**, which imports torch first:
+
+```bash
+.venv/Scripts/python.exe scripts/forgeloop_ml.py run <task> --models configs/models.hf.yaml
+```
+
+Full GPU walkthrough (CUDA torch + the real Qwen run on a 6 GB card): **`docs/TRAIN_ON_GPU.md`**.
+
+### Trained verifier + best-of-N
+
+Every stored trajectory already labels each attempt with its REAL verdict, so an outcome reward
+model (ORM) that predicts `P(verifier passes)` for a candidate patch trains on free data. Use it
+to pick the best of N sampled patches — log-linear reliability gains, no RL.
+
+```bash
+# 1. harvest: just run tasks (every run writes runs/<task>/<ts>/trajectory.json)
+forgeloop run <task>.yaml                       # ... repeat / use `forgeloop loop` to build a corpus
+
+# 2. train the ORM on the harvested verdicts (off by default; opt-in command)
+forgeloop train-verifier --config configs/training.yaml --dry-run   # build+count the dataset, no torch
+forgeloop train-verifier --config configs/training.yaml             # -> models/forgeloop-verifier
+
+# 3. best-of-N at run time. Default ranker executes the real verifier on each candidate:
+forgeloop run <task>.yaml --best-of-n 4
+# ...or rank cheaply with the trained ORM (no execution during ranking), then verify the winner:
+forgeloop run <task>.yaml --best-of-n 4 --verifier models/forgeloop-verifier
+```
+
+Best-of-N needs a sampling provider (temperature > 0) for the N candidates to differ. With
+`--best-of-n 1` (the default) nothing changes — the existing single-shot path runs verbatim.
+**Proven:** a 0.5B trained on harvested data solved `python_live_wired` as the coder — attempt 1, verified.
+
+## Roadmap
+
+Batches 1–4 are **done and proven end-to-end**. Next:
+
+- **DPO training** — train on the exported preference pairs (`dpo_pairs.jsonl`), not just SFT.
+- **RL** — reward = verifier outcome (tests/lint/typecheck/minimal-diff), once the verifier is trusted.
+- **Scale** — parallel task solving, repo-clone caching, larger bases on better hardware.
+
+See the design doc this was built from for the full ten-phase plan.
+
+## File tree
+
+```
+forgeloop/
+├── README.md
+├── pyproject.toml
+├── configs/
+│   ├── models.yaml            # role -> provider/model registry (live)
+│   └── models.test.yaml       # offline registry config (mock providers)
+├── docker/                    # verifier images for DockerSandbox
+│   ├── python.Dockerfile
+│   ├── rust.Dockerfile
+│   └── README.md
+├── examples/tasks/            # runnable example + generated/ingested tasks
+├── forgeloop/
+│   ├── cli.py                 # run | train | format-data | loop | eval | generate | ingest
+│   ├── loop.py                # run_task — the core fail→pass repair loop (+ optional router)
+│   ├── orchestrator.py        # run_task_stateful — PLAN→…→REVIEW state machine
+│   ├── router.py              # model router (specialist ↔ boss escalation)
+│   ├── continuous.py          # the continuous self-improvement loop
+│   ├── schemas/               # task.py, trajectory.py (Pydantic)
+│   ├── runtime/               # sandbox, docker_sandbox, git_ops, command_runner, patch_apply
+│   ├── providers/             # base, mock, anthropic, openai_compatible, hf_local, registry, retry
+│   ├── agents/                # coder, planner, navigator, debugger, reviewer, context, prompts
+│   ├── memory/                # repo_index, retrieval, lessons
+│   ├── verifiers/             # command_verifier (the judge)
+│   ├── generators/            # generator.py, mutations.py (bug injection)
+│   ├── ingest/                # swebench.py, github.py
+│   ├── training/              # format, train_lora, model_registry, eval_gate
+│   └── storage/               # store.py (trajectory + dataset export)
+├── scripts/                   # forgeloop_ml.py (torch-first shim), setup_gpu_training.ps1
+├── docs/                      # TRAIN_ON_GPU.md
+└── tests/                     # standalone: python tests/test_*.py  (12 files)
+```

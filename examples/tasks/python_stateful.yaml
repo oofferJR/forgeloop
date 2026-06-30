@@ -1,0 +1,34 @@
+task_id: python-stateful
+repo_url: ./examples/sample_repo_python   # resolved from the CWD (run from project root)
+base_commit: HEAD
+language: python
+task_type: bug_fix
+
+issue_text: |
+  parse() raises ValueError on empty input. It should return None for empty input
+  instead of crashing, while still returning the leading integer otherwise.
+  Do not weaken the existing checks.
+
+allowed_paths:
+  - parser.py
+forbidden_paths:
+  - test_parser.py
+
+verifier:
+  checks:
+    - python test_parser.py
+
+# Roles resolve through a models config (NOT a `mock:` block), so this exercises the real
+# registry path. Run with: --models configs/models.stateful_test.yaml --stateful
+agents:
+  planner: planner_mock
+  coder: coder_mock
+  debugger: debugger_mock
+  reviewer: reviewer_mock
+
+limits:
+  max_attempts: 3
+  timeout_seconds: 120
+  max_cost_usd: 0.0
+
+sandbox: local

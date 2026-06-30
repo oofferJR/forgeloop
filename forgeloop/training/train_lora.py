@@ -1,0 +1,386 @@
+"""LoRA / QLoRA trainer for ForgeLoop specialist models.
+
+Trains a small base model on the formatted SFT data via PEFT LoRA. On CUDA it uses 4-bit QLoRA
+(bitsandbytes) so a ~0.5B model fits a 6 GB GPU; on CPU it falls back to plain LoRA (only viable
+for a tiny smoke model). All heavy deps (torch/transformers/peft/trl/datasets/bitsandbytes) are
+imported LAZILY inside train(), so the package — and `--dry-run` — work with none of them present.
+
+Modes:
+  dry_run() : validate config + data, print the plan, import NOTHING heavy.   (CI-safe)
+  train(smoke=True) : tiny-random model, 2 steps, CPU — proves the training loop end to end.
+  train()   : real run; defaults to Qwen/Qwen2.5-Coder-0.5B-Instruct (QLoRA on CUDA).
+
+NOTE: trl's trainer API shifts between versions; train() tries the modern SFTConfig API and falls
+back to the legacy TrainingArguments path. Run the smoke once on your machine to confirm the exact
+kwargs for your installed trl before a long real run.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+_SMOKE_MODEL = "hf-internal-testing/tiny-random-LlamaForCausalLM"
+
+
+@dataclass
+class TrainConfig:
+    base_model: str = "Qwen/Qwen2.5-Coder-0.5B-Instruct"
+    sft_file: str = "dataset/train/sft_chat.jsonl"
+    out_dir: str = "models/forgeloop-sft-lora"
+    dpo_file: str = "dataset/train/dpo_pairs.jsonl"
+    dpo_out_dir: str = "models/forgeloop-dpo-lora"
+    beta: float = 0.1  # DPO KL-regularization strength
+    grpo_out_dir: str = "models/forgeloop-grpo-lora"
+    num_generations: int = 4  # GRPO: completions sampled per prompt
+    epochs: float = 1.0
+    max_steps: int = -1
+    lr: float = 2e-4
+    batch_size: int = 1
+    grad_accum: int = 8
+    max_seq_len: int = 1024
+    lora_r: int = 16
+    lora_alpha: int = 32
+    lora_dropout: float = 0.05
+    use_qlora: bool = True  # 4-bit on CUDA; ignored on CPU / smoke
+    # vLLM-backed generation for GRPO (trl's first-class vLLM integration). OFF by default; needs
+    # Linux + `pip install vllm`. Unused on the Windows/CPU smoke path. See train_grpo.train_grpo.
+    use_vllm: bool = False
+    vllm_mode: str = "colocate"
+    vllm_gpu_memory_utilization: float = 0.3
+    seed: int = 0
+
+    @classmethod
+    def from_yaml(cls, path) -> "TrainConfig":
+        import yaml
+
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        data = data.get("training", data)
+        known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**known)
+
+
+def _validate_data(sft_file) -> int:
+    p = Path(sft_file)
+    if not p.exists():
+        raise FileNotFoundError(
+            f"SFT file not found: {p}. Format your harvested data first: "
+            "python -c \"from forgeloop.training.format import build_sft; build_sft()\""
+        )
+    n = 0
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        if "messages" not in obj:
+            raise ValueError(f"{p}: each SFT row must contain a 'messages' list")
+        n += 1
+    if n == 0:
+        raise ValueError(f"SFT file {p} has no rows")
+    return n
+
+
+def dry_run(cfg: TrainConfig) -> dict:
+    """Validate config + data and return the training plan. Imports nothing heavy."""
+    n = _validate_data(cfg.sft_file)
+    return {
+        "mode": "dry-run",
+        "base_model": cfg.base_model,
+        "sft_file": str(cfg.sft_file),
+        "sft_rows": n,
+        "lora": {"r": cfg.lora_r, "alpha": cfg.lora_alpha, "dropout": cfg.lora_dropout},
+        "qlora_4bit_on_cuda": cfg.use_qlora,
+        "effective_batch": cfg.batch_size * cfg.grad_accum,
+        "out_dir": cfg.out_dir,
+    }
+
+
+def _cuda_available() -> bool:
+    try:
+        import torch
+
+        return bool(torch.cuda.is_available())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _bind_dtensor() -> None:
+    """Best-effort: ensure `torch.distributed.tensor` is bound as an attribute of
+    `torch.distributed` before peft touches it.
+
+    peft >=0.17 gates on `_torch_supports_dtensor = torch.__version__ >= 2.5.0` (version only) and
+    then, inside get_peft_model, accesses `torch.distributed.tensor.DTensor` as an *attribute*. On
+    torch 2.5.x a bare `import torch` does NOT auto-bind the `torch.distributed.tensor` submodule,
+    so that attribute access raises `AttributeError: module 'torch.distributed' has no attribute
+    'tensor'`. Importing the submodule once binds it onto the parent and the check succeeds. Wrapped
+    so it is a no-op on builds without the submodule (peft's version gate handles those). Mirrors the
+    FSDPModule shim in train_dpo — additive version-drift compatibility, no behavior change."""
+    try:  # pragma: no cover - environment-dependent
+        import torch.distributed.tensor  # noqa: F401  (import for its binding side effect)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _render(messages, tok) -> str:
+    """Render a chat into a single training string. Use the model's chat template when it has
+    one (real models like Qwen); otherwise a simple role-tagged concat (tiny smoke models)."""
+    if getattr(tok, "chat_template", None):
+        return tok.apply_chat_template(messages, tokenize=False)
+    eos = tok.eos_token or ""
+    return "\n".join(f"<|{m['role']}|>\n{m['content']}" for m in messages) + eos
+
+
+def train(cfg: TrainConfig, smoke: bool = False, log=print) -> str:
+    """Run training. Returns the output dir. Raises a clear error if deps are missing."""
+    try:
+        import torch
+        from datasets import load_dataset
+        from peft import LoraConfig, get_peft_model
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+    except ImportError as exc:
+        raise RuntimeError(
+            "training needs: pip install torch transformers peft trl datasets "
+            "(+ bitsandbytes for 4-bit QLoRA on CUDA). Missing: " + str(exc)
+        ) from exc
+
+    _validate_data(cfg.sft_file)
+    base_model = _SMOKE_MODEL if smoke else cfg.base_model
+    cuda = _cuda_available()
+    use_qlora = cfg.use_qlora and cuda and not smoke
+    if use_qlora:
+        try:
+            import bitsandbytes  # noqa: F401
+        except ImportError:
+            log("  bitsandbytes not installed -> plain fp16 LoRA (fine for a <=1B model on a 6GB GPU)")
+            use_qlora = False
+    log(f"  base_model={base_model}  cuda={cuda}  qlora_4bit={use_qlora}")
+
+    quant = None
+    model_dtype = None
+    if use_qlora:
+        from transformers import BitsAndBytesConfig
+
+        quant = BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True,
+        )
+    elif cuda:
+        model_dtype = torch.float16  # fp16 weights on GPU keep a 0.5B model well within 6GB
+
+    tok = AutoTokenizer.from_pretrained(base_model)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    model = AutoModelForCausalLM.from_pretrained(
+        base_model, quantization_config=quant, torch_dtype=model_dtype,
+        device_map="auto" if cuda else None,
+    )
+    _bind_dtensor()  # peft 0.19 reads torch.distributed.tensor.DTensor as an attribute (torch 2.5)
+    model = get_peft_model(model, LoraConfig(
+        r=cfg.lora_r, lora_alpha=cfg.lora_alpha, lora_dropout=cfg.lora_dropout,
+        task_type="CAUSAL_LM",
+        target_modules=None if smoke else ["q_proj", "k_proj", "v_proj", "o_proj"],
+    ))
+
+    ds = load_dataset("json", data_files=str(cfg.sft_file), split="train")
+    if smoke:
+        ds = ds.select(range(min(4, len(ds))))
+    ds = ds.map(lambda ex: {"text": _render(ex["messages"], tok)},
+                remove_columns=[c for c in ds.column_names if c != "text"])
+
+    out_dir = cfg.out_dir + ("-smoke" if smoke else "")
+    _run_sft_trainer(model, tok, ds, cfg, out_dir, smoke, log)
+    log(f"  saved adapter to {out_dir}")
+    return out_dir
+
+
+def _supported(fn, kwargs: dict) -> dict:
+    """Filter kwargs to those `fn` actually accepts (so we survive trl/transformers API drift:
+    e.g. max_seq_length->max_length on SFTConfig, tokenizer->processing_class on SFTTrainer)."""
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    if any(p.kind == p.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def _run_sft_trainer(model, tok, ds, cfg: TrainConfig, out_dir: str, smoke: bool, log) -> None:
+    """Construct + run trl's SFTTrainer, passing only the kwargs each class accepts so the same
+    code works across trl/transformers versions."""
+    from trl import SFTConfig, SFTTrainer
+
+    config_kwargs = dict(
+        output_dir=out_dir,
+        per_device_train_batch_size=cfg.batch_size,
+        gradient_accumulation_steps=cfg.grad_accum,
+        learning_rate=cfg.lr,
+        num_train_epochs=cfg.epochs,
+        max_steps=2 if smoke else cfg.max_steps,
+        logging_steps=1,
+        save_strategy="no" if smoke else "epoch",
+        report_to=[],
+        seed=cfg.seed,
+        # CPU vs GPU precision: transformers won't infer CPU training — be explicit.
+        use_cpu=not _cuda_available(),
+        no_cuda=not _cuda_available(),  # older transformers name
+        bf16=False,
+        fp16=_cuda_available() and not smoke,
+        dataset_text_field="text",
+        # the sequence-length kwarg was renamed across trl versions; offer both names and let
+        # _supported keep whichever this trl actually defines.
+        max_length=cfg.max_seq_len,
+        max_seq_length=cfg.max_seq_len,
+    )
+    args = SFTConfig(**_supported(SFTConfig.__init__, config_kwargs))
+
+    trainer = SFTTrainer(**_supported(SFTTrainer.__init__, dict(
+        model=model, args=args, train_dataset=ds,
+        processing_class=tok, tokenizer=tok,  # one of these survives per version
+    )))
+    trainer.train()
+    trainer.save_model(out_dir)
+    tok.save_pretrained(out_dir)
+
+
+# --- DPO (preference) training on chosen/rejected pairs ------------------------------------
+
+
+def _validate_dpo_data(dpo_file) -> int:
+    p = Path(dpo_file)
+    if not p.exists():
+        raise FileNotFoundError(
+            f"DPO file not found: {p}. Format your harvested data first: "
+            "python -c \"from forgeloop.training.format import build_dpo; build_dpo()\""
+        )
+    n = 0
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        for key in ("prompt", "chosen", "rejected"):
+            if key not in obj:
+                raise ValueError(f"{p}: each DPO row must contain '{key}'")
+        n += 1
+    if n == 0:
+        raise ValueError(f"DPO file {p} has no rows")
+    return n
+
+
+def dpo_dry_run(cfg: TrainConfig) -> dict:
+    """Validate the preference data + config and return the plan. Imports nothing heavy."""
+    n = _validate_dpo_data(cfg.dpo_file)
+    return {
+        "mode": "dpo-dry-run",
+        "base_model": cfg.base_model,
+        "dpo_file": str(cfg.dpo_file),
+        "dpo_pairs": n,
+        "beta": cfg.beta,
+        "lora": {"r": cfg.lora_r, "alpha": cfg.lora_alpha, "dropout": cfg.lora_dropout},
+        "qlora_4bit_on_cuda": cfg.use_qlora,
+        "out_dir": cfg.dpo_out_dir,
+    }
+
+
+def train_dpo(cfg: TrainConfig, smoke: bool = False, log=print) -> str:
+    """DPO-train a LoRA on (prompt, chosen, rejected) pairs. Returns the output dir."""
+    try:
+        import torch
+        from datasets import load_dataset
+        from peft import LoraConfig, get_peft_model
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        # trl >=1.x imports torch.distributed.fsdp.FSDPModule (added in torch 2.6). On older
+        # torch the import fails even for single-device DPO, which never uses FSDP. Shim the
+        # missing symbol so the import succeeds; the dummy is never instantiated without FSDP.
+        import torch.distributed.fsdp as _fsdp
+
+        if not hasattr(_fsdp, "FSDPModule"):
+            class _FSDPModuleShim:  # noqa: N801 - stand-in for a symbol we don't use
+                pass
+
+            _fsdp.FSDPModule = _FSDPModuleShim
+        from trl import DPOConfig, DPOTrainer
+    except ImportError as exc:
+        raise RuntimeError(
+            "DPO training needs: pip install torch transformers peft trl datasets "
+            "(+ bitsandbytes for 4-bit QLoRA on CUDA). Missing: " + str(exc)
+        ) from exc
+
+    _validate_dpo_data(cfg.dpo_file)
+    base_model = _SMOKE_MODEL if smoke else cfg.base_model
+    cuda = _cuda_available()
+    use_qlora = cfg.use_qlora and cuda and not smoke
+    if use_qlora:
+        try:
+            import bitsandbytes  # noqa: F401
+        except ImportError:
+            log("  bitsandbytes not installed -> plain fp16 LoRA")
+            use_qlora = False
+    log(f"  [DPO] base_model={base_model} cuda={cuda} qlora_4bit={use_qlora} beta={cfg.beta}")
+
+    quant = None
+    model_dtype = None
+    if use_qlora:
+        from transformers import BitsAndBytesConfig
+
+        quant = BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True,
+        )
+    elif cuda:
+        model_dtype = torch.float16
+
+    tok = AutoTokenizer.from_pretrained(base_model)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    model = AutoModelForCausalLM.from_pretrained(
+        base_model, quantization_config=quant, torch_dtype=model_dtype,
+        device_map="auto" if cuda else None,
+    )
+    _bind_dtensor()  # peft 0.19 reads torch.distributed.tensor.DTensor as an attribute (torch 2.5)
+    model = get_peft_model(model, LoraConfig(
+        r=cfg.lora_r, lora_alpha=cfg.lora_alpha, lora_dropout=cfg.lora_dropout,
+        task_type="CAUSAL_LM",
+        target_modules=None if smoke else ["q_proj", "k_proj", "v_proj", "o_proj"],
+    ))
+
+    ds = load_dataset("json", data_files=str(cfg.dpo_file), split="train")
+    if smoke:
+        ds = ds.select(range(min(4, len(ds))))
+
+    out_dir = cfg.dpo_out_dir + ("-smoke" if smoke else "")
+    config_kwargs = dict(
+        output_dir=out_dir,
+        per_device_train_batch_size=cfg.batch_size,
+        gradient_accumulation_steps=cfg.grad_accum,
+        learning_rate=cfg.lr,
+        num_train_epochs=cfg.epochs,
+        max_steps=2 if smoke else cfg.max_steps,
+        logging_steps=1,
+        save_strategy="no" if smoke else "epoch",
+        report_to=[],
+        seed=cfg.seed,
+        use_cpu=not cuda,
+        no_cuda=not cuda,
+        bf16=False,
+        fp16=cuda and not smoke,
+        beta=cfg.beta,
+        max_length=cfg.max_seq_len,
+        max_prompt_length=cfg.max_seq_len // 2,
+    )
+    args = DPOConfig(**_supported(DPOConfig.__init__, config_kwargs))
+    # ref_model=None: with a PEFT model, trl uses the base (adapters disabled) as the reference.
+    trainer = DPOTrainer(**_supported(DPOTrainer.__init__, dict(
+        model=model, ref_model=None, args=args, train_dataset=ds,
+        processing_class=tok, tokenizer=tok,
+    )))
+    trainer.train()
+    trainer.save_model(out_dir)
+    tok.save_pretrained(out_dir)
+    log(f"  [DPO] saved adapter to {out_dir}")
+    return out_dir

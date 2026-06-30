@@ -1,0 +1,20 @@
+[
+  {
+    "instance_id": "acme__widgets-101",
+    "repo": "acme/widgets",
+    "base_commit": "0123456789abcdef0123456789abcdef01234567",
+    "problem_statement": "parse_color() raises KeyError on unknown names. It should return None for unknown color names instead of crashing, while still returning the RGB tuple for known names.",
+    "FAIL_TO_PASS": ["tests/test_color.py::test_unknown_returns_none"],
+    "PASS_TO_PASS": ["tests/test_color.py::test_known_red", "tests/test_color.py::test_known_blue"],
+    "environment_setup_commit": "fedcba9876543210fedcba9876543210fedcba98",
+    "version": "1.4"
+  },
+  {
+    "instance_id": "acme__widgets-102",
+    "repo": "acme/widgets",
+    "base_commit": "89abcdef0123456789abcdef0123456789abcdef",
+    "problem_statement": "normalize() off-by-one on the last bucket boundary.",
+    "FAIL_TO_PASS": "[\"tests/test_norm.py::test_boundary\"]",
+    "PASS_TO_PASS": "[\"tests/test_norm.py::test_basic\"]"
+  }
+]

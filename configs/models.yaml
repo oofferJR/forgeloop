@@ -1,0 +1,36 @@
+# Maps model *keys* (referenced by a task's `agents:` block) to concrete providers.
+# The offline examples don't use this file at all — they carry a `mock:` script instead.
+# Wire real models here once you have ANTHROPIC_API_KEY (and later, local worker endpoints).
+models:
+  boss:
+    provider: anthropic
+    model: claude-opus-4-8
+    max_tokens: 8192
+
+  coder:
+    provider: anthropic
+    model: claude-sonnet-4-6
+    max_tokens: 4096
+
+  reviewer:
+    provider: anthropic
+    model: claude-sonnet-4-6
+    max_tokens: 2048
+
+  # Local worker fleet — any OpenAI-compatible server (vLLM / Ollama / llama.cpp / LM Studio).
+  # provider may be: local | vllm | ollama | openai (all -> OpenAICompatibleProvider).
+  # base_url points at the server's /v1 root; the provider POSTs {base_url}/chat/completions.
+  # api_key_env names the env var to read the bearer token from. It DEFAULTS to OPENAI_API_KEY,
+  # so omitting it still sends that key if the var is set — to truly run a no-auth local server
+  # without leaking a stray OPENAI_API_KEY, set `api_key_env: null` explicitly.
+  # price_in/price_out are optional $/million-token for cost tracking.
+  # rust_worker:
+  #   provider: local
+  #   model: qwen2.5-coder-7b-rust-lora
+  #   base_url: http://localhost:8000/v1
+  #   api_key_env: OPENAI_API_KEY   # local vLLM/Ollama usually ignore the key
+  #   max_tokens: 4096
+  #   temperature: 0.0
+  #   price_in: 0.0
+  #   price_out: 0.0
+  #   timeout: 120

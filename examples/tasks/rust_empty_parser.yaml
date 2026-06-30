@@ -1,0 +1,45 @@
+task_id: rust-empty-parser
+repo_url: ./examples/sample_repo_rust    # path is resolved from the CWD (run from project root)
+base_commit: HEAD
+language: rust
+task_type: bug_fix
+
+issue_text: |
+  parse() returns Some(0) for empty input but should return None. Fix it without
+  changing the tests, and keep parsing the leading integer for non-empty input.
+
+allowed_paths:
+  - src/
+forbidden_paths:
+  - tests/
+  - Cargo.toml
+
+verifier:
+  checks:
+    - cargo test --quiet
+
+limits:
+  max_attempts: 3
+  timeout_seconds: 300
+  max_cost_usd: 0.0
+
+sandbox: local
+
+mock:
+  responses:
+    - files:
+        src/lib.rs: |
+          pub fn parse(_input: &str) -> Option<i64> {
+              None
+          }
+      notes: "Stub returning None (intentionally wrong first attempt)."
+    - files:
+        src/lib.rs: |
+          pub fn parse(input: &str) -> Option<i64> {
+              let first = input.split(',').next().unwrap_or("");
+              if first.is_empty() {
+                  return None;
+              }
+              first.parse::<i64>().ok()
+          }
+      notes: "Return None for empty input; otherwise parse the leading integer."

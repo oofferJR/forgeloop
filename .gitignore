@@ -1,0 +1,30 @@
+# byte-compiled / caches
+__pycache__/
+*.pyc
+*.pyo
+
+# virtualenvs
+.venv/
+venv/
+env/
+
+# secrets / credentials
+.env
+*.key
+*.pem
+*.crt
+
+# forgeloop outputs (data — never committed)
+runs/
+dataset/
+workspaces/
+models/
+memory/lessons.jsonl
+
+# rust / build artifacts in example crates
+examples/**/target/
+Cargo.lock
+
+# os
+.DS_Store
+Thumbs.db

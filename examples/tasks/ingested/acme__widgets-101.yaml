@@ -1,0 +1,16 @@
+task_id: acme__widgets-101
+repo_url: https://github.com/acme/widgets
+base_commit: 0123456789abcdef0123456789abcdef01234567
+issue_text: 'parse_color() raises KeyError on unknown names. It should return None
+  for unknown color names instead of crashing, while still returning the RGB tuple
+  for known names.
+
+
+  environment_setup_commit: fedcba9876543210fedcba9876543210fedcba98
+
+  version: 1.4'
+verifier:
+  checks:
+  - python -m pytest -rA 'tests/test_color.py::test_unknown_returns_none' 'tests/test_color.py::test_known_red'
+    'tests/test_color.py::test_known_blue'
+sandbox: docker

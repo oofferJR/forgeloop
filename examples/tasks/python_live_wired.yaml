@@ -1,0 +1,31 @@
+task_id: python-live-wired
+repo_url: ./examples/sample_repo_python   # path is resolved from the CWD (run from project root)
+base_commit: HEAD
+language: python
+task_type: bug_fix
+
+issue_text: |
+  parse() raises ValueError on empty input. It should return None for empty input
+  instead of crashing, while still returning the leading integer otherwise.
+  Do not weaken the existing checks.
+
+allowed_paths:
+  - parser.py
+forbidden_paths:
+  - test_parser.py
+
+verifier:
+  checks:
+    - python test_parser.py
+
+# No mock: block -> providers are resolved through the registry / models.yaml.
+# Run with --models configs/models.test.yaml to drive it via build_providers offline.
+agents:
+  coder: coder
+
+limits:
+  max_attempts: 3
+  timeout_seconds: 120
+  max_cost_usd: 0.0
+
+sandbox: local

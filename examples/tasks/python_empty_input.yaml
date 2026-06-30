@@ -1,0 +1,43 @@
+task_id: python-empty-input
+repo_url: ./examples/sample_repo_python   # path is resolved from the CWD (run from project root)
+base_commit: HEAD
+language: python
+task_type: bug_fix
+
+issue_text: |
+  parse() raises ValueError on empty input. It should return None for empty input
+  instead of crashing, while still returning the leading integer otherwise.
+  Do not weaken the existing checks.
+
+allowed_paths:
+  - parser.py
+forbidden_paths:
+  - test_parser.py
+
+verifier:
+  checks:
+    - python test_parser.py
+
+limits:
+  max_attempts: 3
+  timeout_seconds: 120
+  max_cost_usd: 0.0
+
+sandbox: local
+
+# Scripted offline run: attempt 1 is deliberately wrong (-> a real rejected sample),
+# attempt 2 is the correct fix. Remove this block and wire models.yaml to use a real LLM.
+mock:
+  responses:
+    - files:
+        parser.py: |
+          def parse(text):
+              return None
+      notes: "Always return None (intentionally wrong first attempt)."
+    - files:
+        parser.py: |
+          def parse(text):
+              if not text:
+                  return None
+              return int(text.split(",")[0])
+      notes: "Guard empty input; otherwise parse the leading integer."

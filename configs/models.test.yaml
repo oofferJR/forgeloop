@@ -1,0 +1,27 @@
+# Offline registry-driven config used to prove the real build_providers path end to end
+# WITHOUT a network call. The 'coder' key routes provider:mock -> MockProvider, so the loop is
+# driven through the registry (not task.mock). boss/reviewer exist so build_providers resolves
+# every role (planner/reviewer map to boss; debugger maps to coder).
+models:
+  boss:
+    provider: mock
+    responses:
+      - files: {}
+        notes: "boss placeholder (unused in the coder-only MVP)."
+
+  coder:
+    provider: mock
+    responses:
+      - files:
+          parser.py: |
+            def parse(text):
+                if not text:
+                    return None
+                return int(text.split(",")[0])
+        notes: "Guard empty input; otherwise parse the leading integer."
+
+  reviewer:
+    provider: mock
+    responses:
+      - files: {}
+        notes: "reviewer placeholder (unused in the coder-only MVP)."

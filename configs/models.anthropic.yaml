@@ -1,0 +1,17 @@
+# Real Anthropic models. The API key is read from the ANTHROPIC_API_KEY env var — NEVER put it
+# in this file. Used by: forgeloop run <task> --models configs/models.anthropic.yaml
+models:
+  boss:
+    provider: anthropic
+    model: claude-sonnet-4-6
+    max_tokens: 4096
+
+  coder:
+    provider: anthropic
+    model: claude-haiku-4-5-20251001   # cheap + fast worker for the real solve loop
+    max_tokens: 2048
+
+  reviewer:
+    provider: anthropic
+    model: claude-sonnet-4-6
+    max_tokens: 2048

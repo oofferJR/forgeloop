@@ -1,0 +1,19 @@
+# Model router policy (opt-in: `forgeloop run <task> --route`).
+# Keys here must reference model keys defined in your models.yaml. The router never returns a
+# key that isn't present in the active models config — it falls back to the task's coder.
+router:
+  coder_key: coder        # default worker (also the fallback)
+  boss_key: boss          # escalation target on repeated failure
+  reviewer_key: reviewer  # for security-sensitive signals
+  escalate_after: 2       # escalate to boss once this many attempts have failed
+
+  # failure_type -> specialist model key (used only if that key exists in models.yaml)
+  specialists:
+    rust_compile_error: rust_worker
+    rust_borrow_checker: rust_worker
+    rust_lifetime: rust_worker
+    type_check_error: python_worker
+    type_error: python_worker
+
+  security_failure_types:
+    - path_violation

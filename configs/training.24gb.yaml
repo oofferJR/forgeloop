@@ -1,0 +1,45 @@
+# 24 GB VRAM profile (RTX 3090 / 4090 / A5000 / A10).
+# Run: forgeloop train --config configs/training.24gb.yaml            (SFT)
+#      forgeloop train --dpo --config configs/training.24gb.yaml      (DPO)
+#      forgeloop train --grpo --rl-task <task>.yaml --config configs/training.24gb.yaml   (GRPO)
+#      forgeloop train-verifier --config configs/training.24gb.yaml   (verifier ORM)
+# On Windows, prefix with: python scripts/forgeloop_ml.py ...  (torch-first shim).
+# Prereqs on the GPU box (see docs/TRAIN_DEFERRED.md): torch>=2.6 (CUDA), peft, accelerate,
+# datasets, bitsandbytes, trl>=0.14 (GRPO), and vllm (only for use_vllm: true).
+training:
+  # 24 GB comfortably fits a 7B base in 4-bit QLoRA with headroom for activations + LoRA optimizer
+  # state at seq 2048. This is the recommended sweet spot.
+  #   - Qwen/Qwen2.5-Coder-7B-Instruct  : recommended — strong code model, ~5 GB in 4-bit.
+  #   - Qwen/Qwen2.5-Coder-1.5B-Instruct : if you want fast iteration / fp16 LoRA (set use_qlora:false).
+  #   - 14B in 4-bit is possible on 24 GB but tight (drop batch_size to 1, max_seq_len to 1024).
+  base_model: Qwen/Qwen2.5-Coder-7B-Instruct
+  sft_file: dataset/train/sft_chat.jsonl
+  out_dir: models/forgeloop-sft-lora-7b
+  epochs: 1.0
+  lr: 0.0002
+  batch_size: 2           # 7B QLoRA @ seq 2048 fits batch 2 on 24 GB
+  grad_accum: 8           # effective batch = 16
+  max_seq_len: 2048       # real repo context is longer than the 1024 demo default
+  lora_r: 32              # more capacity than the 6 GB profile (room to spare)
+  lora_alpha: 64
+  lora_dropout: 0.05
+  use_qlora: true         # 4-bit via bitsandbytes (CUDA). Set false for fp16 LoRA on a <=1.5B base.
+  seed: 0
+  # GRPO online-RL sampling. num_generations completions are scored by the REAL verifier per prompt.
+  num_generations: 8      # 24 GB affords a wider group than the default 4
+  # vLLM-backed generation makes GRPO sampling practical. Needs `pip install vllm` (Linux + CUDA).
+  use_vllm: true
+  vllm_mode: colocate     # colocate: vLLM shares this GPU. server: point at a separate `trl vllm-serve`.
+  vllm_gpu_memory_utilization: 0.45  # vLLM may claim ~45% of the 24 GB; trainer keeps the rest
+
+# Verifier ORM (outcome reward model) — also 7B QLoRA on 24 GB. Trains on harvested runs/ verdicts.
+verifier:
+  base_model: Qwen/Qwen2.5-Coder-7B-Instruct
+  out_dir: models/forgeloop-verifier-7b
+  max_seq_len: 2048
+  epochs: 1.0
+  lr: 0.0002
+  batch_size: 4           # seq-classification head; lighter than causal-LM training
+  lora_r: 32
+  lora_alpha: 64
+  lora_dropout: 0.05

@@ -1,0 +1,146 @@
+"""GRPO RL trainer — optimize the policy against the verifier-grounded reward (**reward = reality**).
+
+For each prompt the model samples G completions; each is scored by APPLYING it and running the real
+verifier (forgeloop/training/reward.py), then GRPO does a relative-advantage update. The model is
+optimized to produce patches that actually pass — not patches a judge model likes.
+
+Heavy deps are imported lazily. On Windows, run through the ML shim so torch loads first:
+    .venv/Scripts/python.exe scripts/forgeloop_ml.py train --grpo --rl-task <task>.yaml --smoke
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+from forgeloop.training.train_lora import (_SMOKE_MODEL, TrainConfig, _bind_dtensor,
+                                           _cuda_available, _supported)
+
+
+def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
+    """Validate the RL task + config (no torch). The reward is the real verifier."""
+    from forgeloop.schemas.task import Task
+
+    task = Task.from_yaml(task_file)
+    if not task.verifier.checks:
+        raise ValueError(f"RL task '{task.task_id}' has no verifier checks to reward against")
+    return {
+        "mode": "grpo-dry-run",
+        "base_model": cfg.base_model,
+        "rl_task": task.task_id,
+        "checks": list(task.verifier.checks),
+        "num_generations": cfg.num_generations,
+        "reward": "verifier-grounded (apply patch -> run checks -> scalar; training/reward.py)",
+        "vllm": bool(cfg.use_vllm),
+        "out_dir": cfg.grpo_out_dir,
+    }
+
+
+def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> str:
+    try:
+        import torch
+        from datasets import Dataset
+        from peft import LoraConfig, get_peft_model
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        # trl >=1.x imports FSDPModule (added in torch 2.6); shim it for older torch.
+        import torch.distributed.fsdp as _fsdp
+
+        if not hasattr(_fsdp, "FSDPModule"):
+            class _FSDPModuleShim:  # noqa: N801
+                pass
+
+            _fsdp.FSDPModule = _FSDPModuleShim
+        from trl import GRPOConfig, GRPOTrainer
+    except ImportError as exc:
+        raise RuntimeError(
+            "GRPO needs: pip install torch transformers peft trl datasets. Missing: " + str(exc)
+        ) from exc
+
+    from forgeloop.agents.context import build_context
+    from forgeloop.agents.prompts import CODER_SYSTEM, build_coder_user
+    from forgeloop.schemas.task import Task
+    from forgeloop.training.reward import TaskReward
+
+    task = Task.from_yaml(task_file)
+    base_model = _SMOKE_MODEL if smoke else cfg.base_model
+    cuda = _cuda_available()
+    log(f"  [GRPO] base_model={base_model} cuda={cuda} task={task.task_id} G={cfg.num_generations}")
+
+    tok = AutoTokenizer.from_pretrained(base_model)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    model = AutoModelForCausalLM.from_pretrained(
+        base_model, torch_dtype=(torch.float16 if cuda else None),
+        device_map="auto" if cuda else None,
+    )
+    _bind_dtensor()  # peft 0.19 reads torch.distributed.tensor.DTensor as an attribute (torch 2.5)
+    model = get_peft_model(model, LoraConfig(
+        r=cfg.lora_r, lora_alpha=cfg.lora_alpha, lora_dropout=cfg.lora_dropout,
+        task_type="CAUSAL_LM",
+        target_modules=None if smoke else ["q_proj", "k_proj", "v_proj", "o_proj"],
+    ))
+
+    # Build the task prompt and a verifier-grounded reward over a prepared sandbox.
+    reward = TaskReward(task, Path(cfg.grpo_out_dir) / "_work")
+    context = build_context(reward.sandbox, task)
+    user = build_coder_user(task, context, [])
+    if getattr(tok, "chat_template", None):
+        prompt = tok.apply_chat_template(
+            [{"role": "system", "content": CODER_SYSTEM}, {"role": "user", "content": user}],
+            tokenize=False, add_generation_prompt=True)
+    else:
+        prompt = f"<|system|>\n{CODER_SYSTEM}\n<|user|>\n{user}\n<|assistant|>\n"
+
+    def verifier_reward(completions, **kwargs):
+        """The RL reward: apply each completion and run the real verifier -> scalar."""
+        scores = []
+        for c in completions:
+            text = c if isinstance(c, str) else (c[-1].get("content", "") if c else "")
+            scores.append(float(reward.score(text).total))
+        return scores
+
+    verifier_reward.__name__ = "verifier_reward"
+
+    n_prompts = cfg.num_generations * (1 if smoke else 8)
+    ds = Dataset.from_list([{"prompt": prompt}] * n_prompts)
+
+    out_dir = cfg.grpo_out_dir + ("-smoke" if smoke else "")
+    config_kwargs = dict(
+        output_dir=out_dir,
+        per_device_train_batch_size=cfg.num_generations,  # must be a multiple of num_generations
+        gradient_accumulation_steps=1,
+        learning_rate=cfg.lr,
+        num_train_epochs=1,
+        max_steps=2 if smoke else cfg.max_steps,
+        logging_steps=1,
+        save_strategy="no" if smoke else "epoch",
+        report_to=[],
+        seed=cfg.seed,
+        use_cpu=not cuda,
+        no_cuda=not cuda,
+        bf16=False,
+        fp16=cuda and not smoke,
+        num_generations=cfg.num_generations,
+        max_completion_length=64 if smoke else 320,
+        max_prompt_length=cfg.max_seq_len,
+        temperature=1.0,
+    )
+    # vLLM-backed generation (trl's first-class vLLM integration) makes online RL sampling practical.
+    # Opt-in only, and never on the smoke path: vLLM needs Linux + `pip install vllm` (no Windows/CPU
+    # wheel). Unknown keys are dropped by _supported() on older trl, so this stays safe everywhere.
+    if cfg.use_vllm and not smoke:
+        config_kwargs["use_vllm"] = True
+        config_kwargs["vllm_mode"] = cfg.vllm_mode
+        config_kwargs["vllm_gpu_memory_utilization"] = cfg.vllm_gpu_memory_utilization
+    args = GRPOConfig(**_supported(GRPOConfig.__init__, config_kwargs))
+    trainer = GRPOTrainer(**_supported(GRPOTrainer.__init__, dict(
+        model=model, reward_funcs=[verifier_reward], args=args, train_dataset=ds,
+        processing_class=tok,
+    )))
+    try:
+        trainer.train()
+        trainer.save_model(out_dir)
+        tok.save_pretrained(out_dir)
+    finally:
+        reward.close()
+    log(f"  [GRPO] saved adapter to {out_dir}")
+    return out_dir

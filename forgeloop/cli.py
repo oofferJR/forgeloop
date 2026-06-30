@@ -1,0 +1,457 @@
+"""`forgeloop` CLI.
+
+    forgeloop run <task.yaml> [--models configs/models.yaml]
+    forgeloop generate --repo <path> --language <lang> --checks "<cmd>" [--checks ...]
+                       --out <dir> [--n N]
+    forgeloop ingest --swebench <file.json|jsonl> [--out <dir>]
+    forgeloop ingest --github <owner/repo> --issue <n> [--language <lang>]
+                     [--checks "<cmd>" ...] [--out <file>]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from forgeloop import __version__
+from forgeloop.loop import run_task
+from forgeloop.orchestrator import run_task_stateful
+from forgeloop.schemas.task import Task
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    task = Task.from_yaml(args.task)
+    models = Path(args.models) if args.models else None
+    stateful = getattr(args, "stateful", False)
+
+    print(f"forgeloop {__version__}  |  task: {task.task_id}  ({task.language})"
+          + ("  [stateful]" if stateful else ""), file=sys.stderr)
+    print(f"  repo: {task.repo_url}  sandbox: {task.sandbox}  "
+          f"max_attempts: {task.limits.max_attempts}", file=sys.stderr)
+
+    router = None
+    if getattr(args, "route", False):
+        if stateful:
+            print("  note: --route applies to the simple loop; ignored with --stateful",
+                  file=sys.stderr)
+        else:
+            from forgeloop.providers.registry import available_model_keys
+            from forgeloop.router import Router, load_policy
+
+            router = Router(policy=load_policy(args.router_config),
+                            available_keys=available_model_keys(models))
+            print("  router: enabled", file=sys.stderr)
+
+    if stateful:
+        traj, report = run_task_stateful(task, models_cfg=models,
+                                         log=lambda m: print(m, file=sys.stderr))
+    else:
+        traj, report = run_task(task, models_cfg=models, router=router,
+                                best_of_n=getattr(args, "best_of_n", 1),
+                                verifier_adapter=getattr(args, "verifier", None),
+                                log=lambda m: print(m, file=sys.stderr))
+
+    print("\n=== verifier (final attempt) ===", file=sys.stderr)
+    for cmd, status in report["verifier"].items():
+        mark = "PASS" if status == "passed" else "FAIL"
+        print(f"  [{mark}] {cmd}", file=sys.stderr)
+    rows = report.get("dataset_rows", {})
+    print(f"\nstatus: {report['status']}  |  attempts: {report['attempts']}  |  "
+          f"dataset rows: sft={rows.get('sft', 0)} dpo={rows.get('dpo', 0)} "
+          f"repair={rows.get('repair', 0)}", file=sys.stderr)
+    print(f"artifacts: {report['run_dir']}", file=sys.stderr)
+
+    # machine-readable report on stdout
+    print(json.dumps(report, indent=2))
+    return 0 if report["status"] in ("passed", "failed_then_passed") else 1
+
+
+def _cmd_generate(args: argparse.Namespace) -> int:
+    from forgeloop.generators.generator import generate_tasks
+
+    # argparse already enforces required=True, but guard explicitly so the failure mode is a
+    # clear message rather than a downstream "no source/checks" surprise.
+    if not args.checks:
+        print("error: at least one --checks command is required", file=sys.stderr)
+        return 2
+
+    print(f"forgeloop {__version__}  |  generate from: {args.repo}  ({args.language})",
+          file=sys.stderr)
+    print(f"  checks: {args.checks}  out: {args.out}  n: {args.n}", file=sys.stderr)
+
+    tasks = generate_tasks(
+        repo_path=args.repo,
+        language=args.language,
+        verifier_checks=args.checks,
+        out_dir=args.out,
+        n=args.n,
+        log=lambda m: print(m, file=sys.stderr),
+    )
+
+    print(f"\ngenerated {len(tasks)} valid task(s)", file=sys.stderr)
+    for t in tasks:
+        print(f"  [{t.failure_type}] {t.task_id}  ({t.mutation_name} in "
+              f"{t.mutated_file})  ->  {t.task_yaml}", file=sys.stderr)
+
+    report = {
+        "generated": len(tasks),
+        "out_dir": str(Path(args.out)),
+        "tasks": [
+            {
+                "task_id": t.task_id,
+                "task_yaml": str(t.task_yaml),
+                "seed_repo": str(t.seed_repo),
+                "ground_truth": str(t.ground_truth),
+                "mutated_file": t.mutated_file,
+                "mutation_name": t.mutation_name,
+                "failure_type": t.failure_type,
+                "failure_summary": t.failure_summary,
+            }
+            for t in tasks
+        ],
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if tasks else 1
+
+
+def _task_to_yaml(task: Task) -> str:
+    """Serialize a Task to YAML, dropping pydantic defaults for a compact, readable file."""
+    import yaml
+
+    data = task.model_dump(mode="json", exclude_defaults=True)
+    # task_id / repo_url are always meaningful even when they happen to equal a default.
+    data.setdefault("task_id", task.task_id)
+    data.setdefault("repo_url", task.repo_url)
+    return yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
+
+
+def _cmd_ingest(args: argparse.Namespace) -> int:
+    swegym_arg = getattr(args, "swegym", None)
+    hf_arg = getattr(args, "hf_dataset", None)
+    sources = [bool(args.swebench), bool(args.github), bool(swegym_arg or hf_arg)]
+    if sum(sources) != 1:
+        print("error: provide exactly one source among --swebench, --github, "
+              "or --swegym/--hf-dataset", file=sys.stderr)
+        return 2
+
+    if swegym_arg or hf_arg:
+        from forgeloop.ingest.swegym import load_swegym
+
+        if args.checks:
+            print("warning: --checks is ignored for corpus ingest "
+                  "(checks come from each instance's FAIL_TO_PASS/PASS_TO_PASS)",
+                  file=sys.stderr)
+        source_or_name = swegym_arg or hf_arg
+        print(f"forgeloop {__version__}  |  ingest corpus ({args.source}): {source_or_name}",
+              file=sys.stderr)
+        try:
+            tasks = load_swegym(source_or_name, split=args.split,
+                                limit=args.limit, source=args.source)
+        except Exception as e:  # noqa: BLE001 — clean message, not a traceback
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        out_dir = Path(args.out) if args.out else Path("examples/tasks/ingested")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        written = []
+        for task in tasks:
+            dest = out_dir / f"{task.task_id}.yaml"
+            dest.write_text(_task_to_yaml(task), encoding="utf-8")
+            written.append(str(dest))
+            print(f"  [ok] {task.task_id} -> {dest}", file=sys.stderr)
+        print(f"\nwrote {len(written)} task YAML(s) to {out_dir}", file=sys.stderr)
+        print(json.dumps({"ingested": len(written), "out_dir": str(out_dir),
+                          "tasks": written}, indent=2))
+        return 0 if written else 1
+
+    if args.swebench:
+        # --checks only applies to the --github path; SWE-bench instances carry their own
+        # test directives. Warn rather than error so an accidental flag isn't fatal.
+        if args.checks:
+            print("warning: --checks is ignored with --swebench "
+                  "(checks come from each instance's FAIL_TO_PASS/PASS_TO_PASS)",
+                  file=sys.stderr)
+        from forgeloop.ingest.swebench import load_swebench_file_with_stats
+
+        tasks, skipped = load_swebench_file_with_stats(args.swebench)
+        if skipped:
+            print(f"  warning: skipped {skipped} invalid/malformed instance record(s)",
+                  file=sys.stderr)
+        out_dir = Path(args.out) if args.out else Path("examples/tasks/ingested")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        print(f"forgeloop {__version__}  |  ingest swebench: {args.swebench}",
+              file=sys.stderr)
+        written = []
+        for task in tasks:
+            dest = out_dir / f"{task.task_id}.yaml"
+            dest.write_text(_task_to_yaml(task), encoding="utf-8")
+            written.append(str(dest))
+            print(f"  [ok] {task.task_id} -> {dest}", file=sys.stderr)
+        print(f"\nwrote {len(written)} task YAML(s) to {out_dir}", file=sys.stderr)
+        print(json.dumps({"ingested": len(written), "out_dir": str(out_dir),
+                          "tasks": written}, indent=2))
+        return 0 if written else 1
+
+    # --github path
+    if args.issue is None:
+        print("error: --github requires --issue <n>", file=sys.stderr)
+        return 2
+    from forgeloop.ingest.github import task_from_github_issue
+
+    print(f"forgeloop {__version__}  |  ingest github issue: "
+          f"{args.github}#{args.issue}", file=sys.stderr)
+    try:
+        task = task_from_github_issue(
+            repo=args.github,
+            issue_number=args.issue,
+            language=args.language,
+            checks=args.checks or None,
+        )
+    except Exception as e:  # noqa: BLE001 — surface a clean message, not a traceback
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+    out = Path(args.out) if args.out else Path(f"examples/tasks/ingested/{task.task_id}.yaml")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(_task_to_yaml(task), encoding="utf-8")
+    print(f"  [ok] {task.task_id} (base {task.base_commit[:12]}) -> {out}", file=sys.stderr)
+    print(json.dumps({"ingested": 1, "task_id": task.task_id, "out": str(out)}, indent=2))
+    return 0
+
+
+def _cmd_train(args: argparse.Namespace) -> int:
+    from forgeloop.training.train_lora import (TrainConfig, dpo_dry_run, dry_run,
+                                               train, train_dpo)
+
+    cfg = TrainConfig.from_yaml(args.config) if args.config else TrainConfig()
+    if args.sft_file:
+        cfg.sft_file = args.sft_file
+    if args.base_model:
+        cfg.base_model = args.base_model
+
+    if args.dpo:
+        if args.dry_run:
+            print(json.dumps(dpo_dry_run(cfg), indent=2))
+            return 0
+        out = train_dpo(cfg, smoke=args.smoke, log=lambda m: print(m, file=sys.stderr))
+        print(json.dumps({"trained": True, "method": "dpo", "smoke": args.smoke,
+                          "out_dir": out}, indent=2))
+        return 0
+
+    if args.grpo:
+        from forgeloop.training.train_grpo import grpo_dry_run, train_grpo
+
+        if not args.rl_task:
+            print("error: --grpo requires --rl-task <task.yaml>", file=sys.stderr)
+            return 2
+        if args.dry_run:
+            print(json.dumps(grpo_dry_run(cfg, args.rl_task), indent=2))
+            return 0
+        out = train_grpo(cfg, args.rl_task, smoke=args.smoke,
+                         log=lambda m: print(m, file=sys.stderr))
+        print(json.dumps({"trained": True, "method": "grpo", "smoke": args.smoke,
+                          "out_dir": out}, indent=2))
+        return 0
+
+    if args.dry_run:
+        print(json.dumps(dry_run(cfg), indent=2))
+        return 0
+    out = train(cfg, smoke=args.smoke, log=lambda m: print(m, file=sys.stderr))
+    print(json.dumps({"trained": True, "method": "sft", "smoke": args.smoke,
+                      "out_dir": out}, indent=2))
+    return 0
+
+
+def _cmd_train_verifier(args: argparse.Namespace) -> int:
+    from forgeloop.training.train_verifier import (VerifierConfig, train_verifier,
+                                                   verifier_dry_run)
+
+    cfg = VerifierConfig.from_yaml(args.config) if args.config else VerifierConfig()
+    if args.runs_dir:
+        cfg.runs_dir = args.runs_dir
+    if args.out:
+        cfg.out_dir = args.out
+
+    if args.dry_run:
+        print(json.dumps(verifier_dry_run(cfg), indent=2))
+        return 0
+    out = train_verifier(cfg, smoke=args.smoke, log=lambda m: print(m, file=sys.stderr))
+    print(json.dumps({"trained": True, "method": "verifier", "smoke": args.smoke,
+                      "out_dir": out}, indent=2))
+    return 0
+
+
+def _cmd_format(args: argparse.Namespace) -> int:
+    from forgeloop.training.format import build_dpo, build_sft
+
+    dd = Path(args.dataset) if args.dataset else None
+    sft_path, sft_n = build_sft(dataset_dir=dd)
+    dpo_path, dpo_n = build_dpo(dataset_dir=dd)
+    print(f"forgeloop {__version__}  |  formatted harvested data", file=sys.stderr)
+    print(f"  SFT rows : {sft_n} -> {sft_path}", file=sys.stderr)
+    print(f"  DPO pairs: {dpo_n} -> {dpo_path}", file=sys.stderr)
+    print(json.dumps({"sft_rows": sft_n, "sft_file": str(sft_path),
+                      "dpo_pairs": dpo_n, "dpo_file": str(dpo_path)}, indent=2))
+    return 0
+
+
+def _cmd_loop(args: argparse.Namespace) -> int:
+    from forgeloop.continuous import continuous_loop
+
+    summary = continuous_loop(
+        repo_path=args.repo, language=args.language, checks=args.checks,
+        out_dir=args.out, models_cfg=Path(args.models) if args.models else None,
+        iterations=args.iterations, tasks_per_iter=args.tasks_per_iter,
+        train_every=args.train_every, emit_mock=not args.no_mock,
+        log=lambda m: print(m, file=sys.stderr),
+    )
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    from forgeloop.training.eval_gate import ab_gate, evaluate
+
+    inc_cfg = Path(args.models) if args.models else None
+    incumbent = evaluate(args.tasks, models_cfg=inc_cfg,
+                         log=lambda m: print(m, file=sys.stderr))
+
+    if args.challenger:
+        challenger = evaluate(args.tasks, models_cfg=Path(args.challenger),
+                              log=lambda m: print(m, file=sys.stderr))
+        gate = ab_gate(challenger, incumbent, min_gain=args.min_gain)
+        print(f"\n{gate['reason']}  ->  promote={gate['promote']}", file=sys.stderr)
+        print(json.dumps(gate, indent=2))
+        return 0 if gate["promote"] else 1
+
+    print(f"\npass_rate={incumbent.pass_rate:.2f} "
+          f"({incumbent.solved}/{incumbent.total})", file=sys.stderr)
+    print(json.dumps(incumbent.as_dict(), indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="forgeloop", description=__doc__)
+    p.add_argument("--version", action="version", version=f"forgeloop {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="run a single task from a YAML file")
+    run.add_argument("task", help="path to task.yaml")
+    run.add_argument("--models", default=None, help="path to models.yaml (default: configs/models.yaml)")
+    run.add_argument("--stateful", action="store_true",
+                     help="run the planner/navigator/debugger/reviewer state machine")
+    run.add_argument("--route", action="store_true",
+                     help="enable the model router (escalate to boss on repeated failure)")
+    run.add_argument("--router-config", default=None, help="path to router.yaml")
+    run.add_argument("--best-of-n", type=int, default=1,
+                     help="sample N coder candidates per attempt and keep the best (default 1 = off)")
+    run.add_argument("--verifier", default=None,
+                     help="adapter dir of a trained verifier ORM to rank best-of-n candidates "
+                          "(default: rank by running the real verifier on each candidate)")
+    run.set_defaults(func=_cmd_run)
+
+    tr = sub.add_parser("train", help="train a LoRA specialist on harvested SFT data")
+    tr.add_argument("--config", default=None, help="path to training.yaml")
+    tr.add_argument("--sft-file", default=None, help="override the SFT jsonl path")
+    tr.add_argument("--base-model", default=None, help="override the base model")
+    tr.add_argument("--dry-run", action="store_true",
+                    help="validate config + data and print the plan (no torch needed)")
+    tr.add_argument("--smoke", action="store_true",
+                    help="train a tiny-random model for 2 steps to prove the pipeline")
+    tr.add_argument("--dpo", action="store_true",
+                    help="DPO training on preference pairs (chosen vs rejected); default is SFT")
+    tr.add_argument("--grpo", action="store_true",
+                    help="GRPO RL training against the verifier-grounded reward (needs --rl-task)")
+    tr.add_argument("--rl-task", default=None,
+                    help="task YAML whose verifier defines the RL reward (for --grpo)")
+    tr.set_defaults(func=_cmd_train)
+
+    tv = sub.add_parser("train-verifier",
+                        help="train an outcome reward model (ORM) on harvested trajectories")
+    tv.add_argument("--config", default=None, help="path to training.yaml (reads the verifier: section)")
+    tv.add_argument("--runs-dir", default=None, help="override the runs dir to harvest from")
+    tv.add_argument("--out", default=None, help="override the adapter output dir")
+    tv.add_argument("--dry-run", action="store_true",
+                    help="build/validate the harvested dataset and print the plan (no torch needed)")
+    tv.add_argument("--smoke", action="store_true",
+                    help="train a tiny-random classifier for 2 steps to prove the pipeline")
+    tv.set_defaults(func=_cmd_train_verifier)
+
+    fmt = sub.add_parser("format-data",
+                         help="format harvested sft/dpo/repair JSONL into training files")
+    fmt.add_argument("--dataset", default=None, help="dataset dir (default: dataset/)")
+    fmt.set_defaults(func=_cmd_format)
+
+    lp = sub.add_parser("loop",
+                        help="continuous self-improvement: generate -> solve -> export [-> train]")
+    lp.add_argument("--repo", required=True, help="path to a PASSING source repo")
+    lp.add_argument("--language", default="python", help="python | rust (default: python)")
+    lp.add_argument("--checks", action="append", default=[], required=True,
+                    help="a verifier check command (repeatable)")
+    lp.add_argument("--out", required=True, help="output dir for generated tasks")
+    lp.add_argument("--models", default=None, help="path to models.yaml")
+    lp.add_argument("--iterations", type=int, default=1)
+    lp.add_argument("--tasks-per-iter", type=int, default=3)
+    lp.add_argument("--train-every", type=int, default=0,
+                    help="train + A/B-gate every N iterations (needs the training venv)")
+    lp.add_argument("--no-mock", action="store_true",
+                    help="generated tasks are solved by the real --models (not an offline mock)")
+    lp.set_defaults(func=_cmd_loop)
+
+    ev = sub.add_parser("eval", help="A/B-evaluate model configs on a held-out task set")
+    ev.add_argument("--tasks", action="append", default=[], required=True,
+                    help="path to a task YAML to evaluate (repeatable)")
+    ev.add_argument("--models", default=None, help="incumbent/baseline models.yaml")
+    ev.add_argument("--challenger", default=None,
+                    help="challenger models.yaml; if given, A/B-gate it against --models")
+    ev.add_argument("--min-gain", type=float, default=0.0,
+                    help="minimum pass-rate gain for the challenger to be promoted")
+    ev.set_defaults(func=_cmd_eval)
+
+    gen = sub.add_parser("generate", help="inject bugs into a passing repo to mint verified tasks")
+    gen.add_argument("--repo", required=True, help="path to a PASSING source repo")
+    gen.add_argument("--language", default="python", help="python | rust (default: python)")
+    # required=True is enforced by argparse even with action="append": if the flag is never
+    # given, args.checks stays the default [] AND argparse raises "the following arguments are
+    # required: --checks". The explicit guard in _cmd_generate is belt-and-suspenders.
+    gen.add_argument("--checks", action="append", default=[], required=True,
+                     help="a verifier check command (repeatable)")
+    gen.add_argument("--out", required=True, help="output directory for generated tasks")
+    gen.add_argument("--n", type=int, default=5, help="max number of tasks to emit (default: 5)")
+    gen.set_defaults(func=_cmd_generate)
+
+    ing = sub.add_parser("ingest", help="build tasks from SWE-bench instances or a GitHub issue")
+    ing.add_argument("--swebench", default=None,
+                     help="path to a SWE-bench JSON array or JSONL file of instances")
+    ing.add_argument("--github", default=None, metavar="OWNER/REPO",
+                     help="GitHub repo to ingest an issue from (requires --issue)")
+    ing.add_argument("--issue", type=int, default=None, help="GitHub issue number")
+    ing.add_argument("--language", default=None, help="override language (default: inferred)")
+    ing.add_argument("--checks", action="append", default=[],
+                     help="verifier check command for --github (repeatable)")
+    ing.add_argument("--out", default=None,
+                     help="output dir (--swebench) or file (--github); "
+                          "default: examples/tasks/ingested/")
+    ing.add_argument("--swegym", default=None, metavar="SOURCE",
+                     help="registry key (swegym/swegym-lite/r2e-gym/swe-smith), a local "
+                          "JSON/JSONL file, or a full HF dataset name")
+    ing.add_argument("--hf-dataset", default=None, metavar="NAME",
+                     help="full HuggingFace dataset name (alternative to a --swegym key)")
+    ing.add_argument("--split", default="train",
+                     help="HF dataset split for --swegym/--hf-dataset (default: train)")
+    ing.add_argument("--limit", type=int, default=None,
+                     help="max rows to ingest from the HF hub (default: all)")
+    ing.add_argument("--source", default="swegym",
+                     choices=["swegym", "r2e-gym", "swe-smith"],
+                     help="field-normalization profile for --swegym/--hf-dataset (default: swegym)")
+    ing.set_defaults(func=_cmd_ingest)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

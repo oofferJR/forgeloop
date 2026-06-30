@@ -1,0 +1,39 @@
+# Offline per-role mock config for the stateful orchestrator (no network, no API key).
+# Each role uses a DISTINCT model name so the registry caches them as separate MockProvider
+# instances (independent response cursors) rather than sharing one.
+models:
+  planner_mock:
+    provider: mock
+    model: planner-mock
+    responses:
+      - plan: "Root cause: parse() doesn't guard empty input. Fix parser.py to return None for
+               empty input, otherwise parse the leading integer. Don't touch the tests."
+
+  coder_mock:
+    provider: mock
+    model: coder-mock
+    responses:
+      - files:
+          parser.py: |
+            def parse(text):
+                return None
+        notes: "intentionally wrong first attempt"
+      - files:
+          parser.py: |
+            def parse(text):
+                if not text:
+                    return None
+                return int(text.split(",")[0])
+        notes: "guard empty input; otherwise parse the leading integer"
+
+  debugger_mock:
+    provider: mock
+    model: debugger-mock
+    responses:
+      - note: "parse('42,foo') must return 42 but your patch returns None unconditionally.
+               Keep the empty-input guard but parse the leading integer for non-empty input."
+
+  reviewer_mock:
+    provider: mock
+    model: reviewer-mock
+    responses: []

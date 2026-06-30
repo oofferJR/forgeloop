@@ -1,0 +1,25 @@
+# Use your locally-trained LoRA adapter as the worker. Run via the ML shim so torch loads first:
+#   .venv/Scripts/python.exe scripts/forgeloop_ml.py run <task> --models configs/models.hf.yaml
+# device: cpu is the stable generate path on this machine (the GPU generate path can segfault;
+# GPU training is unaffected). All roles share one cached HFLocalProvider instance.
+models:
+  boss:
+    provider: hf
+    model: Qwen/Qwen2.5-Coder-0.5B-Instruct
+    adapter: models/forgeloop-sft-lora
+    device: cpu
+    max_new_tokens: 256
+
+  coder:
+    provider: hf
+    model: Qwen/Qwen2.5-Coder-0.5B-Instruct
+    adapter: models/forgeloop-sft-lora
+    device: cpu
+    max_new_tokens: 256
+
+  reviewer:
+    provider: hf
+    model: Qwen/Qwen2.5-Coder-0.5B-Instruct
+    adapter: models/forgeloop-sft-lora
+    device: cpu
+    max_new_tokens: 256

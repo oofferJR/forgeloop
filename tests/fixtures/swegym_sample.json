@@ -1,0 +1,21 @@
+[
+  {
+    "instance_id": "acme__widgets-201",
+    "repo": "acme/widgets",
+    "base_commit": "1111111111111111111111111111111111111111",
+    "problem_statement": "render() drops the alpha channel when blending two RGBA layers; it should preserve alpha and clamp each channel to [0, 255].",
+    "FAIL_TO_PASS": ["tests/test_render.py::test_alpha_preserved"],
+    "PASS_TO_PASS": ["tests/test_render.py::test_opaque_blend", "tests/test_render.py::test_clamp"],
+    "image": "swegym/sweb.eval.x86_64.acme__widgets-201:latest",
+    "version": "2.1"
+  },
+  {
+    "id": "r2e__gizmos-7",
+    "repo": "r2e/gizmos",
+    "base_commit": "2222222222222222222222222222222222222222",
+    "problem": "parse_config() raises on an empty section header instead of treating it as the default section.",
+    "fail_to_pass": "[\"tests/test_config.py::test_empty_header_is_default\"]",
+    "pass_to_pass": "[\"tests/test_config.py::test_named_section\"]",
+    "docker_image": "r2egym/r2e.eval.r2e__gizmos-7:latest"
+  }
+]

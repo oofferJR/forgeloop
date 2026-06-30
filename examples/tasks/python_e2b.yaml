@@ -1,0 +1,52 @@
+task_id: python-e2b
+repo_url: ./examples/sample_repo_python   # path is resolved from the CWD (run from project root)
+base_commit: HEAD
+language: python
+task_type: bug_fix
+
+issue_text: |
+  parse() raises ValueError on empty input. It should return None for empty input
+  instead of crashing, while still returning the leading integer otherwise.
+  Do not weaken the existing checks.
+
+allowed_paths:
+  - parser.py
+forbidden_paths:
+  - test_parser.py
+
+verifier:
+  # E2B template id/alias the microVM boots from — NOT a Docker image. "base" is E2B's stock
+  # template and is enough for this dependency-free check (it runs `python test_parser.py`).
+  # A repo whose tests need extra deps should pin a prebuilt E2B template here instead, e.g.
+  #   e2b_template: my-python-template
+  e2b_template: base
+  checks:
+    - python test_parser.py
+
+limits:
+  max_attempts: 3
+  timeout_seconds: 120
+  max_cost_usd: 0.0
+
+# Runs verifier checks INSIDE a real E2B Firecracker microVM. Needs the e2b SDK
+# (pip install e2b-code-interpreter) and E2B_API_KEY set; otherwise `forgeloop run` fails with a
+# clear error. Prove the live path first with: python scripts/e2b_smoke.py
+sandbox: e2b
+
+# Scripted offline run: attempt 1 is deliberately wrong (-> a real rejected sample),
+# attempt 2 is the correct fix. With sandbox: e2b set and E2B_API_KEY present, this fail->pass
+# plays out against a real microVM. Remove this block and wire models.yaml to use a real LLM.
+mock:
+  responses:
+    - files:
+        parser.py: |
+          def parse(text):
+              return None
+      notes: "Always return None (intentionally wrong first attempt)."
+    - files:
+        parser.py: |
+          def parse(text):
+              if not text:
+                  return None
+              return int(text.split(",")[0])
+      notes: "Guard empty input; otherwise parse the leading integer."

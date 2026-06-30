@@ -1,0 +1,8 @@
+[package]
+name = "sample_repo_rust"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "sample_repo_rust"
+path = "src/lib.rs"

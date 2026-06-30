@@ -1,0 +1,37 @@
+# LoRA/QLoRA training config. Run: forgeloop train --config configs/training.yaml [--dry-run|--smoke]
+training:
+  # Default is the PROVEN baseline: small + code-tuned, ~3-4GB in 4-bit (fits a 6GB GPU), and it has
+  # solved real tasks as the coder. Vetted upgrade paths (swap base_model to one of these):
+  #   - Qwen/Qwen2.5-Coder-1.5B-Instruct  : recommended next step — stronger, same family, still
+  #                                          fits 6GB in 4-bit QLoRA.
+  #   - newer small coders (e.g. Qwen3-Coder small tiers, Yi-Coder-1.5B) are candidates — CONFIRM the
+  #     exact HuggingFace id on the hub before use; don't switch the default to an unvetted id.
+  base_model: Qwen/Qwen2.5-Coder-0.5B-Instruct  # small + code-tuned; ~3-4GB in 4-bit (fits 6GB)
+  sft_file: dataset/train/sft_chat.jsonl         # produced by forgeloop.training.format.build_sft
+  out_dir: models/forgeloop-sft-lora
+  epochs: 1.0
+  lr: 0.0002
+  batch_size: 1
+  grad_accum: 8           # effective batch = batch_size * grad_accum
+  max_seq_len: 1024
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  use_qlora: true         # 4-bit via bitsandbytes on CUDA; ignored on CPU / --smoke
+  seed: 0
+  # vLLM-backed generation for GRPO (online RL). OFF by default; needs Linux + `pip install vllm`.
+  use_vllm: false               # true -> trl uses vLLM to sample GRPO completions (much faster)
+  vllm_mode: colocate           # colocate (same GPU as training) | server (separate vLLM server)
+  vllm_gpu_memory_utilization: 0.3  # fraction of GPU mem vLLM may claim alongside the trainer
+
+# Trained verifier (ORM) config. Run: forgeloop train-verifier --config configs/training.yaml [--dry-run|--smoke]
+# The ORM predicts P(real verifier passes) for a candidate patch, harvested for free from runs/.
+verifier:
+  base_model: Qwen/Qwen2.5-Coder-0.5B-Instruct  # small + code-tuned; ORM is a 2-class head on top
+  out_dir: models/forgeloop-verifier
+  max_seq_len: 1024
+  epochs: 1.0
+  lr: 0.0002
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
