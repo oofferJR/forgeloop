@@ -14,6 +14,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from . import repo_cache
+
 _IGNORE = shutil.ignore_patterns(
     ".git", "__pycache__", "*.pyc", ".venv", "venv", "env",
     "node_modules", "target", "runs", "dataset", "workspaces",
@@ -43,7 +45,8 @@ def _write_local_excludes(workspace: Path) -> None:
         fh.write("\n# forgeloop runtime artifacts\n" + "\n".join(_EXCLUDES) + "\n")
 
 
-def prepare_workspace(source: str, workspace: Path, base_commit: str = "HEAD") -> str:
+def prepare_workspace(source: str, workspace: Path, base_commit: str = "HEAD",
+                      use_cache: bool | None = None) -> str:
     """Materialize `source` into `workspace` and return the resolved base commit sha."""
     workspace = Path(workspace)
     if workspace.exists():
@@ -55,7 +58,19 @@ def prepare_workspace(source: str, workspace: Path, base_commit: str = "HEAD") -
 
     if cloneable:
         clone_src = source if is_url(source) else str(src)
-        _git(["clone", "--quiet", clone_src, str(workspace)], cwd=workspace.parent)
+        if use_cache is None:
+            use_cache = repo_cache.caching_enabled()
+        mirror = repo_cache.ensure_cached_mirror(source, base_commit) if use_cache else None
+        if mirror:
+            try:
+                _git(["clone", "--quiet", "--local", mirror, str(workspace)], cwd=workspace.parent)
+            except RuntimeError:
+                # A corrupt/unusable mirror must never break a prepare: fall back to the source.
+                if workspace.exists():
+                    shutil.rmtree(workspace)
+                _git(["clone", "--quiet", clone_src, str(workspace)], cwd=workspace.parent)
+        else:
+            _git(["clone", "--quiet", clone_src, str(workspace)], cwd=workspace.parent)
         _write_local_excludes(workspace)
         if base_commit and base_commit != "HEAD":
             _git(["checkout", "--quiet", base_commit], cwd=workspace)

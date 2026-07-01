@@ -8,11 +8,16 @@ Three dataset products, all derived from real verified runs:
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 from forgeloop.config import DATASET_DIR
 from forgeloop.schemas.task import Task
 from forgeloop.schemas.trajectory import Trajectory
+
+# Guards concurrent appends to dataset/{sft,dpo,repair}.jsonl when parallel workers solve tasks
+# at once (see forgeloop.parallel). Uncontended and effectively free in the sequential default.
+_APPEND_LOCK = threading.Lock()
 
 
 def save_run(trajectory: Trajectory, task: Task, run_dir: Path) -> dict:
@@ -48,8 +53,9 @@ def build_report(trajectory: Trajectory, task: Task, run_dir: Path) -> dict:
 
 def _append_jsonl(path: Path, row: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row) + "\n")
+    with _APPEND_LOCK:
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row) + "\n")
 
 
 def export_datasets(trajectory: Trajectory, task: Task,

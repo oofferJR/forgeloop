@@ -20,6 +20,7 @@ from typing import Optional
 
 from forgeloop.agents.prompts import CODER_SYSTEM
 from forgeloop.config import DATASET_DIR
+from forgeloop.training.dataset_filter import apply_dpo_filters, apply_sft_filters
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -47,12 +48,23 @@ def _write_jsonl(path: Path, rows: list[dict]) -> int:
 
 
 def build_sft(dataset_dir: Optional[Path] = None, out_path: Optional[Path] = None,
-              include_repair: bool = True) -> tuple[Path, int]:
+              include_repair: bool = True, dedup: bool = False,
+              drop_test_deletions: bool = False, max_per_task: Optional[int] = None,
+              log=print) -> tuple[Path, int]:
     """Build a chat-format SFT file from sft.jsonl (+ repair.jsonl). Returns (path, n_rows)."""
     dataset_dir = Path(dataset_dir or DATASET_DIR)
     rows: list[dict] = []
 
-    for r in _read_jsonl(dataset_dir / "sft.jsonl"):
+    _raw = _read_jsonl(dataset_dir / "sft.jsonl")
+    if dedup or drop_test_deletions or max_per_task is not None:
+        _raw, _stats = apply_sft_filters(_raw, dedup=dedup,
+                                         drop_test_deletions=drop_test_deletions,
+                                         max_per_task=max_per_task)
+        log(f"  sft filters: kept {_stats['kept']}/{_stats['input']} "
+            f"(test_deletions={_stats['dropped_test_deletions']}, "
+            f"duplicates={_stats['dropped_duplicates']}, "
+            f"over_cap={_stats['dropped_over_cap']})")
+    for r in _raw:
         prompt = r.get("prompt", "")
         completion = r.get("completion") or r.get("patch") or ""
         if not prompt or not completion:
@@ -85,12 +97,19 @@ def build_sft(dataset_dir: Optional[Path] = None, out_path: Optional[Path] = Non
     return out_path, n
 
 
-def build_dpo(dataset_dir: Optional[Path] = None,
-              out_path: Optional[Path] = None) -> tuple[Path, int]:
+def build_dpo(dataset_dir: Optional[Path] = None, out_path: Optional[Path] = None,
+              dedup: bool = False, max_per_task: Optional[int] = None,
+              log=print) -> tuple[Path, int]:
     """Build a preference file from dpo.jsonl. Returns (path, n_rows)."""
     dataset_dir = Path(dataset_dir or DATASET_DIR)
     rows: list[dict] = []
-    for r in _read_jsonl(dataset_dir / "dpo.jsonl"):
+    _raw = _read_jsonl(dataset_dir / "dpo.jsonl")
+    if dedup or max_per_task is not None:
+        _raw, _stats = apply_dpo_filters(_raw, dedup=dedup, max_per_task=max_per_task)
+        log(f"  dpo filters: kept {_stats['kept']}/{_stats['input']} "
+            f"(duplicates={_stats['dropped_duplicates']}, "
+            f"over_cap={_stats['dropped_over_cap']})")
+    for r in _raw:
         prompt = r.get("prompt", "")
         chosen = r.get("chosen") or r.get("chosen_patch") or ""
         rejected = r.get("rejected") or r.get("rejected_patch") or ""

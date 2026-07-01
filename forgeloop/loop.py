@@ -40,7 +40,8 @@ def _run_dir_for(task: Task) -> Path:
 
 def run_task(task: Task, models_cfg: Optional[Path] = None,
              run_dir: Optional[Path] = None, log=print, router=None,
-             best_of_n: int = 1, verifier_adapter: Optional[str] = None) -> tuple[Trajectory, dict]:
+             best_of_n: int = 1, verifier_adapter: Optional[str] = None,
+             export: bool = True) -> tuple[Trajectory, dict]:
     run_dir = Path(run_dir) if run_dir else _run_dir_for(task)
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -54,14 +55,15 @@ def run_task(task: Task, models_cfg: Optional[Path] = None,
     # KeyboardInterrupt — and never leaks a running container.
     try:
         return _run_task_inner(task, sandbox, models_cfg, run_dir, log, router,
-                               best_of_n, verifier_adapter)
+                               best_of_n, verifier_adapter, export)
     finally:
         sandbox.cleanup()
 
 
 def _run_task_inner(task: Task, sandbox, models_cfg: Optional[Path],
                     run_dir: Path, log, router=None,
-                    best_of_n: int = 1, verifier_adapter: Optional[str] = None) -> tuple[Trajectory, dict]:
+                    best_of_n: int = 1, verifier_adapter: Optional[str] = None,
+                    export: bool = True) -> tuple[Trajectory, dict]:
     base = sandbox.prepare()
     log(f"  base commit: {base[:12]}")
 
@@ -165,6 +167,8 @@ def _run_task_inner(task: Task, sandbox, models_cfg: Optional[Path],
 
     traj.finished_at = _now()
     report = save_run(traj, task, run_dir)
-    counts = export_datasets(traj, task)
+    # export=False (used by the bench harness) skips harvesting so measurement-only runs never
+    # append to dataset/{sft,dpo,repair}.jsonl. Default True preserves the harvesting behavior.
+    counts = export_datasets(traj, task) if export else {"sft": 0, "dpo": 0, "repair": 0}
     report["dataset_rows"] = counts
     return traj, report

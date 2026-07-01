@@ -18,6 +18,7 @@ env/
 runs/
 dataset/
 workspaces/
+.cache/
 models/
 memory/lessons.jsonl
 

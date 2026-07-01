@@ -285,8 +285,12 @@ def _cmd_format(args: argparse.Namespace) -> int:
     from forgeloop.training.format import build_dpo, build_sft
 
     dd = Path(args.dataset) if args.dataset else None
-    sft_path, sft_n = build_sft(dataset_dir=dd)
-    dpo_path, dpo_n = build_dpo(dataset_dir=dd)
+    _log = lambda m: print(m, file=sys.stderr)
+    sft_path, sft_n = build_sft(dataset_dir=dd, dedup=args.dedup,
+                                drop_test_deletions=args.drop_test_deletions,
+                                max_per_task=args.max_per_task, log=_log)
+    dpo_path, dpo_n = build_dpo(dataset_dir=dd, dedup=args.dedup,
+                                max_per_task=args.max_per_task, log=_log)
     print(f"forgeloop {__version__}  |  formatted harvested data", file=sys.stderr)
     print(f"  SFT rows : {sft_n} -> {sft_path}", file=sys.stderr)
     print(f"  DPO pairs: {dpo_n} -> {dpo_path}", file=sys.stderr)
@@ -303,6 +307,7 @@ def _cmd_loop(args: argparse.Namespace) -> int:
         out_dir=args.out, models_cfg=Path(args.models) if args.models else None,
         iterations=args.iterations, tasks_per_iter=args.tasks_per_iter,
         train_every=args.train_every, emit_mock=not args.no_mock,
+        workers=args.workers,
         log=lambda m: print(m, file=sys.stderr),
     )
     print(json.dumps(summary, indent=2))
@@ -313,11 +318,11 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     from forgeloop.training.eval_gate import ab_gate, evaluate
 
     inc_cfg = Path(args.models) if args.models else None
-    incumbent = evaluate(args.tasks, models_cfg=inc_cfg,
+    incumbent = evaluate(args.tasks, models_cfg=inc_cfg, workers=args.workers,
                          log=lambda m: print(m, file=sys.stderr))
 
     if args.challenger:
-        challenger = evaluate(args.tasks, models_cfg=Path(args.challenger),
+        challenger = evaluate(args.tasks, models_cfg=Path(args.challenger), workers=args.workers,
                               log=lambda m: print(m, file=sys.stderr))
         gate = ab_gate(challenger, incumbent, min_gain=args.min_gain)
         print(f"\n{gate['reason']}  ->  promote={gate['promote']}", file=sys.stderr)
@@ -328,6 +333,33 @@ def _cmd_eval(args: argparse.Namespace) -> int:
           f"({incumbent.solved}/{incumbent.total})", file=sys.stderr)
     print(json.dumps(incumbent.as_dict(), indent=2))
     return 0
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    from forgeloop.bench import run_bench
+
+    models = Path(args.models) if args.models else None
+    report = run_bench(
+        args.tasks, models_cfg=models, k=args.k, best_of_n=args.best_of_n,
+        workers=args.workers, log=lambda m: print(m, file=sys.stderr),
+    )
+    print(f"\nforgeloop {__version__}  |  bench: {report['total']} task(s)  "
+          f"k={report['k']} best_of_n={report['best_of_n']} workers={report['workers']}",
+          file=sys.stderr)
+    print(f"  pass@1 = {report['pass_at_1']:.2f}   "
+          f"pass@{report['k']} = {report['pass_at_k']:.2f}   "
+          f"(avg attempts {report['avg_attempts']}, avg cost ${report['avg_cost']:.6f})",
+          file=sys.stderr)
+    for t in report["tasks"]:
+        mark = "PASS" if t["solved_any"] else "FAIL"
+        print(f"  [{mark}] {t['task_id']}  solved_first={t['solved_first']}", file=sys.stderr)
+
+    payload = json.dumps(report, indent=2)
+    if getattr(args, "out", None):
+        Path(args.out).write_text(payload, encoding="utf-8")
+        print(f"  wrote {args.out}", file=sys.stderr)
+    print(payload)
+    return 0 if report["pass_at_k"] > 0 else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -380,6 +412,12 @@ def build_parser() -> argparse.ArgumentParser:
     fmt = sub.add_parser("format-data",
                          help="format harvested sft/dpo/repair JSONL into training files")
     fmt.add_argument("--dataset", default=None, help="dataset dir (default: dataset/)")
+    fmt.add_argument("--dedup", action="store_true",
+                     help="drop duplicate rows (SFT: prompt+completion+patch; DPO: prompt+chosen+rejected)")
+    fmt.add_argument("--drop-test-deletions", action="store_true",
+                     help="drop SFT rows whose patch deletes/weakens a test (reward hacking)")
+    fmt.add_argument("--max-per-task", type=int, default=None,
+                     help="keep at most N rows per task_id (default: unlimited)")
     fmt.set_defaults(func=_cmd_format)
 
     lp = sub.add_parser("loop",
@@ -396,6 +434,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="train + A/B-gate every N iterations (needs the training venv)")
     lp.add_argument("--no-mock", action="store_true",
                     help="generated tasks are solved by the real --models (not an offline mock)")
+    lp.add_argument("--workers", type=int, default=1,
+                    help="solve tasks concurrently over N threads per iteration (default 1 = sequential)")
     lp.set_defaults(func=_cmd_loop)
 
     ev = sub.add_parser("eval", help="A/B-evaluate model configs on a held-out task set")
@@ -406,7 +446,23 @@ def build_parser() -> argparse.ArgumentParser:
                     help="challenger models.yaml; if given, A/B-gate it against --models")
     ev.add_argument("--min-gain", type=float, default=0.0,
                     help="minimum pass-rate gain for the challenger to be promoted")
+    ev.add_argument("--workers", type=int, default=1,
+                    help="evaluate tasks concurrently over N threads (default 1 = sequential)")
     ev.set_defaults(func=_cmd_eval)
+
+    bench = sub.add_parser("bench",
+                           help="evaluation harness: pass@1 / pass@k / best-of-N lift over a task set")
+    bench.add_argument("--tasks", action="append", default=[], required=True,
+                       help="path to a task YAML to benchmark (repeatable)")
+    bench.add_argument("--models", default=None, help="path to models.yaml")
+    bench.add_argument("--k", type=int, default=1,
+                       help="independent whole-run repeats per task; pass@k over these (default 1)")
+    bench.add_argument("--best-of-n", type=int, default=1,
+                       help="candidates sampled per attempt inside each run (default 1 = off)")
+    bench.add_argument("--workers", type=int, default=1,
+                       help="thread fan-out across the k runs of a task (default 1 = sequential)")
+    bench.add_argument("--out", default=None, help="optional path to also write the JSON report")
+    bench.set_defaults(func=_cmd_bench)
 
     gen = sub.add_parser("generate", help="inject bugs into a passing repo to mint verified tasks")
     gen.add_argument("--repo", required=True, help="path to a PASSING source repo")

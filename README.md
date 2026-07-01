@@ -256,6 +256,23 @@ forgeloop loop --repo path/to/passing_repo --checks "python test_parser.py" \
     --out runs/genetic --models configs/models.anthropic.yaml --no-mock --iterations 3
 ```
 
+## Benchmarking — measure everything
+
+`forgeloop bench` is the evaluation harness: it runs each task through the real verifier via
+`run_task` and reports **pass@1** (one shot), **pass@k** (any of k independent runs), and the
+**best-of-N** lift — the honest scoreboard for every other upgrade. Exit code is 0 iff pass@k > 0.
+
+```bash
+# 3 independent runs per task, sampling 4 candidates per attempt inside each run
+forgeloop bench --tasks examples/tasks/python_empty_input.yaml --k 3 --best-of-n 4
+
+# a whole held-out set, JSON report to a file, runs fanned across threads
+forgeloop bench --tasks a.yaml --tasks b.yaml --k 5 --workers 4 --out bench.json
+```
+
+`--k`/`--best-of-n`/`--workers` all default to 1, so a bare `bench` runs each task once,
+sequentially, through the untouched loop.
+
 **Windows / local-model note.** On some Windows torch builds, `torch` must be imported before
 pydantic or its native DLLs collide (segfault). Run any command that loads a local model
 (`provider: hf`) or trains **through the ML shim**, which imports torch first:

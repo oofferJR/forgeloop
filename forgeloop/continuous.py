@@ -30,6 +30,7 @@ def continuous_loop(
     iterations: int = 1,
     tasks_per_iter: int = 3,
     train_every: int = 0,
+    workers: int = 1,
     emit_mock: bool = True,
     held_out: Optional[list] = None,
     challenger_models_cfg: Optional[Path] = None,
@@ -48,11 +49,22 @@ def continuous_loop(
         summary["generated"] += len(gen)
         log(f"  generated {len(gen)} task(s)")
 
-        for gt in gen:
-            _traj, report = run_task(Task.from_yaml(gt.task_yaml),
-                                     models_cfg=models_cfg, log=lambda m: None)
-            if report["status"] in ("passed", "failed_then_passed"):
-                summary["solved"] += 1
+        if workers > 1:
+            from forgeloop.parallel import solve_tasks
+
+            tasks = [Task.from_yaml(gt.task_yaml) for gt in gen]
+            results = solve_tasks(tasks, models_cfg=models_cfg, workers=workers,
+                                  run_dir_root=out_dir / f"iter{it}" / "runs",
+                                  log=lambda m: None)
+            for _traj, report in results:
+                if report["status"] in ("passed", "failed_then_passed"):
+                    summary["solved"] += 1
+        else:
+            for gt in gen:
+                _traj, report = run_task(Task.from_yaml(gt.task_yaml),
+                                         models_cfg=models_cfg, log=lambda m: None)
+                if report["status"] in ("passed", "failed_then_passed"):
+                    summary["solved"] += 1
         log(f"  solved {summary['solved']}/{summary['generated']} so far")
 
         if train_every and (it + 1) % train_every == 0:

@@ -36,8 +36,30 @@ class EvalResult:
 
 
 def evaluate(task_files, models_cfg: Optional[Path] = None,
-             run_dir: Optional[Path] = None, log=print) -> EvalResult:
-    """Run every task in `task_files` with `models_cfg` and aggregate solve-rate / attempts / cost."""
+             run_dir: Optional[Path] = None, log=print, workers: int = 1) -> EvalResult:
+    """Run every task in `task_files` with `models_cfg` and aggregate solve-rate / attempts / cost.
+
+    workers>1 solves the held-out set concurrently over a thread pool (forgeloop.parallel); the
+    aggregated metrics are identical to the sequential default (workers=1)."""
+    if workers > 1:
+        from forgeloop.parallel import solve_tasks
+
+        results = solve_tasks(task_files, models_cfg=models_cfg, workers=workers,
+                              run_dir_root=Path(run_dir) if run_dir else None,
+                              log=lambda m: None)
+        total = len(results)
+        solved = attempts = 0
+        cost = 0.0
+        for tf, (_traj, report) in zip(task_files, results):
+            if report["status"] in ("passed", "failed_then_passed"):
+                solved += 1
+            attempts += report.get("attempts", 0)
+            cost += report.get("total_cost_usd", 0.0)
+            log(f"  eval {report.get('task_id', Path(tf).stem)}: {report['status']} "
+                f"({report.get('attempts', 0)} attempts)")
+        return EvalResult(total=total, solved=solved,
+                          avg_attempts=(attempts / total if total else 0.0),
+                          avg_cost=(cost / total if total else 0.0))
     total = solved = 0
     attempts = 0
     cost = 0.0
