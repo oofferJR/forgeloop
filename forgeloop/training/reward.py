@@ -16,6 +16,7 @@ from typing import Optional
 from forgeloop.agents.coder import PatchParseError, parse_files_response
 from forgeloop.runtime.patch_apply import PathViolation, materialize_files
 from forgeloop.runtime.sandbox import make_sandbox
+from forgeloop.verifiers import hidden as hidden_mod
 from forgeloop.verifiers.command_verifier import classify_failure, run_verifier
 
 # A removed test/assertion line in the diff — reward hacking we punish hard.
@@ -72,11 +73,17 @@ def score_completion(task, completion_text: str, sandbox,
                             components={"no_change": w.no_change})
 
     checks, passed = run_verifier(sandbox, task)
+    verdict = hidden_mod.evaluate_results(checks)
+    # per-check partial credit stays as today: every non-setup check that passed (visible OR hidden).
     n_pass = sum(1 for c in checks if c.passed and not c.is_setup)
     n_total = sum(1 for c in checks if not c.is_setup)
 
     reward = w.per_check * n_pass
     comp["per_check"] = w.per_check * n_pass
+    if verdict.overfit:
+        # visible checks all pass but a HELD-OUT check failed -> looks green, is wrong. Flag it and
+        # deny the all_pass bonus so overfitting is never rewarded (reward = reality).
+        comp["overfit_flag"] = True
     if passed:
         reward += w.all_pass
         comp["all_pass"] = w.all_pass

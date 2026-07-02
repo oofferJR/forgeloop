@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 
 from . import repo_cache
+from . import seal as _seal
 
 _IGNORE = shutil.ignore_patterns(
     ".git", "__pycache__", "*.pyc", ".venv", "venv", "env",
@@ -46,7 +47,7 @@ def _write_local_excludes(workspace: Path) -> None:
 
 
 def prepare_workspace(source: str, workspace: Path, base_commit: str = "HEAD",
-                      use_cache: bool | None = None) -> str:
+                      use_cache: bool | None = None, seal_history: bool = False) -> str:
     """Materialize `source` into `workspace` and return the resolved base commit sha."""
     workspace = Path(workspace)
     if workspace.exists():
@@ -74,6 +75,9 @@ def prepare_workspace(source: str, workspace: Path, base_commit: str = "HEAD",
         _write_local_excludes(workspace)
         if base_commit and base_commit != "HEAD":
             _git(["checkout", "--quiet", base_commit], cwd=workspace)
+        if seal_history:
+            # Kill the history-mining vector: drop upstream history + origin, keep the working tree.
+            return _seal.seal_history(workspace)
         return _git(["rev-parse", "HEAD"], cwd=workspace)
 
     if not src.exists():

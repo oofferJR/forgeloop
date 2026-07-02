@@ -56,7 +56,7 @@ def test_docker_run_command_shape(monkeypatch):
 
     # Don't touch real git: just record the prepared workspace path.
     monkeypatch.setattr(docker_sandbox.git_ops, "prepare_workspace",
-                        lambda src, ws, base: "deadbeef")
+                        lambda src, ws, base, **kw: "deadbeef")
 
     def fake_run(argv, **kwargs):
         calls.append(argv)
@@ -89,7 +89,7 @@ def test_docker_run_command_shape(monkeypatch):
 
 def test_network_opt_in_drops_network_none(monkeypatch):
     monkeypatch.setattr(docker_sandbox.git_ops, "prepare_workspace",
-                        lambda src, ws, base: "x")
+                        lambda src, ws, base, **kw: "x")
     monkeypatch.setattr(docker_sandbox.subprocess, "run",
                         lambda argv, **kw: _FakeProc(stdout="a1b2c3d4e5f6\n"))
     sb = docker_sandbox.DockerSandbox(_task("python", network=True), Path("/tmp/run"))
@@ -150,7 +150,7 @@ def test_docker_available_false_when_cli_missing(monkeypatch):
 def test_prepare_raises_on_empty_container_id(monkeypatch):
     """docker run exiting 0 with empty stdout must fail loudly at prepare(), not later."""
     monkeypatch.setattr(docker_sandbox.git_ops, "prepare_workspace",
-                        lambda src, ws, base: "base")
+                        lambda src, ws, base, **kw: "base")
     monkeypatch.setattr(docker_sandbox.subprocess, "run",
                         lambda argv, **kw: _FakeProc(returncode=0, stdout="   \n"))
     sb = docker_sandbox.DockerSandbox(_task("python"), Path("/tmp/run"))

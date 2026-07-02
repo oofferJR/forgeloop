@@ -204,7 +204,8 @@ class E2BSandbox(Sandbox):
     def prepare(self) -> str:
         # 1) Prepare the workspace on the HOST first (same as LocalSandbox/DockerSandbox).
         self.base = git_ops.prepare_workspace(
-            self.task.repo_url, self.workspace, self.task.base_commit
+            self.task.repo_url, self.workspace, self.task.base_commit,
+            seal_history=self.task.verifier.seal_history,
         )
         # 2) Boot the remote microVM and upload the workspace. Lazy import keeps this module
         #    importable with no SDK installed.

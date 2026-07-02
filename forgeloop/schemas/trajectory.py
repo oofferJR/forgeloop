@@ -21,6 +21,7 @@ class CheckResult(BaseModel):
     duration_s: float = 0.0
     is_setup: bool = False
     timed_out: bool = False
+    is_hidden: bool = False  # a held-out check (invisible to the coder); a hidden failure fails the verdict
 
     @property
     def passed(self) -> bool:

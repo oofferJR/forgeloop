@@ -108,7 +108,8 @@ class DockerSandbox(Sandbox):
     def prepare(self) -> str:
         # Prepare the workspace on the host first so the mount has content.
         self.base = git_ops.prepare_workspace(
-            self.task.repo_url, self.workspace, self.task.base_commit
+            self.task.repo_url, self.workspace, self.task.base_commit,
+            seal_history=self.task.verifier.seal_history,
         )
         try:
             proc = subprocess.run(

@@ -81,6 +81,25 @@ clear "install Docker Desktop" error rather than silently running on the host. V
 live in `docker/` (`python.Dockerfile`, `rust.Dockerfile`); see `docker/README.md`. `LocalSandbox`
 is **not** an isolation boundary — `DockerSandbox` is.
 
+### Hardening the judge — hidden checks & history sealing
+
+Two OFF-by-default verifier fields harden the judge against reward hacking:
+
+```yaml
+verifier:
+  checks:
+    - python test_parser.py        # VISIBLE — the coder is graded on these
+  hidden_checks:                   # HELD OUT — run by the real toolchain, never shown to the coder
+    - python test_edge_cases.py    #   a patch that passes `checks` but fails a hidden check = overfit -> FAILED
+  seal_history: true               # replace cloned .git with a fresh single-commit repo (no history to mine)
+```
+
+`hidden_checks` are executed by the same real verifier but are held out of the coder prompt, so a
+patch that overfits the visible checks is caught and counted as FAILED (and flagged `overfit_flag`
+in the reward). `seal_history` strips upstream git history and the origin remote from the cloned
+workspace (working tree untouched), removing the history-mining shortcut. Both default off —
+existing tasks are unchanged.
+
 ### E2BSandbox — Firecracker microVM isolation (untrusted repos)
 
 For genuinely untrusted, real-world repos, `E2BSandbox` runs verifier `setup` + `checks` inside an
@@ -185,6 +204,26 @@ break anything (or break the harness) are skipped.
 forgeloop generate --repo path/to/passing_repo --language python \
     --checks "python -m pytest -rA test_parser.py" --out examples/tasks/generated/ --n 5
 ```
+
+## Auditing the judge (verify-verifier)
+
+`reward = reality` only holds if the verifier itself is sound. Before trusting a task's checks to
+grade a policy, audit them — mechanically, with pure real execution and zero models:
+
+```bash
+forgeloop verify-verifier --task examples/tasks/<task>.yaml [--mutants 50] [--out audit.json]
+```
+
+It runs two audits against the task's real checks:
+- **Hackability gauntlet:** throws degenerate/cheating patches (no-op, stdout-spoof, test-deletion,
+  hardcoded-return) at the verifier and reports the gameability score = fraction of cheats the
+  real verifier correctly rejected.
+- **Mutation-score gate:** mutates the known-good source and reports the kill rate = fraction of
+  mutants the checks turn red — an executed measure of how discriminative the checks are.
+
+Human summary goes to stderr, machine JSON to stdout. Exit 0 if the judge looks strong
+(gameability 1.0 and kill rate >= 0.5), else 1. A weak verifier is fixed BEFORE training, never
+patched with a model-as-judge.
 
 ## Ingestion — tasks from the real world
 

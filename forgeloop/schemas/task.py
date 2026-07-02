@@ -26,6 +26,13 @@ class VerifierSpec(BaseModel):
     network: bool = False  # DockerSandbox: opt into network (default --network none)
     setup: list[str] = Field(default_factory=list)
     checks: list[str] = Field(default_factory=list)
+    # Held-out checks: run by the REAL toolchain but NEVER serialized into the coder prompt
+    # (build_coder_user emits no checks, so these are naturally invisible). A patch that passes
+    # `checks` but fails a hidden check is overfit -> counted FAILED. Empty (default) = today.
+    hidden_checks: list[str] = Field(default_factory=list)
+    # Replace the cloned .git with a fresh single-commit repo before checks run, so upstream
+    # history + origin remote cannot be mined for the fix. Default False = full history kept (today).
+    seal_history: bool = False
 
 
 class Limits(BaseModel):

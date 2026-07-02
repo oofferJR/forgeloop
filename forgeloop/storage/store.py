@@ -103,8 +103,14 @@ def export_datasets(trajectory: Trajectory, task: Task,
         cur, nxt = attempts[i], attempts[i + 1]
         if cur.verdict.value != "failed":
             continue
-        first_fail = next((c for c in cur.checks if not c.passed), None)
-        error = ((first_fail.stderr or first_fail.stdout) if first_fail else "")[-4000:]
+        # Only train repair on VISIBLE-check failures. A hidden/held-out check must never leak
+        # its command or output into the corpus (that would teach the model the held-out test).
+        first_fail = next((c for c in cur.checks
+                           if not c.passed and not getattr(c, "is_hidden", False)), None)
+        if first_fail is None:
+            # The attempt failed only on a hidden check -> no non-leaky repair example to emit.
+            continue
+        error = ((first_fail.stderr or first_fail.stdout) or "")[-4000:]
         _append_jsonl(dataset_dir / "repair.jsonl", {
             **meta,
             "kind": "repair",

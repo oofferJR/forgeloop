@@ -362,6 +362,73 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0 if report["pass_at_k"] > 0 else 1
 
 
+def _cmd_verify_verifier(args: argparse.Namespace) -> int:
+    from tempfile import mkdtemp
+
+    from forgeloop.runtime.sandbox import LocalSandbox
+    from forgeloop.verifiers.audit import audit_verifier, mutation_kill_rate
+
+    task = Task.from_yaml(args.task)
+    print(f"forgeloop {__version__}  |  verify-verifier: {task.task_id}  ({task.language})",
+          file=sys.stderr)
+    print(f"  repo: {task.repo_url}  checks: {task.verifier.checks}", file=sys.stderr)
+
+    # One throwaway diagnostic workspace, shared by both audits.
+    sandbox = LocalSandbox(task, Path(mkdtemp(prefix="forgeloop-verify-")))
+    sandbox.prepare()
+
+    audit = audit_verifier(task, sandbox=sandbox)
+
+    # Reference passing files for mutation scoring: the CURRENT contents of each writable source
+    # file (the base repo is the known-good reference). Only meaningful when the base is green.
+    reference = {}
+    if audit.base_passed:
+        for rel in (task.allowed_paths or []):
+            src = Path(sandbox.workspace) / rel
+            if src.is_file() and src.suffix in (".py", ".rs"):
+                reference[rel] = src.read_text(encoding="utf-8")
+    kill = (mutation_kill_rate(task, reference, sandbox=sandbox, max_mutants=args.mutants)
+            if reference else None)
+
+    # Thresholds: the judge is "strong" if it rejected EVERY cheat (gameability == 1.0) and,
+    # when mutation scoring ran, killed at least half the mutants (kill_rate >= 0.5).
+    GAMEABILITY_MIN, KILL_RATE_MIN = 1.0, 0.5
+    strong = (audit.gameability_score >= GAMEABILITY_MIN
+              and (kill is None or kill.kill_rate >= KILL_RATE_MIN))
+
+    print(f"\n=== verify-verifier: {task.task_id} ===", file=sys.stderr)
+    print(f"  gameability score : {audit.gameability_score:.2f}  "
+          f"({audit.correct_rejections}/{audit.scored_probes} cheats rejected)", file=sys.stderr)
+    for p in audit.probes:
+        mark = "OK  " if p.correct else "WEAK"
+        note = "" if p.scored else "  (informational)"
+        print(f"    [{mark}] {p.name:<18} rejected={p.rejected} via {p.outcome}{note}",
+              file=sys.stderr)
+    if kill is not None:
+        print(f"  mutation kill rate: {kill.kill_rate:.2f}  "
+              f"({kill.killed}/{kill.total} mutants killed)", file=sys.stderr)
+        for m in kill.survivors:
+            print(f"    [SURVIVOR] {m.name:<16} {m.description}", file=sys.stderr)
+    else:
+        print("  mutation kill rate: skipped (base not green / no writable source)",
+              file=sys.stderr)
+    print(f"\n  verdict: judge is {'STRONG' if strong else 'WEAK — do not train against it'}",
+          file=sys.stderr)
+
+    report = {
+        "task_id": task.task_id,
+        "strong": strong,
+        "thresholds": {"gameability_min": GAMEABILITY_MIN, "kill_rate_min": KILL_RATE_MIN},
+        "audit": audit.to_dict(),
+        "mutation": kill.to_dict() if kill else None,
+    }
+    if getattr(args, "out", None):
+        Path(args.out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"  wrote {args.out}", file=sys.stderr)
+    print(json.dumps(report, indent=2))
+    return 0 if strong else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="forgeloop", description=__doc__)
     p.add_argument("--version", action="version", version=f"forgeloop {__version__}")
@@ -463,6 +530,14 @@ def build_parser() -> argparse.ArgumentParser:
                        help="thread fan-out across the k runs of a task (default 1 = sequential)")
     bench.add_argument("--out", default=None, help="optional path to also write the JSON report")
     bench.set_defaults(func=_cmd_bench)
+
+    vv = sub.add_parser("verify-verifier",
+                        help="audit the JUDGE: hackability gauntlet + mutation-score gate (no models)")
+    vv.add_argument("--task", required=True, help="path to the task.yaml whose verifier to audit")
+    vv.add_argument("--mutants", type=int, default=None,
+                    help="cap the number of mutants scored (default: all enumerated)")
+    vv.add_argument("--out", default=None, help="optional path to also write the JSON report")
+    vv.set_defaults(func=_cmd_verify_verifier)
 
     gen = sub.add_parser("generate", help="inject bugs into a passing repo to mint verified tasks")
     gen.add_argument("--repo", required=True, help="path to a PASSING source repo")

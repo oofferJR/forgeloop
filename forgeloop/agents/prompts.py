@@ -43,7 +43,9 @@ def build_coder_user(task, context, prior_attempts, debug_note: str = "") -> str
         parts.append("\n# Your previous attempt FAILED — fix it")
         parts.append(f"Failure type: {last.failure_type}")
         parts.append(f"Summary: {last.failure_summary}")
-        fails = [c for c in last.checks if not c.passed]
+        # Held-out (hidden) checks must NEVER leak to the coder — not even as repair feedback,
+        # or the policy could overfit to them on retry. Only surface visible-check failures.
+        fails = [c for c in last.checks if not c.passed and not getattr(c, "is_hidden", False)]
         if fails:
             c = fails[0]
             out = (c.stderr or c.stdout or "").strip()
@@ -94,7 +96,8 @@ def build_debugger_user(task, attempt) -> str:
         f"Failure type: {attempt.failure_type}",
         f"Summary: {attempt.failure_summary}",
     ]
-    fails = [c for c in attempt.checks if not c.passed]
+    # Never surface a hidden/held-out check to the debugger (it would leak into the repair note).
+    fails = [c for c in attempt.checks if not c.passed and not getattr(c, "is_hidden", False)]
     if fails:
         c = fails[0]
         out = (c.stderr or c.stdout or "").strip()

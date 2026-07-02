@@ -39,7 +39,8 @@ class LocalSandbox(Sandbox):
 
     def prepare(self) -> str:
         self.base = git_ops.prepare_workspace(
-            self.task.repo_url, self.workspace, self.task.base_commit
+            self.task.repo_url, self.workspace, self.task.base_commit,
+            seal_history=self.task.verifier.seal_history,
         )
         return self.base
 

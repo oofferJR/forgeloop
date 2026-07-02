@@ -39,6 +39,15 @@ def run_verifier(sandbox: Sandbox, task: Task) -> tuple[list[CheckResult], bool]
         if not cr.passed:
             all_passed = False
 
+    # HELD-OUT checks: executed by the real toolchain but never shown to the coder. A hidden
+    # failure sinks the verdict even when every visible check is green (visible-test-overfit guard).
+    for cmd in task.verifier.hidden_checks:
+        cr = _to_check(sandbox.run(cmd, timeout))
+        cr.is_hidden = True
+        results.append(cr)
+        if not cr.passed:
+            all_passed = False
+
     # checks list must be non-empty to count as a real pass
     if not task.verifier.checks:
         all_passed = False
