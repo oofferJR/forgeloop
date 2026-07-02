@@ -288,7 +288,8 @@ OPERATORS: dict[str, Operator] = {
 
 
 def mutate_text(text: str, language: str, file: str,
-                operators: list[str] | None = None) -> list[Mutation]:
+                operators: list[str] | None = None,
+                include_ast: bool = False) -> list[Mutation]:
     """Run every (selected) operator over `text` and return all single-site mutations.
 
     `language` is currently advisory — operators self-detect Python vs Rust syntax —
@@ -308,6 +309,17 @@ def mutate_text(text: str, language: str, file: str,
             # an operator must never crash generation; skip on any failure
             cands = []
         for mut in cands:
+            if mut.mutated_text == text:
+                continue
+            key = f"{mut.name}::{mut.mutated_text}"
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(mut)
+    if include_ast:
+        # Lazy import to avoid an import cycle (ast_mutations imports Mutation from this module).
+        from forgeloop.generators.ast_mutations import ast_mutate_text
+        for mut in ast_mutate_text(text, language, file):
             if mut.mutated_text == text:
                 continue
             key = f"{mut.name}::{mut.mutated_text}"

@@ -23,6 +23,33 @@ training:
   use_vllm: false               # true -> trl uses vLLM to sample GRPO completions (much faster)
   vllm_mode: colocate           # colocate (same GPU as training) | server (separate vLLM server)
   vllm_gpu_memory_utilization: 0.3  # fraction of GPU mem vLLM may claim alongside the trainer
+  # --- Upgrade 1: CIPO correction-RL (opt-in via `forgeloop train --cipo --rl-task <task>.yaml`). OFF by default.
+  # correction_file: dataset/repair.jsonl     # harvested (broken patch + real verifier error -> fix) rows
+  # regression_penalty: 4.0                    # subtract this per check the repair breaks that the broken patch was passing
+  # cipo_out_dir: models/forgeloop-cipo-lora   # CIPO adapter output dir
+  # --- DeepSWE GRPO++ compact filtering (OFF by default; strictly additive) ---
+  # MASK budget-truncated / timeout trajectories so the policy is NEVER rewarded — and never punished
+  # as if simply wrong — for giving up (a budget-truncated trajectory is uninformative, not incorrect).
+  # The masked sample gets the unmasked-group-mean reward => ~0 mean-centered GRPO advantage.
+  # compact_filter: false          # true -> apply compact filtering to the GRPO reward vector
+  # mask_timeout: true             # mask trajectories whose executed failure_type == timeout
+  # mask_truncated: true           # mask completions cut off at the generation budget
+  # DeepSWE GRPO++ passthrough knobs -> GRPOConfig. UNSET by default (omitted entirely); _supported()
+  # drops any the installed trl's GRPOConfig doesn't define, so an old trl silently ignores them.
+  # Set these only on the trl>=0.14 GPU box.
+  # grpo_loss_type: dr_grpo                 # GRPOConfig.loss_type
+  # grpo_epsilon_high: 0.28                 # GRPOConfig.epsilon_high (asymmetric clip-higher)
+  # grpo_scale_rewards: false               # GRPOConfig.scale_rewards
+  # grpo_beta: 0.0                          # GRPOConfig.beta (KL coefficient)
+  # grpo_mask_truncated_completions: true   # GRPOConfig.mask_truncated_completions (trl per-token loss mask)
+  # --- Frontier curriculum (OPTIONAL, OFF by default) ---
+  # The `forgeloop curriculum` subcommand takes its inputs entirely from the CLI (--bench / --out /
+  # --dead-floor) and needs NO config keys to run. These commented keys are ONLY a convenience anchor if
+  # you later teach a GRPO driver to read a default schedule path + dead_floor from training.yaml; they
+  # are inert unless such wiring is added. Leaving them commented keeps default behavior byte-identical.
+  # curriculum_bench_file: bench.json          # produced by `forgeloop bench --out bench.json`
+  # curriculum_schedule_file: schedule.json    # produced by `forgeloop curriculum --bench bench.json --out schedule.json`
+  # curriculum_dead_floor: 0.0                 # small exploration weight for never-solved (dead) tasks; 0 = off
 
 # Trained verifier (ORM) config. Run: forgeloop train-verifier --config configs/training.yaml [--dry-run|--smoke]
 # The ORM predicts P(real verifier passes) for a candidate patch, harvested for free from runs/.

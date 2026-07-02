@@ -87,6 +87,8 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         verifier_checks=args.checks,
         out_dir=args.out,
         n=args.n,
+        backtranslate=getattr(args, "backtranslate", False),
+        include_ast=getattr(args, "ast_mutations", False),
         log=lambda m: print(m, file=sys.stderr),
     )
 
@@ -254,6 +256,21 @@ def _cmd_train(args: argparse.Namespace) -> int:
                           "out_dir": out}, indent=2))
         return 0
 
+    if args.cipo:
+        from forgeloop.training.train_cipo import cipo_dry_run, train_cipo
+
+        if not args.rl_task:
+            print("error: --cipo requires --rl-task <task.yaml>", file=sys.stderr)
+            return 2
+        if args.dry_run:
+            print(json.dumps(cipo_dry_run(cfg, args.rl_task), indent=2))
+            return 0
+        out = train_cipo(cfg, args.rl_task, smoke=args.smoke,
+                         log=lambda m: print(m, file=sys.stderr))
+        print(json.dumps({"trained": True, "method": "cipo", "smoke": args.smoke,
+                          "out_dir": out}, indent=2))
+        return 0
+
     if args.dry_run:
         print(json.dumps(dry_run(cfg), indent=2))
         return 0
@@ -367,6 +384,40 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0 if report["pass_at_k"] > 0 else 1
 
 
+def _cmd_curriculum(args: argparse.Namespace) -> int:
+    from forgeloop.training.curriculum import frontier_schedule, write_schedule
+
+    bench_path = Path(args.bench)
+    try:
+        report = json.loads(bench_path.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001 - clean message, not a traceback
+        print(f"error: could not read bench JSON {bench_path}: {e}", file=sys.stderr)
+        return 2
+
+    if args.out:
+        schedule = write_schedule(report, args.out, dead_floor=args.dead_floor)
+    else:
+        schedule = frontier_schedule(report, dead_floor=args.dead_floor)
+
+    tot = schedule["totals"]
+    print(f"forgeloop {__version__}  |  curriculum from: {bench_path}  (k={schedule['k']})",
+          file=sys.stderr)
+    print(f"  buckets: frontier={tot['frontier']}  dead={tot['dead']}  "
+          f"saturated={tot['saturated']}  (dead_floor={schedule['dead_floor']}, "
+          f"normalized={schedule['normalized']})", file=sys.stderr)
+    # Show the highest-weight (most learnable) tasks first.
+    top = sorted(schedule["schedule"], key=lambda r: r["weight"], reverse=True)[:10]
+    for r in top:
+        print(f"  [{r['bucket']:<9}] {r['task_id']:<28} rate={r['pass_rate']:.3f}  "
+              f"weight={r['weight']:.4f}", file=sys.stderr)
+    if args.out:
+        print(f"  wrote {args.out}", file=sys.stderr)
+
+    # machine-readable schedule on stdout (feed straight to a GRPO sampler)
+    print(json.dumps(schedule, indent=2))
+    return 0 if tot["frontier"] > 0 else 1
+
+
 def _cmd_verify_verifier(args: argparse.Namespace) -> int:
     from tempfile import mkdtemp
 
@@ -470,6 +521,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="DPO training on preference pairs (chosen vs rejected); default is SFT")
     tr.add_argument("--grpo", action="store_true",
                     help="GRPO RL training against the verifier-grounded reward (needs --rl-task)")
+    tr.add_argument("--cipo", action="store_true",
+                    help="CIPO correction-RL: repair broken patches; reward = real verifier MINUS "
+                         "a regression penalty (needs --rl-task)")
     tr.add_argument("--rl-task", default=None,
                     help="task YAML whose verifier defines the RL reward (for --grpo)")
     tr.set_defaults(func=_cmd_train)
@@ -540,6 +594,17 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--out", default=None, help="optional path to also write the JSON report")
     bench.set_defaults(func=_cmd_bench)
 
+    cur = sub.add_parser("curriculum",
+                         help="bucket bench pass@k into a frontier-weighted GRPO sampling schedule")
+    cur.add_argument("--bench", required=True,
+                     help="path to a bench.json report (from `forgeloop bench --out bench.json`)")
+    cur.add_argument("--out", default=None,
+                     help="optional path to also write the frontier-weighted schedule JSON")
+    cur.add_argument("--dead-floor", type=float, default=0.0,
+                     help="small exploration weight for never-solved (dead) tasks "
+                          "(default 0.0 = don't sample dead tasks)")
+    cur.set_defaults(func=_cmd_curriculum)
+
     vv = sub.add_parser("verify-verifier",
                         help="audit the JUDGE: hackability gauntlet + mutation-score gate (no models)")
     vv.add_argument("--task", required=True, help="path to the task.yaml whose verifier to audit")
@@ -558,6 +623,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="a verifier check command (repeatable)")
     gen.add_argument("--out", required=True, help="output directory for generated tasks")
     gen.add_argument("--n", type=int, default=5, help="max number of tasks to emit (default: 5)")
+    gen.add_argument("--backtranslate", action="store_true",
+                     help="write each issue FROM the executed fail->pass evidence (symptom-first, "
+                          "fix-free); deterministic offline template unless a provider is wired in")
+    gen.add_argument("--ast-mutations", action="store_true",
+                     help="also enumerate SWE-smith-style AST bug families (python only); OFF by default")
     gen.set_defaults(func=_cmd_generate)
 
     ing = sub.add_parser("ingest", help="build tasks from SWE-bench instances or a GitHub issue")

@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 _SMOKE_MODEL = "hf-internal-testing/tiny-random-LlamaForCausalLM"
 
@@ -50,6 +51,24 @@ class TrainConfig:
     vllm_gpu_memory_utilization: float = 0.3
     seed: int = 0
     dense_reward: bool = False    # Batch-2 P: execution-derived dense partial credit in GRPO reward (OFF by default)
+    # --- Upgrade 1: CIPO correction-RL (OFF by default; opt-in via `train --cipo`). These fields
+    # alter NO existing path — they are only read by train_cipo / correction.correction_dry_run.
+    correction_file: str = "dataset/repair.jsonl"        # harvested (broken patch + verifier error -> fix) rows
+    cipo_out_dir: str = "models/forgeloop-cipo-lora"     # CIPO adapter output dir
+    regression_penalty: float = 4.0                      # penalty per check the repair breaks vs the broken patch
+    # --- DeepSWE GRPO++ compact filtering (OFF by default; ADDITIVE) ---
+    # MASK budget-truncated / timeout trajectories so the policy is neither rewarded nor punished
+    # for giving up (uninformative, not incorrect). See forgeloop/training/compact_filter.py.
+    compact_filter: bool = False   # master toggle: apply compact filtering to the GRPO reward vector
+    mask_timeout: bool = True       # mask trajectories whose executed failure_type == timeout
+    mask_truncated: bool = True      # mask completions cut off at the generation budget
+    # DeepSWE GRPO++ passthrough knobs -> GRPOConfig (Optional, default None so _supported drops them
+    # on old trl -> no behavior change). Set only on the trl>=0.14 GPU box.
+    grpo_loss_type: Optional[str] = None                  # GRPOConfig.loss_type (e.g. 'dr_grpo')
+    grpo_epsilon_high: Optional[float] = None             # GRPOConfig.epsilon_high (asymmetric clip)
+    grpo_scale_rewards: Optional[bool] = None             # GRPOConfig.scale_rewards
+    grpo_beta: Optional[float] = None                     # GRPOConfig.beta (KL coef)
+    grpo_mask_truncated_completions: Optional[bool] = None  # GRPOConfig.mask_truncated_completions
 
     @classmethod
     def from_yaml(cls, path) -> "TrainConfig":

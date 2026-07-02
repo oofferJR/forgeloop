@@ -31,6 +31,21 @@ training:
   use_vllm: true
   vllm_mode: colocate     # colocate: vLLM shares this GPU. server: point at a separate `trl vllm-serve`.
   vllm_gpu_memory_utilization: 0.45  # vLLM may claim ~45% of the 24 GB; trainer keeps the rest
+  # --- Upgrade 1: CIPO correction-RL (opt-in via `forgeloop train --cipo --rl-task <task>.yaml`). OFF by default.
+  # correction_file: dataset/repair.jsonl        # harvested (broken patch + real verifier error -> fix) rows
+  # regression_penalty: 4.0                       # subtract this per check the repair breaks vs the broken patch
+  # cipo_out_dir: models/forgeloop-cipo-lora-7b   # CIPO adapter output dir (7B profile)
+  # --- DeepSWE GRPO++ compact filtering (OFF by default; strictly additive) ---
+  # Mask budget-truncated / timeout trajectories out of the GRPO update (uninformative, not wrong).
+  # compact_filter: false          # true -> apply compact filtering to the GRPO reward vector
+  # mask_timeout: true             # mask executed-timeout trajectories
+  # mask_truncated: true           # mask completions cut off at the generation budget
+  # DeepSWE GRPO++ knobs -> GRPOConfig (needs trl>=0.14; _supported drops unknowns on older trl).
+  # grpo_loss_type: dr_grpo
+  # grpo_epsilon_high: 0.28
+  # grpo_scale_rewards: false
+  # grpo_beta: 0.0
+  # grpo_mask_truncated_completions: true   # trl>=0.14 per-token loss mask (complements the reward-mean substitution)
 
 # Verifier ORM (outcome reward model) — also 7B QLoRA on 24 GB. Trains on harvested runs/ verdicts.
 verifier:

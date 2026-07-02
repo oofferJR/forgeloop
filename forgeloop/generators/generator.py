@@ -142,6 +142,9 @@ def generate_tasks(
     candidate_timeout: int = 120,
     emit_mock: bool = True,
     work_root: str | Path | None = None,
+    backtranslate: bool = False,
+    provider=None,
+    include_ast: bool = False,
     log=print,
 ) -> list[GeneratedTask]:
     """Generate up to `n` verified bug-injection tasks from a passing repo.
@@ -185,7 +188,7 @@ def generate_tasks(
     for rel in sources:
         text = (sandbox.workspace / rel).read_text(encoding="utf-8")
         originals[rel] = text
-        candidates.extend(mutate_text(text, language, rel))
+        candidates.extend(mutate_text(text, language, rel, include_ast=include_ast))
     log(f"  {len(candidates)} candidate mutation(s) generated")
     if max_candidates and len(candidates) > max_candidates:
         candidates = candidates[:max_candidates]
@@ -225,11 +228,18 @@ def generate_tasks(
         }, indent=2), encoding="utf-8")
 
         # Step 4c: emit the Task YAML pointing at the buggy seed repo.
-        issue = (
-            f"A regression was introduced in {mut.file}. "
-            f"The verifier fails: {summary}. "
-            f"Find and fix it without changing tests."
-        )
+        if backtranslate:
+            # Issue BACK-TRANSLATION: write the issue FROM the executed fail->pass evidence,
+            # symptom-first, WITHOUT naming the fix. provider optional (deterministic offline
+            # template when None). Lazy import keeps generator's import surface unchanged by default.
+            from forgeloop.generators.backtranslate import build_issue
+            issue = build_issue(mut.name, ftype, summary, mut.description, mut.file, provider)
+        else:
+            issue = (
+                f"A regression was introduced in {mut.file}. "
+                f"The verifier fails: {summary}. "
+                f"Find and fix it without changing tests."
+            )
         task_obj = {
             "task_id": task_id,
             # Absolute path so the emitted YAML resolves correctly regardless of the CWD it

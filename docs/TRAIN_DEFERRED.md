@@ -244,6 +244,173 @@ import blocks in `forgeloop/training/train_lora.py:train_dpo` and
 
 ---
 
+## 6. CIPO correction-RL (Upgrade 1 — reward = reality, arxiv 2605.14539)
+
+CIPO folds the **repair loop** into the RL objective. Each training example is a REAL failed patch
+plus the REAL verifier tool output that rejected it (harvested for free into `dataset/repair.jsonl`
+by every `run`). The policy samples a **repair**; the reward is the **real verifier re-executed** on
+that repair, MINUS a **regression penalty** — `regression_penalty` per check the repair breaks that
+the broken/baseline patch was already passing. No model scores anything: the correction prompt is
+built from harvested data (`forgeloop/training/correction.py`), and every reward number comes from
+what actually EXECUTED (`forgeloop/training/reward.py`). A repair that breaks a previously-passing
+check can never score as if it were free.
+
+```bash
+# Plan-only (no torch; runs anywhere). Reports the correction-example count + regression penalty.
+python -m forgeloop.cli train --cipo --dry-run --rl-task examples/tasks/python_empty_input.yaml
+
+# REAL CIPO on the GPU box — needs trl >= 0.14 (GRPOTrainer) + CUDA, same floor as GRPO.
+# Windows GPU box: python scripts/forgeloop_ml.py train --cipo --rl-task <task>.yaml
+python -m forgeloop.cli train --cipo --rl-task <task>.yaml --config configs/training.yaml
+#    -> models/forgeloop-cipo-lora
+```
+
+Like `--grpo`, `--cipo` requires `--rl-task` and the task must have at least one `verifier.check`
+or the dry-run raises. The knobs (`correction_file`, `regression_penalty`, `cipo_out_dir`) are
+OFF-by-default keys under `training:` (commented in `configs/training.yaml` and
+`configs/training.24gb.yaml`). The dry-run is proven locally (it reads the real `dataset/repair.jsonl`
+and reports the example count); the **real run is deferred** to the GPU box exactly like GRPO —
+the CPU-pinned `trl 0.12.2` has no `GRPOConfig`/`GRPOTrainer`, so a real `train --cipo` raises
+`RuntimeError("CIPO (correction-RL) needs: ... trl ...")` until `trl>=0.14` + CUDA are installed
+(section 5's version table applies unchanged).
+
+| Capability | Proven on this CPU box? | Where it really runs |
+|---|---|---|
+| `train --cipo --dry-run` (correction plan) | **Yes** (no torch) | n/a |
+| Real CIPO RL (`train --cipo`) | **No** — trl 0.12.2 lacks GRPOTrainer | Linux + GPU box |
+
+---
+
+## 7. GRPO++ compact filtering (DeepSWE) — mask budget-truncated trajectories
+
+DeepSWE's **compact filtering** removes *uninformative* trajectories from the GRPO update instead of
+scoring them. A trajectory that hit the **timeout / max-context / max-generation** budget is
+**uninformative, not incorrect**: rewarding it teaches nothing, and punishing it (score 0 / negative)
+teaches the policy to fear *giving up* even when it was on the right track but merely slow — a
+spurious signal. So we **mask** these samples: the policy is neither rewarded nor punished for them.
+
+**OFF by default and strictly additive.** With `compact_filter: false` (the default) the GRPO reward
+vector is **byte-identical to today** — the filter is simply never applied. It also composes with
+Batch-2 dense partial credit: compact filtering runs on the **FINAL** reward vector regardless of
+whether `dense_reward` is on.
+
+```yaml
+# configs/training.yaml (or training.24gb.yaml) -> training:
+training:
+  compact_filter: true     # apply compact filtering to the GRPO reward vector
+  mask_timeout: true       # mask trajectories whose EXECUTED failure_type == timeout
+  mask_truncated: true     # mask completions cut off at the generation budget
+```
+
+**What gets masked** (`forgeloop/training/compact_filter.py::should_mask`):
+- **timeout** — the real verifier's toolchain killed a check for running past the time budget
+  (`command_verifier.classify_failure` -> `"timeout"`). Gated by `mask_timeout`.
+- **truncated** — the completion looks cut off at the generation budget: its **character** length
+  reached a conservative char proxy of `max_completion_length` (which is in **tokens**) **and** it
+  ends with no natural terminator (closed code fence, closed brace/paren, `.`, `;`, …). Both
+  conditions are required, so a short or a long-but-completed answer is never masked. Gated by
+  `mask_truncated`.
+
+**How masking neutralizes a sample.** GRPO computes a **mean-centered** advantage
+`A_i = r_i - mean(r_group)`. `apply_compact_filter` replaces each masked sample's reward with the
+**mean of the unmasked rewards**, so a masked sample lands at advantage ~0 and contributes ~0
+gradient — the **CPU-buildable equivalent** of a per-token loss mask. Edge cases: no masks -> vector
+unchanged; **all** masked -> zeros. On the **trl>=0.14 GPU box** you can *additionally* set
+`grpo_mask_truncated_completions: true` for trl's true per-token loss mask; the two are complementary.
+
+**DeepSWE GRPO++ passthrough knobs** (`OFF` / unset by default). These map to `GRPOConfig` and are
+**only** forwarded when set and **never on `--smoke`**; `_supported(GRPOConfig.__init__, …)` drops any
+knob the installed trl's `GRPOConfig` doesn't define, so an **old trl silently ignores them** (no
+behavior change, no error — same safety contract as `use_vllm`). Set them only on the trl>=0.14 box:
+
+| TrainConfig field | GRPOConfig kwarg | notes |
+|---|---|---|
+| `grpo_loss_type` | `loss_type` | e.g. `dr_grpo` (Dr. GRPO length-unbiased loss) |
+| `grpo_epsilon_high` | `epsilon_high` | asymmetric clip-higher (DeepSWE) |
+| `grpo_scale_rewards` | `scale_rewards` | disable std-scaling of rewards |
+| `grpo_beta` | `beta` | KL coefficient |
+| `grpo_mask_truncated_completions` | `mask_truncated_completions` | trl per-token loss mask |
+
+**Verify offline (no torch):**
+```bash
+python -m forgeloop.cli train --grpo --dry-run --rl-task examples/tasks/python_empty_input.yaml
+#  -> "compact_filter": false, "mask_timeout": true, "mask_truncated": true, "deepswe_grpo_kwargs": {}
+# Set compact_filter: true (+ any grpo_* knob) in configs/training.yaml and re-run to see the dry-run
+# echo the enabled toggle and the populated deepswe_grpo_kwargs.
+```
+
+---
+
+## 8. Frontier curriculum (turn bench pass@k into a GRPO schedule)
+
+**reward = reality, and so is the curriculum.** The learning signal for RL is richest at the
+*frontier* — tasks the policy solves *some* of the time (0 < pass-rate < 1). A sampled GRPO group is a
+mix of passes and fails there, so the relative-advantage update is non-zero. Tasks the policy NEVER
+solves (*dead*, pass-rate 0) or ALWAYS solves (*saturated*, pass-rate 1) yield all-fail / all-pass
+groups with ~0 advantage — little gradient. The `curriculum` command reads the empirical per-task
+pass-rate straight off a real `bench` report (no model involved) and emits a frontier-weighted
+schedule a GRPO driver can sample task YAMLs from. It is **additive and OFF by default** — nothing
+samples this schedule unless you wire a GRPO driver to it.
+
+```bash
+# 1) MEASURE reality: run the bench harness over your task set and save the per-task pass@k report.
+python -m forgeloop.cli bench --tasks <task_a>.yaml --tasks <task_b>.yaml --k 8 --out bench.json
+
+# 2) BUCKET + WEIGHT: bucket tasks into dead / frontier / saturated and emit the sampling schedule.
+#    (no torch; runs anywhere) — schedule JSON goes to stdout, and --out also writes it to disk.
+python -m forgeloop.cli curriculum --bench bench.json --out schedule.json
+#    --dead-floor 0.05  optionally spends a little budget probing never-solved tasks (exploration).
+```
+
+The schedule is `{buckets, schedule:[{task_id, pass_rate, bucket, weight}], totals, k, dead_floor,
+normalized}`. With the default `normalize=true` the `weight` field is a sampling distribution
+(sums to 1); each frontier task carries strictly more weight than any dead/saturated task, peaking at
+pass-rate 0.5 via the Bernoulli-variance bump `4*rho*(1-rho)`. Saturated tasks always get weight 0;
+dead tasks get `dead_floor` (default 0). When every task is dead (no floor) or saturated,
+`normalized` comes back `false` and all weights are 0 — a clean "nothing learnable here" signal
+rather than a divide-by-zero.
+
+---
+
+## 9. Task-gen enrichment: AST mutation families + issue back-translation (both OPT-IN)
+
+Two additive families extend the synthetic task generator (`forgeloop generate` / `generate_tasks`).
+Both are **OFF by default** — with neither flag, the emitted task YAML is byte-identical to today.
+
+### AST mutations (`--ast-mutations`)
+
+`forgeloop/generators/ast_mutations.py` adds structure-aware bug families built on the stdlib `ast`
+module. They are **Python-only**: for any non-python language, or on a `SyntaxError`,
+`ast_mutate_text()` returns `[]` and never raises. Each single-site edit re-emits the whole file via
+`ast.unparse` and is re-parsed before it is kept. Families: `gut_function_body`, `swap_binop`,
+`negate_compare`, `remove_function`/`remove_class` (PR-revert), `delete_statement`, and
+`combine_mutations` (fuse **k=2** single-site edits on the SAME file, touching DIFFERENT lines, into
+one multi-site patch). When `--ast-mutations` is set, `mutate_text(..., include_ast=True)` merges
+these into the same deduped candidate stream; every candidate still runs the **real verifier** and is
+only emitted if it actually breaks the checks — reality remains the judge.
+
+### Issue back-translation (`--backtranslate`)
+
+`forgeloop/generators/backtranslate.py` (`build_issue`) writes each task's `issue_text` **from the
+executed fail→pass evidence** (R2E-Gym / SWE-GEN 2504.07164) instead of the "A regression was
+introduced in X" template. It is **symptom-first** — it describes the observed broken behaviour keyed
+off the classified `failure_type` + the failing check's output — and it **never names the fix**
+(phrases like *revert*, *line N*, *off-by-one*, *mutation* are scrubbed). Offline by default:
+`provider=None` uses a deterministic template (no network, no LLM). A provider, if wired in, is
+prompted to author a GitHub-style issue and its text is returned; **any provider error or blank
+output falls back to the deterministic template**. This is issue *authoring*, not judging — the
+toolchain still verifies every task; no LLM-as-judge is added.
+
+```bash
+# both families, deterministic offline template, over a genuinely-passing repo:
+python -m forgeloop.cli generate --repo examples/passing_repo --language python \
+  --checks "python test_parser.py" --out out/gen --backtranslate --ast-mutations --n 3
+```
+(Note: `examples/sample_repo_python` ships intentionally BROKEN, so it is correctly rejected as a base
+— use `examples/passing_repo` for a run that actually mints tasks.)
+
+---
+
 ## Promotion gate (don't ship a worse adapter)
 
 After any real train, A/B-gate the new adapter against the incumbent on held-out tasks before

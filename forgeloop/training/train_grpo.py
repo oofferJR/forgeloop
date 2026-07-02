@@ -18,6 +18,7 @@ from forgeloop.training.train_lora import (_SMOKE_MODEL, TrainConfig, _bind_dten
 def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
     """Validate the RL task + config (no torch). The reward is the real verifier."""
     from forgeloop.schemas.task import Task
+    from forgeloop.training import compact_filter
 
     task = Task.from_yaml(task_file)
     if not task.verifier.checks:
@@ -30,6 +31,10 @@ def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
         "num_generations": cfg.num_generations,
         "reward": "verifier-grounded (apply patch -> run checks -> scalar; training/reward.py)",
         "vllm": bool(cfg.use_vllm),
+        "compact_filter": bool(cfg.compact_filter),
+        "mask_timeout": bool(cfg.mask_timeout),
+        "mask_truncated": bool(cfg.mask_truncated),
+        "deepswe_grpo_kwargs": compact_filter.deepswe_grpo_kwargs(cfg),
         "out_dir": cfg.grpo_out_dir,
     }
 
@@ -58,6 +63,7 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
     from forgeloop.agents.context import build_context
     from forgeloop.agents.prompts import CODER_SYSTEM, build_coder_user
     from forgeloop.schemas.task import Task
+    from forgeloop.training import compact_filter
     from forgeloop.training.reward import TaskReward, score_completion
 
     task = Task.from_yaml(task_file)
@@ -91,15 +97,35 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
     else:
         prompt = f"<|system|>\n{CODER_SYSTEM}\n<|user|>\n{user}\n<|assistant|>\n"
 
+    # The char/token generation budget used for GRPOConfig below; also the truncation proxy for
+    # compact filtering. Keep this in sync with config_kwargs['max_completion_length'].
+    max_completion_length = 64 if smoke else 320
+
+    def _compact_apply(texts, results, totals):
+        """DeepSWE compact filtering (OFF by default). Mask budget-truncated / timeout trajectories
+        so they contribute ~0 gradient (unmasked-mean reward => ~0 mean-centered advantage). Strictly
+        additive: with cfg.compact_filter False this is never called and `totals` is returned as-is."""
+        masks = [compact_filter.should_mask(
+                    getattr(r, "failure_type", "none"), t, max_completion_length,
+                    mask_timeout=cfg.mask_timeout, mask_truncated=cfg.mask_truncated)[0]
+                 for t, r in zip(texts, results)]
+        return compact_filter.apply_compact_filter(totals, masks)
+
     def verifier_reward(completions, **kwargs):
         """The RL reward: apply each completion and run the real verifier -> scalar.
 
         Batch-2 P: when reward.weights.dense, do TWO passes over the group so dense credit is
-        weighted by the EMPIRICAL per-check pass-rate measured across THIS group."""
+        weighted by the EMPIRICAL per-check pass-rate measured across THIS group.
+        DeepSWE GRPO++: when cfg.compact_filter, MASK budget-truncated/timeout trajectories on the
+        FINAL reward vector (applies in BOTH branches; strictly additive when off)."""
         texts = [c if isinstance(c, str) else (c[-1].get("content", "") if c else "")
                  for c in completions]
         if not getattr(reward.weights, "dense", False):
-            return [float(reward.score(t).total) for t in texts]
+            results = [reward.score(t) for t in texts]  # RewardResults (not bare floats) so we have
+            totals = [float(r.total) for r in results]  # failure_type for the compact-filter masks
+            if cfg.compact_filter:
+                return _compact_apply(texts, results, totals)
+            return totals
         first = [reward.score(t) for t in texts]  # pass 1: harvest executed per_check vectors
         tallies: dict[str, list[int]] = {}
         for r in first:
@@ -109,9 +135,13 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
                 if ok:
                     agg[0] += 1
         group_pass_rates = {cmd: (p / n if n else 0.0) for cmd, (p, n) in tallies.items()}
-        return [float(score_completion(reward.task, t, reward.sandbox, reward.weights,
-                                       group_pass_rates=group_pass_rates).total)
-                for t in texts]  # pass 2
+        second = [score_completion(reward.task, t, reward.sandbox, reward.weights,
+                                   group_pass_rates=group_pass_rates)
+                  for t in texts]  # pass 2 (RewardResults; carry failure_type for masks)
+        totals = [float(r.total) for r in second]
+        if cfg.compact_filter:
+            return _compact_apply(texts, second, totals)
+        return totals
 
     verifier_reward.__name__ = "verifier_reward"
 
@@ -135,7 +165,7 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
         bf16=False,
         fp16=cuda and not smoke,
         num_generations=cfg.num_generations,
-        max_completion_length=64 if smoke else 320,
+        max_completion_length=max_completion_length,
         max_prompt_length=cfg.max_seq_len,
         temperature=1.0,
     )
@@ -146,6 +176,11 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
         config_kwargs["use_vllm"] = True
         config_kwargs["vllm_mode"] = cfg.vllm_mode
         config_kwargs["vllm_gpu_memory_utilization"] = cfg.vllm_gpu_memory_utilization
+    # DeepSWE GRPO++ passthrough knobs (loss_type/epsilon_high/scale_rewards/beta/
+    # mask_truncated_completions) — only the SET ones, and never on the smoke path. _supported below
+    # drops any the installed trl's GRPOConfig doesn't define, so an old trl silently ignores them.
+    if not smoke:
+        config_kwargs.update(compact_filter.deepswe_grpo_kwargs(cfg))
     args = GRPOConfig(**_supported(GRPOConfig.__init__, config_kwargs))
     trainer = GRPOTrainer(**_supported(GRPOTrainer.__init__, dict(
         model=model, reward_funcs=[verifier_reward], args=args, train_dataset=ds,
