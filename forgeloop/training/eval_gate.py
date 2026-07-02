@@ -96,3 +96,24 @@ def ab_gate(challenger: EvalResult, incumbent: EvalResult, min_gain: float = 0.0
             f"{incumbent.pass_rate:.2f} by the required margin (+{min_gain})")
     return {"promote": promote, "reason": reason,
             "challenger": challenger.as_dict(), "incumbent": incumbent.as_dict()}
+
+
+def verifier_gate(meta: dict, ece_max: float = 0.15, auc_min: float = 0.65) -> dict:
+    """Trust gate for a trained ORM, mirroring ab_gate: refuse to promote/trust an ORM whose
+    held-out calibration is poor. Reality still ranks; a badly-calibrated ranker is simply not
+    used for tie-breaks. Reads the `calibration` block written by train_verifier.
+    Returns {promote, reason, auc, ece}. Missing calibration -> promote False (unknown = untrusted)."""
+    cal = (meta or {}).get("calibration") or {}
+    auc = cal.get("auc")
+    ece = cal.get("ece")
+    if auc is None or ece is None:
+        return {"promote": False, "reason": "no calibration metrics recorded; ORM not trusted",
+                "auc": auc, "ece": ece}
+    if ece > ece_max:
+        return {"promote": False, "reason": f"ECE {ece:.3f} > {ece_max} (over/under-confident)",
+                "auc": auc, "ece": ece}
+    if auc < auc_min:
+        return {"promote": False, "reason": f"AUC {auc:.3f} < {auc_min} (poor discrimination)",
+                "auc": auc, "ece": ece}
+    return {"promote": True, "reason": f"AUC {auc:.3f} >= {auc_min}, ECE {ece:.3f} <= {ece_max}",
+            "auc": auc, "ece": ece}

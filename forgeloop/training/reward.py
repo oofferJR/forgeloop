@@ -33,6 +33,10 @@ class RewardWeights:
     test_deletion: float = -20.0  # deleted/weakened a test (reward hacking)
     minimal_diff: float = 2.0     # bonus for a tight passing diff
     minimal_diff_max_lines: int = 25
+    # --- Batch-2 P: execution-derived dense partial credit (OFF by default; ADDITIVE) ---
+    dense: bool = False           # when True + group_pass_rates given + NOT all-pass, add bounded dense term
+    alpha: float = 2.0            # difficulty sharpening for reward_dense.difficulty_weights
+    dense_cap: float = 1.8        # max dense contribution; MUST be < all_pass (0.9*per_check=1.8 << all_pass 10.0)
 
 
 @dataclass
@@ -44,10 +48,12 @@ class RewardResult:
     failure_type: str = "none"
     components: dict = field(default_factory=dict)
     patch: str = ""
+    per_check: list = field(default_factory=list)  # (command, passed) for every non-setup check that ran (visible+hidden); shared contract for selection signatures
 
 
 def score_completion(task, completion_text: str, sandbox,
-                     weights: Optional[RewardWeights] = None) -> RewardResult:
+                     weights: Optional[RewardWeights] = None,
+                     group_pass_rates: Optional[dict] = None) -> RewardResult:
     """Parse a patch from `completion_text`, apply it in `sandbox`, run the verifier, return reward.
 
     The sandbox is reset to base first, so each completion is scored independently."""
@@ -73,6 +79,7 @@ def score_completion(task, completion_text: str, sandbox,
                             components={"no_change": w.no_change})
 
     checks, passed = run_verifier(sandbox, task)
+    per_check = [(c.command, c.passed) for c in checks if not c.is_setup]
     verdict = hidden_mod.evaluate_results(checks)
     # per-check partial credit stays as today: every non-setup check that passed (visible OR hidden).
     n_pass = sum(1 for c in checks if c.passed and not c.is_setup)
@@ -81,8 +88,10 @@ def score_completion(task, completion_text: str, sandbox,
     reward = w.per_check * n_pass
     comp["per_check"] = w.per_check * n_pass
     if verdict.overfit:
-        # visible checks all pass but a HELD-OUT check failed -> looks green, is wrong. Flag it and
-        # deny the all_pass bonus so overfitting is never rewarded (reward = reality).
+        # Visible checks pass but a HELD-OUT check failed -> looks green, is wrong. Force a FAIL
+        # verdict (defensive: never award the all_pass / minimal_diff bonuses for an overfit patch,
+        # independent of how run_verifier aggregated `passed`) and flag it. reward = reality.
+        passed = False
         comp["overfit_flag"] = True
     if passed:
         reward += w.all_pass
@@ -96,9 +105,21 @@ def score_completion(task, completion_text: str, sandbox,
         comp["minimal_diff"] = w.minimal_diff
 
     failure_type = "none" if passed else classify_failure(checks, task.language)[0]
+
+    # --- Batch-2 P: bounded, anchored dense partial credit (only when enabled + data + not all-pass) ---
+    if w.dense and group_pass_rates is not None and not passed:
+        from forgeloop.training import reward_dense
+        dweights = reward_dense.difficulty_weights(group_pass_rates, w.alpha)
+        dense_term = reward_dense.dense_partial_credit(per_check, dweights)
+        dense_term += reward_dense.failure_tier_bonus(failure_type)  # EGCA graded tier credit
+        new_total = reward_dense.combine(reward, dense_term, all_pass=passed,
+                                         all_pass_bonus=w.all_pass, dense_cap=w.dense_cap)
+        comp["dense"] = new_total - reward
+        reward = new_total
+
     return RewardResult(total=reward, passed=passed, checks_passed=n_pass,
                         checks_total=n_total, failure_type=failure_type,
-                        components=comp, patch=patch)
+                        components=comp, patch=patch, per_check=per_check)
 
 
 class TaskReward:

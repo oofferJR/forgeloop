@@ -49,6 +49,7 @@ class TrainConfig:
     vllm_mode: str = "colocate"
     vllm_gpu_memory_utilization: float = 0.3
     seed: int = 0
+    dense_reward: bool = False    # Batch-2 P: execution-derived dense partial credit in GRPO reward (OFF by default)
 
     @classmethod
     def from_yaml(cls, path) -> "TrainConfig":

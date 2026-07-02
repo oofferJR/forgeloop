@@ -50,6 +50,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         traj, report = run_task(task, models_cfg=models, router=router,
                                 best_of_n=getattr(args, "best_of_n", 1),
                                 verifier_adapter=getattr(args, "verifier", None),
+                                select_mode=getattr(args, "select_mode", "execution"),
                                 log=lambda m: print(m, file=sys.stderr))
 
     print("\n=== verifier (final attempt) ===", file=sys.stderr)
@@ -276,8 +277,12 @@ def _cmd_train_verifier(args: argparse.Namespace) -> int:
         print(json.dumps(verifier_dry_run(cfg), indent=2))
         return 0
     out = train_verifier(cfg, smoke=args.smoke, log=lambda m: print(m, file=sys.stderr))
+    meta_path = Path(out) / "verifier_meta.json"
+    cal = {}
+    if meta_path.exists():
+        cal = json.loads(meta_path.read_text(encoding="utf-8")).get("calibration", {})
     print(json.dumps({"trained": True, "method": "verifier", "smoke": args.smoke,
-                      "out_dir": out}, indent=2))
+                      "out_dir": out, "calibration": cal}, indent=2))
     return 0
 
 
@@ -447,6 +452,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--verifier", default=None,
                      help="adapter dir of a trained verifier ORM to rank best-of-n candidates "
                           "(default: rank by running the real verifier on each candidate)")
+    run.add_argument("--select-mode", choices=["execution", "signature", "orm"], default="execution",
+                     help="best-of-n winner selection: execution (default, run real verifier on each) | "
+                          "signature (cluster on executed per-check outcomes, ORM breaks ties in the "
+                          "passing cluster) | orm (rank by trained verifier, winner re-run for real)")
     run.set_defaults(func=_cmd_run)
 
     tr = sub.add_parser("train", help="train a LoRA specialist on harvested SFT data")

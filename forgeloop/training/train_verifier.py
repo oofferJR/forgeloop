@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Optional
 
 from forgeloop.config import RUNS_DIR
+from forgeloop.training import verifier_metrics
 from forgeloop.training.train_lora import (_SMOKE_MODEL, _bind_dtensor, _cuda_available,
                                           _supported)
 
@@ -181,6 +182,29 @@ def _load_rows(path: Path) -> list[dict]:
     return rows
 
 
+def _split_holdout(rows, frac: float = 0.2, seed: int = 0):
+    """Group-aware held-out split for HONEST calibration: returns (holdout, train) such that no
+    task_id appears in BOTH splits (otherwise AUC/ECE would be measured partly on trained-on data
+    and be inflated). Deterministic (seeded). Falls back to a row-level tail split when there are
+    too few distinct tasks to split by group."""
+    import random
+
+    tasks: dict = {}
+    for r in rows:
+        tasks.setdefault(r.get("task_id", ""), []).append(r)
+    keys = sorted(tasks)
+    if len(keys) < 2:
+        # One task (or unlabeled) -> can't avoid within-task leakage by grouping; tail split.
+        cut = max(1, int(len(rows) * frac))
+        return rows[-cut:], rows[:-cut]
+    random.Random(seed).shuffle(keys)
+    n_hold = max(1, int(len(keys) * frac))
+    hold_keys = set(keys[:n_hold])
+    holdout = [r for k in keys if k in hold_keys for r in tasks[k]]
+    train = [r for k in keys if k not in hold_keys for r in tasks[k]]
+    return holdout, train
+
+
 def train_verifier(cfg: VerifierConfig, smoke: bool = False, log=print) -> str:
     """Train the ORM: a binary sequence classifier over format_verifier_input(prompt, patch).
 
@@ -202,8 +226,15 @@ def train_verifier(cfg: VerifierConfig, smoke: bool = False, log=print) -> str:
             "trajectories before training the verifier."
         )
     rows = _load_rows(out_path)
+    # Batch-2 V: split a held-out slice for HONEST calibration BEFORE training — grouped by task_id
+    # so no task spans both splits. Training on `train_rows` (NOT `rows`) is what makes the recorded
+    # AUC/ECE a genuine held-out measurement rather than train-set self-scoring.
+    if len(rows) >= 5:
+        holdout, train_rows = _split_holdout(rows, frac=0.2, seed=cfg.seed)
+    else:
+        holdout, train_rows = [], rows
     if smoke:
-        rows = rows[: min(4, len(rows))]
+        train_rows = train_rows[: min(4, len(train_rows))] or rows[: min(4, len(rows))]
 
     base_model = _SMOKE_MODEL if smoke else cfg.base_model
     cuda = _cuda_available()
@@ -227,7 +258,7 @@ def train_verifier(cfg: VerifierConfig, smoke: bool = False, log=print) -> str:
         target_modules=None if smoke else ["q_proj", "k_proj", "v_proj", "o_proj"],
     ))
 
-    ds = _TextClsDataset(rows, tok, cfg.max_seq_len)
+    ds = _TextClsDataset(train_rows, tok, cfg.max_seq_len)
 
     out_dir = cfg.out_dir + ("-smoke" if smoke else "")
     args = TrainingArguments(**_supported(TrainingArguments.__init__, dict(
@@ -254,6 +285,23 @@ def train_verifier(cfg: VerifierConfig, smoke: bool = False, log=print) -> str:
     trainer.save_model(out_dir)
     tok.save_pretrained(out_dir)
 
+    # Batch-2 V: score the held-out slice with the freshly trained model to record calibration
+    # (AUC/ECE) so eval_gate can decide whether to TRUST this ORM. Empty when too little data.
+    cal = {}
+    if holdout:
+        model.eval()
+        labels = []
+        scores = []
+        for r in holdout:
+            enc = tok(r["text"], truncation=True, max_length=cfg.max_seq_len, return_tensors="pt")
+            with torch.no_grad():
+                p = torch.softmax(model(**enc).logits, dim=-1)[0]
+            scores.append(float(p[1].item()))
+            labels.append(int(r["label"]))
+        cal = {"auc": round(verifier_metrics.auc(labels, scores), 4),
+               "ece": round(verifier_metrics.ece(labels, scores, bins=10), 4),
+               "n_holdout": len(holdout)}
+
     # Small meta so the scorer can reload + reproduce the exact input format. Record the base model
     # ACTUALLY trained against (the tiny-random _SMOKE_MODEL on a smoke run, mirroring how
     # train_lora selects _SMOKE_MODEL), so VerifierScorer reloads the matching base — otherwise a
@@ -263,6 +311,7 @@ def train_verifier(cfg: VerifierConfig, smoke: bool = False, log=print) -> str:
         "max_seq_len": cfg.max_seq_len,
         "num_labels": 2,
         "format": "format_verifier_input",
+        "calibration": cal,
     }
     (Path(out_dir) / "verifier_meta.json").write_text(
         json.dumps(meta, indent=2), encoding="utf-8")

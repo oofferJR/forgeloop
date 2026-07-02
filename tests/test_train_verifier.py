@@ -166,8 +166,44 @@ def test_format_verifier_input_includes_prompt_and_patch():
     print("PASS test_format_verifier_input_includes_prompt_and_patch")
 
 
+def test_calibration_split_is_group_disjoint_no_leakage():
+    """Batch-2 V regression: the held-out calibration slice must NOT share any task_id with the
+    training set (else AUC/ECE would be measured on trained-on data and inflated)."""
+    from forgeloop.training.train_verifier import _split_holdout
+
+    rows = [{"task_id": f"t{i % 4}", "text": "x", "label": i % 2} for i in range(20)]
+    holdout, train = _split_holdout(rows, frac=0.25, seed=0)
+    hold_tasks = {r["task_id"] for r in holdout}
+    train_tasks = {r["task_id"] for r in train}
+    assert hold_tasks and train_tasks, (hold_tasks, train_tasks)
+    assert hold_tasks.isdisjoint(train_tasks), f"task leakage across splits: {hold_tasks & train_tasks}"
+    assert len(holdout) + len(train) == len(rows), (len(holdout), len(train))
+    print("PASS test_calibration_split_is_group_disjoint_no_leakage")
+
+
+def test_orm_gate_distrusts_uncalibrated():
+    """Batch-2 V regression: a poorly/uncalibrated ORM must NOT be trusted for selection — the gate
+    refuses it and _orm_trusted returns False, so the caller falls back to EXECUTED ranking."""
+    import json
+    import tempfile
+
+    from forgeloop.training.eval_gate import verifier_gate
+    from forgeloop.training.select import _orm_trusted
+
+    assert verifier_gate({})["promote"] is False                                     # no metrics
+    assert verifier_gate({"calibration": {"auc": 0.9, "ece": 0.4}})["promote"] is False   # bad ECE
+    assert verifier_gate({"calibration": {"auc": 0.9, "ece": 0.05}})["promote"] is True   # trusted
+    assert _orm_trusted(None) is False
+    with tempfile.TemporaryDirectory() as td:
+        (Path(td) / "verifier_meta.json").write_text(json.dumps({"base_model": "x"}), encoding="utf-8")
+        assert _orm_trusted(td) is False   # meta present but no calibration -> untrusted
+    print("PASS test_orm_gate_distrusts_uncalibrated")
+
+
 def main() -> int:
     test_build_verifier_dataset_labels_and_skips()
+    test_calibration_split_is_group_disjoint_no_leakage()
+    test_orm_gate_distrusts_uncalibrated()
     test_verifier_dry_run_counts_without_torch()
     test_verifier_dry_run_does_not_import_torch()
     test_verifier_dry_run_raises_on_empty()

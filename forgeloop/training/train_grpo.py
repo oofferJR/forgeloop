@@ -58,7 +58,7 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
     from forgeloop.agents.context import build_context
     from forgeloop.agents.prompts import CODER_SYSTEM, build_coder_user
     from forgeloop.schemas.task import Task
-    from forgeloop.training.reward import TaskReward
+    from forgeloop.training.reward import TaskReward, score_completion
 
     task = Task.from_yaml(task_file)
     base_model = _SMOKE_MODEL if smoke else cfg.base_model
@@ -81,6 +81,7 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
 
     # Build the task prompt and a verifier-grounded reward over a prepared sandbox.
     reward = TaskReward(task, Path(cfg.grpo_out_dir) / "_work")
+    reward.weights.dense = cfg.dense_reward
     context = build_context(reward.sandbox, task)
     user = build_coder_user(task, context, [])
     if getattr(tok, "chat_template", None):
@@ -91,12 +92,26 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
         prompt = f"<|system|>\n{CODER_SYSTEM}\n<|user|>\n{user}\n<|assistant|>\n"
 
     def verifier_reward(completions, **kwargs):
-        """The RL reward: apply each completion and run the real verifier -> scalar."""
-        scores = []
-        for c in completions:
-            text = c if isinstance(c, str) else (c[-1].get("content", "") if c else "")
-            scores.append(float(reward.score(text).total))
-        return scores
+        """The RL reward: apply each completion and run the real verifier -> scalar.
+
+        Batch-2 P: when reward.weights.dense, do TWO passes over the group so dense credit is
+        weighted by the EMPIRICAL per-check pass-rate measured across THIS group."""
+        texts = [c if isinstance(c, str) else (c[-1].get("content", "") if c else "")
+                 for c in completions]
+        if not getattr(reward.weights, "dense", False):
+            return [float(reward.score(t).total) for t in texts]
+        first = [reward.score(t) for t in texts]  # pass 1: harvest executed per_check vectors
+        tallies: dict[str, list[int]] = {}
+        for r in first:
+            for cmd, ok in getattr(r, "per_check", []):
+                agg = tallies.setdefault(cmd, [0, 0])  # [passed, total]
+                agg[1] += 1
+                if ok:
+                    agg[0] += 1
+        group_pass_rates = {cmd: (p / n if n else 0.0) for cmd, (p, n) in tallies.items()}
+        return [float(score_completion(reward.task, t, reward.sandbox, reward.weights,
+                                       group_pass_rates=group_pass_rates).total)
+                for t in texts]  # pass 2
 
     verifier_reward.__name__ = "verifier_reward"
 

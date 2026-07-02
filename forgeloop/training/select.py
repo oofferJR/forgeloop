@@ -29,6 +29,7 @@ from forgeloop.agents.prompts import CODER_SYSTEM, build_coder_user
 from forgeloop.providers.base import LLMResponse
 from forgeloop.training.reward import RewardResult, RewardWeights, score_completion
 from forgeloop.training.train_verifier import format_verifier_input
+from forgeloop.training import verifier_metrics
 
 
 def sample_candidates(provider, system: str, user: str, n: int, log=None) -> list:
@@ -74,6 +75,48 @@ def best_of_n_execution(task, sandbox, candidates: list[str],
     sandbox.reset()  # leave the workspace at base for the caller's own materialize
     best_result = results[best_index] if best_index >= 0 else RewardResult(total=0.0)
     return best_index, best_result, results
+
+
+def best_of_n_signature(task, sandbox, candidates, weights=None, scorer=None, prompt="",
+                        beta=1.0):
+    """Cluster candidates by their frozen EXECUTED signature tuple(sorted(per_check)); pick from
+    the LARGEST cluster whose signature is all-passed. A VerifierScorer (if given) ONLY breaks ties
+    WITHIN the chosen passing cluster (ranked by verifier_metrics.lcb if an uncertainty is available,
+    else by raw score). Resets the sandbox before returning. Returns (winner_index, cluster_report);
+    winner_index == -1 when no candidate produced an all-passed signature (caller falls back)."""
+    results = [score_completion(task, t, sandbox, weights) for t in candidates]
+
+    def _sig(r):
+        pc = getattr(r, "per_check", None) or []
+        if not pc:
+            return ("__no_signature__", id(r))  # unique so it can never join a passing cluster
+        return tuple(sorted((str(c), bool(p)) for c, p in pc))
+
+    clusters = {}
+    for i, r in enumerate(results):
+        clusters.setdefault(_sig(r), []).append(i)
+
+    def _all_passed(sig):
+        return len(sig) > 0 and all(isinstance(x, tuple) and len(x) == 2 for x in sig) and all(p for _c, p in sig)
+
+    passing = {s: idxs for s, idxs in clusters.items() if _all_passed(s)}
+    winner = -1
+    if passing:
+        best_sig = max(passing, key=lambda s: (len(passing[s]), -min(passing[s])))
+        members = passing[best_sig]
+        winner = min(members)
+        if scorer is not None and len(members) > 1:
+            # ORM tie-break WITHIN the behaviorally-identical passing cluster only.
+            scored = [(idx, scorer.score(prompt, results[idx].patch)) for idx in members]
+            # No per-candidate uncertainty here -> rank by raw score (lcb with uncertainty=0 == score).
+            scored.sort(key=lambda t: verifier_metrics.lcb(t[1], 0.0, beta), reverse=True)
+            winner = scored[0][0]
+    sandbox.reset()
+    report = {"n_candidates": len(candidates), "n_clusters": len(clusters),
+              "clusters": [{"size": len(ix), "indices": ix, "all_passed": _all_passed(s)}
+                           for s, ix in clusters.items()],
+              "winner_index": winner}
+    return winner, report
 
 
 class VerifierScorer:
@@ -148,9 +191,33 @@ def best_of_n_model(scorer: "VerifierScorer", prompt: str,
     return ranked
 
 
+def _orm_trusted(adapter_dir, log=None) -> bool:
+    """Consult the calibration gate before trusting a trained ORM to rank/tie-break. Reads the
+    held-out AUC/ECE recorded in verifier_meta.json and defers to eval_gate.verifier_gate. A
+    poorly-calibrated or uncalibrated ORM is NOT trusted -> the caller falls back to EXECUTED
+    ranking (reality). Fail-closed: any read/parse error returns False. Imported lazily to avoid a
+    module-load cycle (eval_gate imports loop, which imports this module)."""
+    if not adapter_dir:
+        return False
+    try:
+        import json as _json
+
+        from forgeloop.training.eval_gate import verifier_gate
+        meta = _json.loads((Path(adapter_dir) / "verifier_meta.json").read_text(encoding="utf-8"))
+        gate = verifier_gate(meta)
+        if log and not gate["promote"]:
+            log(f"  best-of-n: ORM not trusted ({gate['reason']}) -> executed ranking")
+        return bool(gate["promote"])
+    except Exception:  # noqa: BLE001 — unknown calibration = untrusted, never crash selection
+        if log:
+            log("  best-of-n: ORM calibration unreadable -> executed ranking")
+        return False
+
+
 def produce_best_of_n(coder, task, context, prior_attempts, sandbox, n: int,
                       verifier_adapter: Optional[str] = None,
-                      weights: Optional[RewardWeights] = None, log=None) -> CoderOutput:
+                      weights: Optional[RewardWeights] = None, log=None,
+                      select_mode: str = "execution", beta: float = 1.0) -> CoderOutput:
     """Best-of-N drop-in for CoderAgent.produce, called by loop.py when --best-of-n N>1.
 
     Samples n completions, picks a winner (ORM ranking if `verifier_adapter` is given, else by
@@ -179,21 +246,37 @@ def produce_best_of_n(coder, task, context, prior_attempts, sandbox, n: int,
 
     parsed_texts = [p[0] for p in parsed]
 
-    if verifier_adapter:
-        # MODEL-grounded: rank by the ORM, DO NOT execute during ranking.
-        scorer = VerifierScorer(verifier_adapter)
-        ranked = best_of_n_model(scorer, prompt, parsed_texts)
-        win_local = ranked[0][0]
+    if select_mode == "signature":
+        # SIGNATURE-clustered: pick from the largest all-passed executed cluster; ORM breaks ties.
+        # ORM only breaks ties INSIDE an all-passed cluster, and only if it is trusted (calibrated).
+        scorer = VerifierScorer(verifier_adapter) if _orm_trusted(verifier_adapter, log) else None
+        win_local, creport = best_of_n_signature(task, sandbox, parsed_texts, weights,
+                                                  scorer=scorer, prompt=prompt, beta=beta)
+        if win_local < 0:  # no all-passed cluster -> fall back to reward-ranked execution (never fakes green)
+            bi, br, _ = best_of_n_execution(task, sandbox, parsed_texts, weights)
+            win_local = bi if bi >= 0 else 0
         if log:
-            log(f"  best-of-n: ORM ranked {len(parsed_texts)} candidate(s); "
-                f"top P(pass)={ranked[0][1]:.3f}")
+            log(f"  best-of-n[signature]: {creport['n_clusters']} cluster(s); winner={win_local}")
+    elif select_mode == "orm" or verifier_adapter:
+        # MODEL-grounded: rank by the ORM WITHOUT executing during ranking — but ONLY if the ORM is
+        # trusted (well-calibrated on held-out data). An untrusted/uncalibrated ORM falls back to
+        # executed ranking so a bad model never gets to choose. (The winner is re-executed by the
+        # real verifier downstream regardless, so reality always has the final say.)
+        if verifier_adapter and not _orm_trusted(verifier_adapter, log):
+            best_index, best_result, _all = best_of_n_execution(task, sandbox, parsed_texts, weights)
+            win_local = best_index if best_index >= 0 else 0
+        else:
+            scorer = VerifierScorer(verifier_adapter)
+            ranked = best_of_n_model(scorer, prompt, parsed_texts)
+            win_local = ranked[0][0]
+            if log:
+                log(f"  best-of-n[orm]: top P(pass)={ranked[0][1]:.3f}")
     else:
-        # EXECUTION-grounded: apply each + run the real verifier, pick the best.
+        # EXECUTION-grounded (default = today): apply each + run the real verifier, pick the best.
         best_index, best_result, _all = best_of_n_execution(task, sandbox, parsed_texts, weights)
         win_local = best_index if best_index >= 0 else 0
         if log:
-            log(f"  best-of-n: executed {len(parsed_texts)} candidate(s); "
-                f"best passed={best_result.passed} reward={best_result.total}")
+            log(f"  best-of-n[execution]: best passed={best_result.passed} reward={best_result.total}")
 
     winner_text, winner_files, winner_notes = parsed[win_local]
 

@@ -41,7 +41,7 @@ def _run_dir_for(task: Task) -> Path:
 def run_task(task: Task, models_cfg: Optional[Path] = None,
              run_dir: Optional[Path] = None, log=print, router=None,
              best_of_n: int = 1, verifier_adapter: Optional[str] = None,
-             export: bool = True) -> tuple[Trajectory, dict]:
+             export: bool = True, select_mode: str = "execution") -> tuple[Trajectory, dict]:
     run_dir = Path(run_dir) if run_dir else _run_dir_for(task)
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -55,7 +55,7 @@ def run_task(task: Task, models_cfg: Optional[Path] = None,
     # KeyboardInterrupt — and never leaks a running container.
     try:
         return _run_task_inner(task, sandbox, models_cfg, run_dir, log, router,
-                               best_of_n, verifier_adapter, export)
+                               best_of_n, verifier_adapter, export, select_mode)
     finally:
         sandbox.cleanup()
 
@@ -63,7 +63,7 @@ def run_task(task: Task, models_cfg: Optional[Path] = None,
 def _run_task_inner(task: Task, sandbox, models_cfg: Optional[Path],
                     run_dir: Path, log, router=None,
                     best_of_n: int = 1, verifier_adapter: Optional[str] = None,
-                    export: bool = True) -> tuple[Trajectory, dict]:
+                    export: bool = True, select_mode: str = "execution") -> tuple[Trajectory, dict]:
     base = sandbox.prepare()
     log(f"  base commit: {base[:12]}")
 
@@ -104,7 +104,8 @@ def _run_task_inner(task: Task, sandbox, models_cfg: Optional[Path],
         try:
             if best_of_n and best_of_n > 1:
                 out = produce_best_of_n(coder, task, context, traj.attempts, sandbox,
-                                        n=best_of_n, verifier_adapter=verifier_adapter, log=log)
+                                        n=best_of_n, verifier_adapter=verifier_adapter,
+                                        select_mode=select_mode, log=log)
             else:
                 out = coder.produce(task, context, traj.attempts)
         except PatchParseError as exc:
