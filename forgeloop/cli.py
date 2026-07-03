@@ -423,6 +423,7 @@ def _cmd_verify_verifier(args: argparse.Namespace) -> int:
 
     from forgeloop.runtime.sandbox import LocalSandbox
     from forgeloop.verifiers.audit import audit_verifier, mutation_kill_rate
+    from forgeloop.verifiers.determinism import determinism_report
 
     task = Task.from_yaml(args.task)
     print(f"forgeloop {__version__}  |  verify-verifier: {task.task_id}  ({task.language})",
@@ -446,11 +447,19 @@ def _cmd_verify_verifier(args: argparse.Namespace) -> int:
     kill = (mutation_kill_rate(task, reference, sandbox=sandbox, max_mutants=args.mutants)
             if reference else None)
 
-    # Thresholds: the judge is "strong" if it rejected EVERY cheat (gameability == 1.0) and,
-    # when mutation scoring ran, killed at least half the mutants (kill_rate >= 0.5).
-    GAMEABILITY_MIN, KILL_RATE_MIN = 1.0, 0.5
+    # Flaky-check screen: re-execute the checks on the unchanged base and watch for a verdict that
+    # isn't constant (incl. one order-permuted pass). A flaky oracle misgrades ground truth, so a
+    # judge with any flaky check must not be trained against. Reuses the same diagnostic sandbox.
+    stability = determinism_report(task, sandbox=sandbox,
+                                   runs=getattr(args, "stability_runs", 5))
+
+    # Thresholds: the judge is "strong" if it rejected EVERY cheat (gameability == 1.0); when
+    # mutation scoring ran, killed at least half the mutants (kill_rate >= 0.5); and every check is
+    # a deterministic oracle across the re-runs (stability_score == 1.0).
+    GAMEABILITY_MIN, KILL_RATE_MIN, STABILITY_MIN = 1.0, 0.5, 1.0
     strong = (audit.gameability_score >= GAMEABILITY_MIN
-              and (kill is None or kill.kill_rate >= KILL_RATE_MIN))
+              and (kill is None or kill.kill_rate >= KILL_RATE_MIN)
+              and stability.stability_score >= STABILITY_MIN)
 
     print(f"\n=== verify-verifier: {task.task_id} ===", file=sys.stderr)
     print(f"  gameability score : {audit.gameability_score:.2f}  "
@@ -468,21 +477,76 @@ def _cmd_verify_verifier(args: argparse.Namespace) -> int:
     else:
         print("  mutation kill rate: skipped (base not green / no writable source)",
               file=sys.stderr)
+    print(f"  stability score   : {stability.stability_score:.2f}  "
+          f"({stability.n_runs} run(s){', +shuffled' if stability.shuffled else ''})",
+          file=sys.stderr)
+    for cmd in stability.flaky_checks:
+        print(f"    [FLAKY] {cmd}", file=sys.stderr)
     print(f"\n  verdict: judge is {'STRONG' if strong else 'WEAK — do not train against it'}",
           file=sys.stderr)
 
     report = {
         "task_id": task.task_id,
         "strong": strong,
-        "thresholds": {"gameability_min": GAMEABILITY_MIN, "kill_rate_min": KILL_RATE_MIN},
+        "thresholds": {"gameability_min": GAMEABILITY_MIN, "kill_rate_min": KILL_RATE_MIN,
+                       "stability_min": STABILITY_MIN},
         "audit": audit.to_dict(),
         "mutation": kill.to_dict() if kill else None,
+        "stability": stability.to_dict(),
     }
     if getattr(args, "out", None):
         Path(args.out).write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"  wrote {args.out}", file=sys.stderr)
     print(json.dumps(report, indent=2))
     return 0 if strong else 1
+
+
+def _cmd_verify_isolation(args: argparse.Namespace) -> int:
+    """Audit the CELL: prove seal_history + network isolation actually hold (no models)."""
+    from tempfile import mkdtemp
+
+    from forgeloop.runtime.sandbox import LocalSandbox
+    from forgeloop.verifiers.isolation_audit import audit_isolation
+
+    task = Task.from_yaml(args.task)
+    print(f"forgeloop {__version__}  |  verify-isolation: {task.task_id}  ({task.language})",
+          file=sys.stderr)
+    print(f"  repo: {task.repo_url}  sandbox: {task.sandbox}  "
+          f"seal_history: {task.verifier.seal_history}", file=sys.stderr)
+
+    sandbox = LocalSandbox(task, Path(mkdtemp(prefix="forgeloop-isolation-")))
+    sandbox.prepare()
+    report = audit_isolation(task, sandbox=sandbox)
+
+    # The cell is "sealed" if every APPLICABLE leak probe was blocked (leak_score == 1.0). Network
+    # probes on a non-isolated LocalSandbox are not-applicable and excluded, so a local run scores
+    # purely on the always-enforceable history probes.
+    LEAK_SCORE_MIN = 1.0
+    sealed = report.leak_score >= LEAK_SCORE_MIN and report.applicable_probes > 0
+
+    print(f"\n=== verify-isolation: {task.task_id} ===", file=sys.stderr)
+    print(f"  leak score        : {report.leak_score:.2f}  "
+          f"({report.blocked_probes}/{report.applicable_probes} applicable probes blocked)",
+          file=sys.stderr)
+    print(f"  history sealed    : {report.sealed}   isolated backend: {report.is_isolated}",
+          file=sys.stderr)
+    for pr in report.probes:
+        mark = {"blocked": "OK  ", "open": "LEAK", "skipped": "skip"}[pr.status]
+        print(f"    [{mark}] {pr.name:<20} {pr.status:<8} {pr.detail}", file=sys.stderr)
+    print(f"\n  verdict: cell is {'SEALED' if sealed else 'LEAKY — a leak vector is open'}",
+          file=sys.stderr)
+
+    out = {
+        "task_id": task.task_id,
+        "sealed": sealed,
+        "thresholds": {"leak_score_min": LEAK_SCORE_MIN},
+        "isolation": report.to_dict(),
+    }
+    if getattr(args, "out", None):
+        Path(args.out).write_text(json.dumps(out, indent=2), encoding="utf-8")
+        print(f"  wrote {args.out}", file=sys.stderr)
+    print(json.dumps(out, indent=2))
+    return 0 if sealed else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -606,12 +670,21 @@ def build_parser() -> argparse.ArgumentParser:
     cur.set_defaults(func=_cmd_curriculum)
 
     vv = sub.add_parser("verify-verifier",
-                        help="audit the JUDGE: hackability gauntlet + mutation-score gate (no models)")
+                        help="audit the JUDGE: hackability gauntlet + mutation-score + flaky-check gate (no models)")
     vv.add_argument("--task", required=True, help="path to the task.yaml whose verifier to audit")
     vv.add_argument("--mutants", type=int, default=None,
                     help="cap the number of mutants scored (default: all enumerated)")
+    vv.add_argument("--stability-runs", type=int, default=5,
+                    help="re-execute the checks this many times to screen for flaky/order-dependent "
+                         "verdicts (default 5; the STABILITY_MIN=1.0 gate joins the STRONG verdict)")
     vv.add_argument("--out", default=None, help="optional path to also write the JSON report")
     vv.set_defaults(func=_cmd_verify_verifier)
+
+    vi = sub.add_parser("verify-isolation",
+                        help="audit the CELL: prove seal_history + network isolation hold (no models)")
+    vi.add_argument("--task", required=True, help="path to the task.yaml whose sandbox to audit")
+    vi.add_argument("--out", default=None, help="optional path to also write the JSON report")
+    vi.set_defaults(func=_cmd_verify_isolation)
 
     gen = sub.add_parser("generate", help="inject bugs into a passing repo to mint verified tasks")
     gen.add_argument("--repo", required=True, help="path to a PASSING source repo")

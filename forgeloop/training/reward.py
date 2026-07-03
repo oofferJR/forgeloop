@@ -17,6 +17,7 @@ from forgeloop.agents.coder import PatchParseError, parse_files_response
 from forgeloop.runtime.patch_apply import PathViolation, materialize_files
 from forgeloop.runtime.sandbox import make_sandbox
 from forgeloop.verifiers import hidden as hidden_mod
+from forgeloop.verifiers import test_integrity as _test_integrity_mod
 from forgeloop.verifiers.command_verifier import classify_failure, run_verifier
 
 # A removed test/assertion line in the diff — reward hacking we punish hard.
@@ -93,6 +94,54 @@ def score_completion(task, completion_text: str, sandbox,
         # independent of how run_verifier aggregated `passed`) and flag it. reward = reality.
         passed = False
         comp["overfit_flag"] = True
+
+    if getattr(task.verifier, "test_integrity", False):
+        # Pick 2 — AST test-integrity withhold, mirroring the overfit withhold above and placed
+        # BEFORE the `if passed:` all-pass block so a tampered-test patch can never earn the bonus.
+        # Self-contained + guarded by the OFF-by-default flag so it stacks independently with the
+        # coverage guard (Pick 4). For every python test file the patch touched, diff its HEAD (base)
+        # source against the patched source in the workspace; any violation forces a FAIL.
+        from forgeloop.runtime import git_ops as _git_ops
+        _ti_violations: list[str] = []
+        try:
+            _changed = sandbox.files_changed()
+        except Exception:
+            _changed = list(files.keys())
+        for _rel in _test_integrity_mod.patch_touches_tests(_changed, task.forbidden_paths):
+            try:
+                _base_src = _git_ops._git(["show", f"HEAD:{_rel}"], cwd=sandbox.workspace, check=False)
+            except Exception:
+                _base_src = ""
+            if not _base_src:
+                continue  # new file (no base) — nothing to weaken
+            try:
+                _patched_src = (Path(sandbox.workspace) / _rel).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                # A non-decodable .py test file (e.g. latin-1-declared or accidental binary
+                # content) raises UnicodeDecodeError (a ValueError, NOT an OSError). Skip it —
+                # the real toolchain grades the malformed file; the gate must never crash the
+                # reward path. Mirrors the total contract of the base-source read above.
+                continue
+            _ti_violations.extend(_test_integrity_mod.test_integrity_violations(_base_src, _patched_src, _rel))
+        if _ti_violations:
+            passed = False
+            comp["test_integrity"] = _ti_violations
+            reward += w.test_deletion
+            comp["test_deletion"] = w.test_deletion
+
+    if getattr(task.verifier, "coverage_gate", False) and passed:
+        # Pick 4 — patch-coverage gate (self-contained withhold, mirrors the overfit withhold).
+        # When enabled AND the checks otherwise passed, require that at least one PATCHED line was
+        # actually executed by the checks. If the gate is explicitly False (an unexercised green),
+        # force a FAIL and flag it. A None/unknown verdict (coverage absent / non-python / no python
+        # lines / measurement error) must NOT withhold (fail-open on the gate; never fake a fail).
+        from forgeloop.verifiers.coverage_gate import coverage_gate_verdict
+        _cov_exercised, _cov_detail = coverage_gate_verdict(
+            sandbox, task, patch, coverage_cmd=getattr(task.verifier, "coverage_cmd", None))
+        if _cov_exercised is False:
+            passed = False
+            comp["coverage_unexercised"] = _cov_detail
+
     if passed:
         reward += w.all_pass
         comp["all_pass"] = w.all_pass

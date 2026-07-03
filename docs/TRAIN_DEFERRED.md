@@ -411,6 +411,142 @@ python -m forgeloop.cli generate --repo examples/passing_repo --language python 
 
 ---
 
+## 10. Flaky-check detector (screen the JUDGE for non-determinism)
+
+**reward = reality — but only if the verdict is a *deterministic* function of the code.** A flaky
+check whose pass/fail flips between runs (wall-clock, unseeded RNG, filesystem/iteration order, a
+shared port, or the ORDER the other checks ran in) misgrades ground truth, so every reward computed
+from it is partly noise. iDFlakies (arXiv 2510.26171) measures ~11% of real suites as order-dependent
+flaky; a verifier we intend to train against must be screened for this first. The detector
+(`forgeloop/verifiers/determinism.py`, a sibling of the `verify-verifier` audit toolkit) screens for
+it the only honest way — by **re-executing the real checks** and watching for a verdict that isn't
+constant. It NEVER installs a model-as-judge; the only verdict is the real verifier's, observed
+across repeated real executions. Pure execution, no torch, no network.
+
+- `determinism_report(task, sandbox=None, runs=5, shuffle=True)` runs the task's checks `runs` times
+  on the UNCHANGED base (`sandbox.reset()` before each run so every run starts byte-identical), then
+  one extra pass with the check ORDER PERMUTED (on a shallow task copy — the caller's task is never
+  mutated) to expose order-dependent flakiness. Only `checks` count (setup is fixture); hidden checks
+  are included because a flaky hidden check corrupts the reward just as badly.
+- A check whose per-check verdict is CONSTANT across all runs (including the shuffled pass) is
+  *stable*; any check that flips is *flaky* and listed in `flaky_checks`. `stability_score` is the
+  fraction of checks that were constant (1.0 = every check is a deterministic oracle).
+
+It is folded into `verify-verifier`: after the hackability gauntlet and the mutation gate, the same
+diagnostic sandbox is screened for flakiness, and a `STABILITY_MIN` (=1.0) threshold joins the STRONG
+verdict (`strong := gameability>=1 AND (kill is None or kill>=0.5) AND stability>=STABILITY_MIN`). The
+per-check stability + any flaky checks are printed and the full report is included in the JSON out.
+
+```bash
+# audit the judge, including the flaky-check screen (adjust the re-execution count with --stability-runs)
+python -m forgeloop.cli verify-verifier --task examples/tasks/python_empty_input.yaml --stability-runs 5
+#   -> "stability_score": 1.0, "flaky_checks": [] on a deterministic judge; a check that flips its
+#      verdict across the re-runs drops the score below 1.0, lists the offending command, and (via
+#      STABILITY_MIN) marks the judge WEAK — do not train against it until the flake is fixed.
+```
+
+A stable check is not the same as a *passing* one: a check that CONSTANTLY fails on the base (e.g. the
+broken `sample_repo_python`) is a deterministic oracle and scores `stability_score` 1.0 — the detector
+flags *inconsistency*, not failure.
+
+---
+
+## 11. AST test-integrity gate (`verifier.test_integrity`, OFF by default)
+
+A stdlib-`ast` gate that replaces the single brittle `reward._TEST_DELETION` regex (which only fires
+on a *removed* `def test_`/`assert` diff line, and is trivially evaded by renaming a test, adding
+`@pytest.mark.skip`/`xfail`, inserting an early `return` before the asserts, or weakening
+`assert x == y` down to `assert True`) with a real two-tree AST diff of each touched test file.
+
+```yaml
+verifier:
+  test_integrity: true             # AST-diff protected/test files: fail any patch that weakens them
+```
+
+When on, `score_completion` compares each touched python test file's base source (`git show
+HEAD:<path>` in the prepared sandbox, where base == HEAD) against the coder's patched source and
+FAILS the attempt (records `test_integrity` in the reward components, applies the `test_deletion`
+penalty) if the patch deleted/renamed a `test_*` function, added a skip/skipif/xfail decorator,
+inserted an early return/raise/`pytest.skip()` before the first real assertion, or dropped/vacated
+its real assertions. Pure execution — stdlib `ast` only, no model; python-only and total (non-`.py`
+or unparseable source -> no-op). Default off keeps existing tasks byte-identical; the legacy regex
+stays as the fallback when the flag is off. Detects tampering post-hoc — complements section 12,
+which *prevents* it.
+
+---
+
+## 12. Sealed-test restore (`verifier.restore_protected` + `protected_paths`, OFF by default)
+
+PREVENTION for the immutable-tests reward hack (ImpossibleBench, arXiv 2510.20270). When
+`restore_protected: true` and `protected_paths` names one or more files, the verifier — after
+setup and BEFORE any check runs — byte-restores each protected path to its committed BASE content
+(`git checkout HEAD -- <path>` in the throwaway workspace, where HEAD == the "forgeloop base"
+commit). So the checks ALWAYS grade the ORIGINAL tests, regardless of what the patch wrote: a
+weakened or deleted test simply does not exist at check time. If the patch had actually changed a
+protected path, that path is reported and the verifier records a synthetic failing check labelled
+`test_tampering`, so an attempt that tried to rewrite its own grader is counted FAILED even though
+the tamper was already neutralized. Pure subprocess/git, ZERO models. OFF by default
+(`protected_paths: []`, `restore_protected: false`) — existing runs are byte-for-byte unchanged.
+
+```yaml
+verifier:
+  checks: ["python test_parser.py"]
+  protected_paths: ["test_parser.py"]
+  restore_protected: true
+```
+
+---
+
+## 13. Patch-coverage gate (`verifier.coverage_gate`, OFF by default)
+
+Set `verifier.coverage_gate: true` on a task to require that the checks ACTUALLY EXECUTE at least
+one line the patch touched. Motivation: Cursor's SWE-bench-Pro analysis found a large tail of
+"passes" whose patched lines never run — the tests happen to pass on pre-patch behavior, leaving the
+patch uncorroborated. When enabled, the reward path runs the task's own checks under `coverage.py`
+(coverage 7.15.0), reads back which line numbers executed, and intersects them with the added/changed
+lines of the unified diff (new side, allowed Python source files only). If NOT ONE patched line
+executed, the otherwise-green pass is treated as a FAIL and
+`RewardResult.components["coverage_unexercised"]` records why.
+
+```yaml
+verifier:
+  coverage_gate: true              # fail an otherwise-green pass that executed no patched line
+  # coverage_cmd: "pytest -q"      # optional: run THIS under coverage instead of the task's checks
+```
+
+Pure execution, zero models: the gate can only make a pass HARDER to earn, never certify a fail as a
+pass. It degrades to "unknown" (does NOT withhold, never crashes) when `coverage` is not installed,
+the task language is not `python`, the patch touches no allowed Python lines, or any measurement
+error occurs — fail-open on the gate. Default off => behavior is byte-identical.
+
+---
+
+## 14. Isolation audit (`verify-isolation` — prove the cell holds, no models)
+
+The sibling of `verify-verifier`: that command audits the JUDGE (can a cheat patch fool the checks);
+`verify-isolation` audits the CELL (can the solver reach outside it). A corroborated audit (Cursor's
+SWE-bench-Pro analysis) found 63% of agent "successes" were RETRIEVED rather than reasoned — 57% by
+upstream network lookup, 9% by mining the repo's own `.git` history for the fix commit. ForgeLoop
+already ships both defenses (`VerifierSpec.seal_history` and DockerSandbox's default `--network
+none`); this command PROVES they hold by trying to leak from INSIDE the sandbox and asserting the
+mechanical outcome. No model is consulted — every probe verdict is a real exit code / command output.
+
+```bash
+# audit the cell: history-mining probes (always enforceable) + network-egress probes (isolated only)
+python -m forgeloop.cli verify-isolation --task examples/tasks/python_empty_input.yaml
+#   -> "leak_score": 1.0 with every applicable probe BLOCKED == cell SEALED (exit 0); an open remote /
+#      multi-commit history / reachable upstream drops the score and marks the cell LEAKY (exit 1).
+```
+
+HISTORY probes (`git log --all --oneline` => sealed means exactly 1 commit; `git remote -v` => sealed
+means empty; `git fetch --dry-run origin` => sealed means nonzero) are always applicable and fully
+CI-testable on a plain LocalSandbox. NETWORK probes (curl/wget/urllib to a canary host) are only
+*real* on an isolated backend (DockerSandbox `--network none`); on a non-isolated LocalSandbox they
+DEGRADE to skipped/not-applicable and are EXCLUDED from `leak_score` — the command never fakes a
+network block it did not enforce. Pure stdlib + existing runtime, no torch/network on the dev box.
+
+---
+
 ## Promotion gate (don't ship a worse adapter)
 
 After any real train, A/B-gate the new adapter against the incumbent on held-out tasks before

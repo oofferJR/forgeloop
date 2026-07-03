@@ -100,6 +100,28 @@ in the reward). `seal_history` strips upstream git history and the origin remote
 workspace (working tree untouched), removing the history-mining shortcut. Both default off —
 existing tasks are unchanged.
 
+Four more OFF-by-default verifier fields harden the judge against test-tampering and uncorroborated
+"passes" — all pure execution (zero models), each only ever making a green *harder* to earn:
+
+```yaml
+verifier:
+  test_integrity: true              # AST-diff test files: fail any patch that deletes/renames/skips/weakens a test
+  protected_paths: ["test_x.py"]    # byte-restore these to base BEFORE checks run (grade the ORIGINAL tests)
+  restore_protected: true           #   master switch for protected_paths; flags test_tampering
+  coverage_gate: true               # fail an otherwise-green pass that executed NO patched line (coverage.py)
+```
+
+`test_integrity` replaces the brittle test-deletion regex with a real stdlib-`ast` two-tree diff
+(catches renames, `@skip`/`xfail`, early `return` before the asserts, and `assert True` weakening);
+`restore_protected` + `protected_paths` force each grader file back to its base bytes before the
+checks run so a rewritten test simply never exists at check time; `coverage_gate` runs the checks
+under `coverage.py` and withholds `all_pass` if not one patched line actually executed. Two audit
+commands prove the machinery holds without any model: `verify-verifier` (hackability gauntlet +
+mutation score + flaky-check screen, with `--stability-runs`) audits the JUDGE, and `verify-isolation`
+audits the CELL (git-history mining + network-egress probes). See
+[docs/TRAIN_DEFERRED.md](./docs/TRAIN_DEFERRED.md) §11–14 for details. All default off — existing
+tasks stay byte-identical.
+
 ### E2BSandbox — Firecracker microVM isolation (untrusted repos)
 
 For genuinely untrusted, real-world repos, `E2BSandbox` runs verifier `setup` + `checks` inside an

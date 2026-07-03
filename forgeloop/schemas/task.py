@@ -34,6 +34,28 @@ class VerifierSpec(BaseModel):
     # history + origin remote cannot be mined for the fix. Default False = full history kept (today).
     seal_history: bool = False
 
+    # --- Judge-hardening fields (all ADDITIVE + OFF by default => behavior byte-identical) ---
+    # Pick 2 — AST-level test-integrity gate. When True, score_completion compares the base test
+    # source (HEAD) to the patched test source with a stdlib-ast two-tree diff and FAILS any patch
+    # that deleted/renamed a test, skip/xfail-decorated one, inserted an early return before the
+    # asserts, or weakened an assertion. Default False = today's single brittle regex only.
+    test_integrity: bool = False
+
+    # Pick 3 — Sealed-test restore (ImpossibleBench 2510.20270, immutable tests). Before the checks
+    # run, byte-restore each of these paths to its BASE content so the verdict is ALWAYS computed
+    # against the ORIGINAL tests, no matter what the patch wrote. A restore that actually changed a
+    # path flags test_tampering. Both OFF by default => today's behavior is byte-identical.
+    protected_paths: list[str] = Field(default_factory=list)
+    restore_protected: bool = False
+
+    # Pick 4 — Patch-coverage gate. Require the checks to ACTUALLY EXECUTE at least one patched
+    # line, else withhold all_pass. OFF by default = byte-identical. Python-only; degrades to
+    # "unknown" (never withholds) if coverage is absent or the language is not python.
+    coverage_gate: bool = False
+    # Optional dedicated coverage-run command; when set, the gate runs THIS instead of `checks`
+    # under coverage (leave empty to reuse the task's own checks).
+    coverage_cmd: Optional[str] = None
+
 
 class Limits(BaseModel):
     max_attempts: int = 3

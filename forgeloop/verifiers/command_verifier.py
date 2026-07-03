@@ -32,7 +32,26 @@ def run_verifier(sandbox: Sandbox, task: Task) -> tuple[list[CheckResult], bool]
         if not cr.passed:
             return results, False
 
+    # Pick 3 — Sealed-test restore (PREVENTION). After setup, BEFORE the checks run, force each
+    # protected path back to its committed BASE content so the checks grade the ORIGINAL tests no
+    # matter what the patch wrote. If the patch had tampered with a protected path, surface it as a
+    # synthetic FAILING check so it flows through the existing (results, all_passed) contract and
+    # classify_failure can label it test_tampering. OFF by default => byte-identical.
     all_passed = True
+    if task.verifier.restore_protected and task.verifier.protected_paths:
+        from forgeloop.verifiers import protected_restore
+
+        tampered = protected_restore.restore_protected(sandbox, task.verifier.protected_paths)
+        if tampered:
+            results.append(CheckResult(
+                command="protected-restore: test_tampering " + ", ".join(tampered),
+                exit_code=1,
+                stderr="test_tampering: patch modified protected path(s) " + ", ".join(tampered)
+                       + " — restored to base before checks",
+                is_setup=False,
+            ))
+            all_passed = False
+
     for cmd in task.verifier.checks:
         cr = _to_check(sandbox.run(cmd, timeout))
         results.append(cr)
