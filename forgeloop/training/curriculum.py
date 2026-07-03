@@ -69,8 +69,10 @@ def task_pass_rate(task_record: dict, k: Optional[int] = None) -> float:
 
 def _bucket_of(rate: float) -> str:
     """Bucket a single pass-rate. Boundaries are EXCLUSIVE for frontier: rate==0 is dead, rate==1 is
-    saturated, and frontier is the OPEN interval (0, 1). A tiny epsilon absorbs float dust so a rate
-    that computed to 0.9999999999 from division still counts as saturated only if truly ==1."""
+    saturated, and frontier is the OPEN interval (0, 1). Comparisons are EXACT (rate <= 0.0 / rate
+    >= 1.0), no epsilon: a pass-rate is #solved/#runs, so a genuinely-saturated task divides to
+    exactly 1.0 and a task solved on all-but-one run lands strictly inside (0, 1) as intended.
+    frontier_weight uses the same exact endpoints, so bucket and weight always agree."""
     if rate <= 0.0:
         return DEAD
     if rate >= 1.0:

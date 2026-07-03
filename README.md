@@ -334,6 +334,32 @@ forgeloop bench --tasks a.yaml --tasks b.yaml --k 5 --workers 4 --out bench.json
 `--k`/`--best-of-n`/`--workers` all default to 1, so a bare `bench` runs each task once,
 sequentially, through the untouched loop.
 
+**Selection-lift axis (`--selection-axis N`).** Folds a matched-budget selection audit into a bench run:
+it samples N candidates per task, runs the **real verifier on every one**, and reports whether the
+selector's pick beats `pass@1` at equal budget — `pass@1` vs `selector` (re-executed) vs `oracle` (any
+candidate solved), a `selection_efficiency` = (selector − pass@1) / (oracle − pass@1), and `earns_cost`
+(the selector strictly beats pass@1). `--selection-mode {execution,signature}` chooses which selector is
+audited. Off by default (`--selection-axis 0`); it never exports to the dataset (Snell 2408.03314,
+CodeMonkeys 2501.14723).
+
+**Adaptive compute allocation (`--allocate-budget N`).** The **adaptive spend** is a pool of **N real
+executions** placed where they flip runs (Snell 2408.03314): a probe round of `--n0` executions per task
+measures each task's executed pass-rate `rho`, then the remaining budget is distributed by the frontier
+weight `4*rho*(1-rho)` — frontier-hard tasks soak up the spare, saturated/dead tasks keep just their probe
+floor. **The allocator decides only HOW MANY samples each task gets; the real verifier still decides
+pass/fail on every one.** The report adds per-task `pass_rate_probe`/`allocated`/`samples_spent`/`solved`
+(`samples_spent_total` ≤ N). By default it **also** runs a uniform fixed-k baseline (`k = N // #tasks`) at
+the same nominal budget for a head-to-head comparison, so the **total real executions performed are
+≈ 2×N** (`samples_spent_total + comparison.fixed_k.samples`) — every one still judged by the real
+verifier. Pass `--skip-fixed-k-comparison` to run only the adaptive half (total ≈ N). Off by default
+(`--allocate-budget 0`).
+
+```bash
+# audit whether the selector earns its samples, and adaptively allocate a 40-execution budget
+forgeloop bench --tasks a.yaml --tasks b.yaml --selection-axis 4 --selection-mode signature --out b.json
+forgeloop bench --tasks a.yaml --tasks b.yaml --allocate-budget 40 --n0 2 --out alloc.json
+```
+
 **Windows / local-model note.** On some Windows torch builds, `torch` must be imported before
 pydantic or its native DLLs collide (segfault). Run any command that loads a local model
 (`provider: hf`) or trains **through the ML shim**, which imports torch first:
@@ -367,6 +393,27 @@ forgeloop run <task>.yaml --best-of-n 4 --verifier models/forgeloop-verifier
 Best-of-N needs a sampling provider (temperature > 0) for the N candidates to differ. With
 `--best-of-n 1` (the default) nothing changes — the existing single-shot path runs verbatim.
 **Proven:** a 0.5B trained on harvested data solved `python_live_wired` as the coder — attempt 1, verified.
+
+`--select-mode` chooses how the best-of-N winner is picked; every mode re-executes the winner through
+the real verifier, so no model ever decides pass/fail. Besides the default `execution` (run the real
+verifier on each candidate), `signature` (cluster on the executed per-check outcomes), and `orm` (rank
+by a trained verifier), two execution-grounded modes are off by default:
+
+- **`sequential`** (ESC, arxiv 2401.10480) — samples candidates one at a time, clusters them by their
+  executed per-check signature, and early-stops the moment the largest all-passed cluster reaches the
+  agreement threshold (default 2). An easy task where the first two samples agree spends 2 verifier runs
+  instead of N. If nothing all-passes it runs to `--best-of-n` and falls back to execution ranking (it
+  never fakes a green); `samples_drawn` is recorded for the executions-saved axis.
+- **`consensus`** (CodeT, arxiv 2207.10397) — groups candidates by the executed **hidden**-check
+  signature and picks the top dual-execution-agreement set (`|group| * #hidden-passed`) that passes every
+  held-out check. Agreement is over checks never shown to the coder, so it out-votes a patch that overfits
+  the visible tests but trips a hidden one. With no hidden checks (or no candidate passing them all) it
+  falls back to execution ranking.
+
+```bash
+forgeloop run <task>.yaml --best-of-n 8 --select-mode sequential   # early-stop on executed consensus
+forgeloop run <task>.yaml --best-of-n 8 --select-mode consensus     # CodeT hidden-check agreement
+```
 
 ## Roadmap
 

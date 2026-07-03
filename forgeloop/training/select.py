@@ -223,6 +223,17 @@ def produce_best_of_n(coder, task, context, prior_attempts, sandbox, n: int,
     Samples n completions, picks a winner (ORM ranking if `verifier_adapter` is given, else by
     running the real verifier), parses the winner, and returns a CoderOutput so the loop's normal
     materialize -> verify path is unchanged. Falls back to coder.produce() if nothing parses."""
+    if select_mode == "sequential":
+        # Pick 3 (ESC, 2401.10480): draw candidates ONE AT A TIME, cluster on the EXECUTED per-check
+        # signature, and early-stop the moment the top all-passed cluster reaches agree_k members --
+        # saving verifier runs on easy tasks. Consensus is over real execution; winner re-run
+        # downstream. Lazy import avoids any import cycle. This branch does its own one-at-a-time
+        # sampling, so it MUST short-circuit before the up-front sample_candidates(n) flow below.
+        from forgeloop.training import sequential_select
+        return sequential_select.produce_sequential(
+            coder, task, context, prior_attempts, sandbox, max_n=n, agree_k=2,
+            weights=weights, beta=beta, verifier_adapter=verifier_adapter, log=log)
+
     prompt = build_coder_user(task, context, prior_attempts)
     responses = sample_candidates(coder.provider, CODER_SYSTEM, prompt, n, log=log)
     total_cost = sum(getattr(r, "cost_usd", 0.0) or 0.0 for r in responses)
@@ -246,7 +257,23 @@ def produce_best_of_n(coder, task, context, prior_attempts, sandbox, n: int,
 
     parsed_texts = [p[0] for p in parsed]
 
-    if select_mode == "signature":
+    if select_mode == "consensus":
+        # CodeT hidden-check consensus (2207.10397): among the parsed candidates, group by their
+        # EXECUTED held-out (hidden) sub-signature and pick the lowest-index member of the top
+        # dual-execution-agreement set (|group| * #hidden-passed) that passes EVERY hidden check.
+        # Agreement is over real execution outcomes on checks never shown to the coder -> a signal
+        # the policy could not have fabricated. If the task has no hidden checks, or NOT ONE
+        # candidate passes every hidden check (winner < 0), fall back to reward-ranked execution
+        # (never fakes a green). Lazy import keeps this branch self-contained. Winner re-run downstream.
+        from forgeloop.training import consensus_select
+        win_local, creport = consensus_select.best_of_n_consensus(task, sandbox, parsed_texts,
+                                                                  weights, log=log)
+        if win_local < 0:  # no hidden-passing consensus set -> reward-ranked execution fallback
+            bi, _br, _all = best_of_n_execution(task, sandbox, parsed_texts, weights)
+            win_local = bi if bi >= 0 else 0
+        if log:
+            log(f"  best-of-n[consensus]: {creport['n_groups']} group(s); winner={win_local}")
+    elif select_mode == "signature":
         # SIGNATURE-clustered: pick from the largest all-passed executed cluster; ORM breaks ties.
         # ORM only breaks ties INSIDE an all-passed cluster, and only if it is trusted (calibrated).
         scorer = VerifierScorer(verifier_adapter) if _orm_trusted(verifier_adapter, log) else None

@@ -361,6 +361,67 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     from forgeloop.bench import run_bench
 
     models = Path(args.models) if args.models else None
+
+    # Adaptive test-time compute allocation (Snell 2408.03314): OFF unless --allocate-budget > 0.
+    # Drives select.best_of_n_execution per task through the REAL verifier; the allocator only
+    # decides HOW MANY real executions each task gets (reward = reality is untouched). Dispatches
+    # to run_allocated_bench INSTEAD of the fixed-k grid and returns early, leaving the default path
+    # below byte-identical when the flag is unused.
+    if getattr(args, "allocate_budget", 0) and args.allocate_budget > 0:
+        from tempfile import mkdtemp
+
+        from forgeloop.agents.context import build_context
+        from forgeloop.agents.prompts import CODER_SYSTEM, build_coder_user
+        from forgeloop.providers.registry import build_providers
+        from forgeloop.runtime.sandbox import make_sandbox
+        from forgeloop.training.allocate import run_allocated_bench
+        from forgeloop.training.select import sample_candidates
+
+        _err = lambda m: print(m, file=sys.stderr)
+
+        def _candidate_provider(task, n):
+            # Sample n coder candidates for `task` from the real provider. A throwaway sandbox
+            # supplies repo context; each candidate is later applied + graded by the REAL verifier
+            # inside run_allocated_bench (this closure only PRODUCES text, never judges it).
+            providers = build_providers(task, models)
+            coder = providers["coder"]
+            sb = make_sandbox(task, Path(mkdtemp(prefix="forgeloop-alloc-ctx-")))
+            try:
+                sb.prepare()
+                context = build_context(sb, task)
+            finally:
+                sb.cleanup()
+            prompt = build_coder_user(task, context, [])
+            return [r.text for r in sample_candidates(coder, CODER_SYSTEM, prompt, n, log=_err)]
+
+        task_objs = [Task.from_yaml(tf) for tf in args.tasks]
+        report = run_allocated_bench(
+            task_objs, candidate_provider=_candidate_provider, models_cfg=models,
+            total_budget=args.allocate_budget, n0=args.n0,
+            skip_fixed_k_comparison=getattr(args, "skip_fixed_k_comparison", False), log=_err,
+        )
+        print(f"\nforgeloop {__version__}  |  bench[allocate]: {report['total']} task(s)  "
+              f"budget={report['total_budget']} n0={report['n0']}", file=sys.stderr)
+        print(f"  solved {report['solved_total']}/{report['total']}  "
+              f"samples_spent={report['samples_spent_total']}", file=sys.stderr)
+        comp = report["comparison"]
+        fk = comp["fixed_k"]
+        if fk.get("skipped"):
+            print(f"  vs fixed-k(k={fk['k']}): skipped (adaptive-only spend)", file=sys.stderr)
+        else:
+            print(f"  vs fixed-k(k={fk['k']}): solved "
+                  f"{fk['solved']}/{report['total']} @ {fk['samples']} samples", file=sys.stderr)
+        for t in report["tasks"]:
+            mark = "PASS" if t["solved"] else "FAIL"
+            print(f"  [{mark}] {t['task_id']}  rho={t['pass_rate_probe']:.2f} "
+                  f"alloc={t['allocated']} spent={t['samples_spent']}", file=sys.stderr)
+        payload = json.dumps(report, indent=2)
+        if getattr(args, "out", None):
+            Path(args.out).write_text(payload, encoding="utf-8")
+            print(f"  wrote {args.out}", file=sys.stderr)
+        print(payload)
+        return 0 if report["solved_total"] > 0 else 1
+
     report = run_bench(
         args.tasks, models_cfg=models, k=args.k, best_of_n=args.best_of_n,
         workers=args.workers, log=lambda m: print(m, file=sys.stderr),
@@ -375,6 +436,28 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     for t in report["tasks"]:
         mark = "PASS" if t["solved_any"] else "FAIL"
         print(f"  [{mark}] {t['task_id']}  solved_first={t['solved_first']}", file=sys.stderr)
+
+    # --- Bench selection-lift axis (ADDITIVE, OFF by default: --selection-axis 0 => unchanged) ---
+    if getattr(args, "selection_axis", 0) and int(args.selection_axis) > 0:
+        from forgeloop.bench_select import run_selection_bench
+        from forgeloop.providers.registry import build_providers
+
+        # Provider per task: honors a task's own mock: block (scripted offline task) OR builds the
+        # real coder from --models. Lets the audit run offline (scripted tasks) or with a live model.
+        def _sel_provider_factory(task):
+            return build_providers(task, models)["coder"]
+
+        sel = run_selection_bench(
+            args.tasks, models_cfg=models, n=int(args.selection_axis),
+            select_mode=getattr(args, "selection_mode", "execution"),
+            provider_factory=_sel_provider_factory,
+            log=lambda m: print(m, file=sys.stderr),
+        )
+        report["selection_lift"] = sel
+        print(f"  selection-lift (n={sel['n']}, mode={sel['select_mode']}): "
+              f"pass@1={sel['pass_at_1_rate']:.2f}  selector={sel['selector_rate']:.2f}  "
+              f"oracle={sel['oracle_rate']:.2f}  efficiency={sel['selection_efficiency_str']}  "
+              f"earns_cost={sel['earns_cost']}", file=sys.stderr)
 
     payload = json.dumps(report, indent=2)
     if getattr(args, "out", None):
@@ -567,10 +650,16 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--verifier", default=None,
                      help="adapter dir of a trained verifier ORM to rank best-of-n candidates "
                           "(default: rank by running the real verifier on each candidate)")
-    run.add_argument("--select-mode", choices=["execution", "signature", "orm"], default="execution",
+    run.add_argument("--select-mode",
+                     choices=["execution", "signature", "orm", "sequential", "consensus"],
+                     default="execution",
                      help="best-of-n winner selection: execution (default, run real verifier on each) | "
                           "signature (cluster on executed per-check outcomes, ORM breaks ties in the "
-                          "passing cluster) | orm (rank by trained verifier, winner re-run for real)")
+                          "passing cluster) | orm (rank by trained verifier, winner re-run for real) | "
+                          "sequential (ESC: sample one-at-a-time, cluster on executed per-check outcomes, "
+                          "early-stop when an all-passed cluster reaches the agreement threshold) | "
+                          "consensus (CodeT: group by the executed HIDDEN-check signature, pick the top "
+                          "dual-execution-agreement set that passes every held-out check)")
     run.set_defaults(func=_cmd_run)
 
     tr = sub.add_parser("train", help="train a LoRA specialist on harvested SFT data")
@@ -656,6 +745,28 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--workers", type=int, default=1,
                        help="thread fan-out across the k runs of a task (default 1 = sequential)")
     bench.add_argument("--out", default=None, help="optional path to also write the JSON report")
+    bench.add_argument("--selection-axis", type=int, default=0, metavar="N",
+                       help="ALSO run the selection-lift harness: sample N candidates per task, run "
+                            "the REAL verifier on each, and report whether the selector beats pass@1 "
+                            "at equal budget (default 0 = off). Honest matched-budget audit; no model "
+                            "decides pass/fail.")
+    bench.add_argument("--selection-mode", choices=["execution", "signature"], default="execution",
+                       help="which selector the --selection-axis audits: execution (reward-ranked over "
+                            "real verdicts) | signature (largest all-passed executed-signature cluster) "
+                            "(default execution)")
+    bench.add_argument("--allocate-budget", type=int, default=0,
+                       help="adaptive test-time compute: total real executions to distribute across "
+                            "tasks by executed difficulty (Snell 2408.03314). 0 = off (default). When "
+                            ">0, runs the allocated bench instead of the fixed-k grid: probe every task "
+                            "then spend the remaining budget on the frontier-hard ones.")
+    bench.add_argument("--n0", type=int, default=2,
+                       help="probe executions per task for --allocate-budget (default 2); each task's "
+                            "empirical pass-rate is measured over these before the spare is allocated")
+    bench.add_argument("--skip-fixed-k-comparison", action="store_true",
+                       help="with --allocate-budget: run ONLY the adaptive spend and skip the uniform "
+                            "fixed-k baseline. By default the baseline ALSO runs at the same nominal "
+                            "budget (honest ~2x total real executions); this flag halves that cost, "
+                            "leaving comparison.fixed_k reported as skipped.")
     bench.set_defaults(func=_cmd_bench)
 
     cur = sub.add_parser("curriculum",

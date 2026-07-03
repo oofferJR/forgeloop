@@ -121,6 +121,40 @@ def test_bucket_tasks_boundaries():
     print("PASS test_bucket_tasks_boundaries")
 
 
+def test_bucket_endpoints_are_exact_no_epsilon():
+    """REGRESSION (Batch-5 finding #3): _bucket_of uses EXACT endpoint comparisons (no epsilon).
+
+    The docstring previously claimed a 'tiny epsilon absorbs float dust', but the code compares
+    exactly (rate <= 0.0 / rate >= 1.0). This pins the exact behavior so nobody 'fixes' the comment by
+    adding an epsilon that would silently reclassify a near-boundary frontier task:
+      * a task solved on ALL-BUT-ONE run (rate just under 1.0) is FRONTIER, never saturated;
+      * a task solved on exactly ONE run (rate just above 0.0) is FRONTIER, never dead;
+      * only an EXACT 1.0 is saturated and an EXACT 0.0 is dead;
+      * _bucket_of and frontier_weight agree at the endpoints (weight 0 at both dead & saturated).
+    """
+    from forgeloop.training.curriculum import _bucket_of
+
+    # 99/100 = 0.99 (dust-free but very close to 1.0) must be FRONTIER, not saturated.
+    almost_sat = task_pass_rate(_task("x", 99, 100), 100)
+    assert almost_sat < 1.0, almost_sat
+    assert _bucket_of(almost_sat) == FRONTIER, almost_sat
+    assert frontier_weight(almost_sat) > 0.0, almost_sat  # weight agrees: still learnable
+
+    # 1/100 = 0.01 (just above 0) must be FRONTIER, not dead.
+    almost_dead = task_pass_rate(_task("y", 1, 100), 100)
+    assert almost_dead > 0.0, almost_dead
+    assert _bucket_of(almost_dead) == FRONTIER, almost_dead
+    assert frontier_weight(almost_dead) > 0.0, almost_dead
+
+    # Exact endpoints: bucket and weight agree (both endpoints carry weight 0 by default).
+    assert _bucket_of(0.0) == DEAD and frontier_weight(0.0) == 0.0
+    assert _bucket_of(1.0) == SATURATED and frontier_weight(1.0) == 0.0
+    # A rate that divides EXACTLY to 1.0 (k/k) is saturated — no epsilon needed, division is exact.
+    assert task_pass_rate(_task("z", 7, 7), 7) == 1.0
+    assert _bucket_of(task_pass_rate(_task("z", 7, 7), 7)) == SATURATED
+    print("PASS test_bucket_endpoints_are_exact_no_epsilon")
+
+
 def test_frontier_weight_peaks_mid_and_zero_at_saturated():
     """Weight peaks at 0.5, is 0 at rate==1 (saturated), and honors dead_floor at rate==0."""
     w_mid = frontier_weight(0.5)
@@ -253,6 +287,7 @@ def test_import_is_pure_stdlib_no_torch():
 def main() -> int:
     test_task_pass_rate_counts_solved_runs()
     test_bucket_tasks_boundaries()
+    test_bucket_endpoints_are_exact_no_epsilon()
     test_frontier_weight_peaks_mid_and_zero_at_saturated()
     test_frontier_schedule_frontier_outweighs_dead_and_saturated()
     test_frontier_schedule_normalized_sums_to_one()

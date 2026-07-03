@@ -547,6 +547,142 @@ network block it did not enforce. Pure stdlib + existing runtime, no torch/netwo
 
 ---
 
+## 15. Bench selection-lift axis (does a selector EARN its samples? reward = reality)
+
+**The measurement that keeps every test-time-compute selector HONEST.** A best-of-N selector only
+decides HOW MANY real executions to spend and WHICH already-executed candidate to keep — the winner is
+always re-executed by the real verifier, so no model ever decides pass/fail. The open question is
+economic: at N× the execution cost, does the selector's pick beat just taking the first sample? The
+selection-lift axis answers it over REAL executed verdicts (Snell 2408.03314 matched-budget eval;
+CodeMonkeys / Large Language Monkeys 2501.14723 coverage-vs-selection gap).
+
+Per task it samples N candidates, runs the REAL verifier on EVERY one, and reports:
+- **pass@1** = the FIRST candidate solved (the matched-budget-1 baseline),
+- **oracle** = ANY candidate solved (coverage; the selector-agnostic ceiling),
+- **selector** = the candidate the chosen `--selection-mode` picked solved (re-executed for real),
+- **selection_efficiency** = (selector − pass@1) / (oracle − pass@1) — the captured fraction of the
+  achievable lift; `n/a` when oracle == pass@1 (no headroom; the zero denominator is guarded),
+- **earns_cost** = selector STRICTLY beats pass@1 at equal budget — a selector that merely ties has
+  not earned its extra N−1 executions, and is flagged `earns_cost=false` no matter how it ranks.
+
+It is **ADDITIVE and OFF by default** (`--selection-axis 0`): plain `bench` output is byte-identical.
+It goes through the real verifier via `training.reward.score_completion` in a disposable sandbox and
+**NEVER exports to the dataset** (it does not call `run_task`).
+
+```bash
+# Fold a selection-lift audit into a normal bench run (N candidates/task, execution selector).
+python -m forgeloop.cli bench --tasks examples/tasks/python_empty_input.yaml \
+  --selection-axis 3 --selection-mode execution --out bench.json
+#   -> stderr summary line: pass@1=0.00 selector=1.00 oracle=1.00 efficiency=1.0000 earns_cost=True
+#   -> bench.json gains a "selection_lift" block {pass_at_1_rate, oracle_rate, selector_rate,
+#      selection_efficiency(+_str), earns_cost, headroom, tasks:[...]}
+# --selection-mode signature audits the largest all-passed executed-signature cluster instead.
+```
+
+Offline, scripted tasks (a `mock:` block, like `python_empty_input.yaml`) drive the audit with zero
+network/LLM — the CLI builds the provider via `build_providers(task, --models)["coder"]`, which honors
+the task's mock. Pure modules: `forgeloop/training/selection_metrics.py` is stdlib-only (purity-tested);
+the harness lives in `forgeloop/bench_select.py::run_selection_bench`; tests in
+`tests/test_selection_metrics.py` (synthetic metrics + a real LocalSandbox end-to-end over
+`examples/sample_repo_python` + the purity check).
+
+---
+
+## 16. Adaptive test-time compute allocation (spend samples where they flip runs — Snell 2408.03314)
+
+**reward = reality, and the allocator NEVER touches it.** `forgeloop bench --allocate-budget N` spends
+a fixed pool of **N real executions** where they matter most (Snell 2408.03314, "Scaling LLM Test-Time
+Compute Optimally"): a **probe round** of `--n0` executions per task measures each task's empirical
+pass-rate `rho` under the real verifier, then the *remaining* budget is distributed by the frontier
+weight `4*rho*(1-rho)` — the same Bernoulli-variance bump the curriculum (section 8) uses. Frontier-hard
+tasks (`rho ~ 0.5`, where the marginal sample most often flips a run from fail to pass) soak up the
+spare; saturated (`rho=1`) and dead (`rho=0`) tasks keep only their probe floor. **The allocator
+decides only HOW MANY samples each task gets — the real verifier still decides pass/fail on every one
+of them, via `select.best_of_n_execution`.**
+
+It is **ADDITIVE and OFF by default** (`--allocate-budget 0`): a bare `bench` runs the untouched
+fixed-k grid. When `>0` it dispatches to the allocated bench *instead* of the grid, and like
+`bench.run_bench` it **never exports to the dataset** (nothing is harvested).
+
+```bash
+# probe 2 candidates/task, then spend the rest of a 40-execution budget on the frontier
+python -m forgeloop.cli bench --tasks a.yaml --tasks b.yaml --allocate-budget 40 --n0 2 --out alloc.json
+#   -> alloc.json: per-task {pass_rate_probe, weight, allocated, samples_spent, solved} plus a
+#      "comparison" block pitting the adaptive spend against a uniform fixed-k run at the SAME budget.
+```
+
+The integer split uses a largest-remainder (Hamilton) method so the handed-out extras sum to exactly
+the spare and never exceed the budget; every task keeps at least its `n0` probe floor. Pure module:
+`forgeloop/training/allocate.py` is stdlib-only on import (only `math`; bench/reward orchestration is
+lazy, so no torch/numpy) and purity-tested; `run_allocated_bench` takes a `candidate_provider(task, n)
+-> list[str]` as its ONLY injection point (real LLM / MockProvider / synthetic). Tests in
+`tests/test_allocate.py` (allocation math + a real LocalSandbox end-to-end over
+`examples/sample_repo_python` + the purity check).
+
+---
+
+## 17. Sequential self-consistency with early-stop (`--select-mode sequential`, ESC 2401.10480)
+
+**reward = reality, drawn one sample at a time.** Best-of-N (section 1 / `--best-of-n`) samples all N
+candidates up front, then executes and clusters them — paying for N full verifier runs even on an easy
+task where the first two samples already agree. Early-Stopping Self-Consistency (ESC, arxiv 2401.10480)
+draws candidates ONE AT A TIME and stops the moment a consensus emerges, with no accuracy loss. Here the
+"consensus" is never a model's vote: it is the EXECUTED per-check outcome signature
+`tuple(sorted(per_check))` the REAL verifier produced. `--select-mode sequential` draws a completion,
+scores it with the real verifier, clusters on that executed signature, and **early-stops the instant the
+largest all-passed cluster reaches the agreement threshold (default 2)** — so an easy task where the
+first two samples agree spends 2 verifier runs instead of N.
+
+The winner is the lowest-index member of that all-passed cluster (a trusted, calibrated ORM may ONLY
+break ties WITHIN the already-passing cluster). If no candidate ever all-passes it runs to `--best-of-n`
+and falls back to reward-ranked execution — it never fakes a green. Consensus is over real execution
+outcomes; the winner is still re-executed by the loop's own verify path, so reality has the final say.
+**OFF by default** (`--select-mode execution`); `samples_drawn` is recorded on the returned response for
+the executions-saved axis.
+
+```bash
+# draw up to 8 candidates one-at-a-time; stop as soon as 2 independent runs agree on the same green
+python -m forgeloop.cli run <task>.yaml --best-of-n 8 --select-mode sequential
+```
+
+Pure module: `forgeloop/training/sequential_select.py::produce_sequential` (torch only ever lazy, on the
+optional ORM tie-break); dispatched from `select.produce_best_of_n` (loop.py threads `select_mode`
+through unchanged). Tests in `tests/test_sequential_select.py`.
+
+---
+
+## 18. Hidden-check CodeT consensus (`--select-mode consensus`, CodeT 2207.10397)
+
+**reward = reality, hardened against visible-test overfit.** `--select-mode consensus` is the EXECUTION
+half of CodeT (arxiv 2207.10397): among N candidate patches, candidates that AGREE on the executed
+outcomes of the **HELD-OUT (hidden) checks** corroborate one another. It groups candidates by their
+executed hidden sub-signature, scores each group by CodeT's dual-execution-agreement `|group| * (#hidden
+checks the group agrees on passing)`, and returns the lowest-index member of the top group that passes
+EVERY hidden check. No model decides pass/fail — every candidate is really executed and the consensus is
+over the executed hidden-check outcome vector.
+
+Why the HIDDEN sub-signature specifically? The coder can indirectly shape a patch around the visible
+checks it is graded on, so agreement on VISIBLE outcomes is cheap and gameable; the hidden checks are
+never serialized into the coder prompt (`forgeloop/verifiers/hidden.py`), so agreement on their executed
+outcomes is a signal the policy could not have fabricated. A candidate that satisfies every visible check
+but trips a hidden one lands in its own singleton group and is out-voted by the set that actually passes
+the held-out checks.
+
+**Fallback contract (never fakes green):** if the task declares NO hidden checks, or NOT ONE candidate
+passes every hidden check, the consensus abstains (`winner_index = -1`) and the caller falls back to
+`best_of_n_execution` (reward-ranked real execution) — exactly like the signature selector. **OFF by
+default** (`--select-mode execution`); the winner is re-executed by the loop's own verify path.
+
+```bash
+# pick the patch corroborated by the most agreeing runs on the HELD-OUT checks the coder never saw
+python -m forgeloop.cli run <task_with_hidden_checks>.yaml --best-of-n 8 --select-mode consensus
+```
+
+Pure module: `forgeloop/training/consensus_select.py::best_of_n_consensus` (no torch/numpy); dispatched
+from `select.produce_best_of_n`. Tests in `tests/test_consensus_select.py`.
+
+---
+
 ## Promotion gate (don't ship a worse adapter)
 
 After any real train, A/B-gate the new adapter against the incumbent on held-out tasks before
