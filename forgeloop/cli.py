@@ -310,7 +310,10 @@ def _cmd_format(args: argparse.Namespace) -> int:
     _log = lambda m: print(m, file=sys.stderr)
     sft_path, sft_n = build_sft(dataset_dir=dd, dedup=args.dedup,
                                 drop_test_deletions=args.drop_test_deletions,
-                                max_per_task=args.max_per_task, log=_log)
+                                max_per_task=args.max_per_task,
+                                minhash_dedup=getattr(args, "minhash_dedup", False),
+                                minhash_threshold=getattr(args, "minhash_threshold", 0.8),
+                                log=_log)
     dpo_path, dpo_n = build_dpo(dataset_dir=dd, dedup=args.dedup,
                                 max_per_task=args.max_per_task, log=_log)
     print(f"forgeloop {__version__}  |  formatted harvested data", file=sys.stderr)
@@ -318,6 +321,26 @@ def _cmd_format(args: argparse.Namespace) -> int:
     print(f"  DPO pairs: {dpo_n} -> {dpo_path}", file=sys.stderr)
     print(json.dumps({"sft_rows": sft_n, "sft_file": str(sft_path),
                       "dpo_pairs": dpo_n, "dpo_file": str(dpo_path)}, indent=2))
+    return 0
+
+
+def _cmd_replay(args: argparse.Namespace) -> int:
+    """Build the RLEP prioritized-experience-replay buffer offline and print the plan (no torch).
+
+    Batch-6 Upgrade 3: reads the harvested sft/dpo/repair JSONL, scores each row by REAL signals only
+    (verified pass / harder-won / recency), and reports the buffer size + priority stats. Report-only:
+    it alters no training path. Reuses TrainConfig so --config's replay_* keys are honored, with CLI
+    overrides for alpha / dataset / dedup."""
+    from forgeloop.training.replay import replay_dry_run
+    from forgeloop.training.train_lora import TrainConfig
+
+    cfg = TrainConfig.from_yaml(args.config) if args.config else TrainConfig()
+    if args.alpha is not None:
+        cfg.replay_alpha = args.alpha
+    if args.dedup:
+        cfg.replay_dedup = True
+    dd = Path(args.dataset) if args.dataset else None
+    print(json.dumps(replay_dry_run(cfg, dataset_dir=dd), indent=2))
     return 0
 
 
@@ -701,7 +724,23 @@ def build_parser() -> argparse.ArgumentParser:
                      help="drop SFT rows whose patch deletes/weakens a test (reward hacking)")
     fmt.add_argument("--max-per-task", type=int, default=None,
                      help="keep at most N rows per task_id (default: unlimited)")
+    fmt.add_argument("--minhash-dedup", action="store_true",
+                     help="also drop NEAR-duplicate SFT rows via MinHash over the executed "
+                          "per-check signature (falls back to patch text); complements --dedup")
+    fmt.add_argument("--minhash-threshold", type=float, default=0.8,
+                     help="MinHash Jaccard above which two SFT rows are near-dups (default: 0.8)")
     fmt.set_defaults(func=_cmd_format)
+
+    rp = sub.add_parser("replay",
+                        help="build the RLEP prioritized experience-replay buffer from harvested "
+                             "data and print the plan (report-only; no torch)")
+    rp.add_argument("--config", default=None, help="path to training.yaml (reads replay_* keys)")
+    rp.add_argument("--dataset", default=None, help="harvested dataset dir (default: dataset/)")
+    rp.add_argument("--alpha", type=float, default=None,
+                    help="PER sharpening exponent (0 == uniform; larger == sharper). Overrides config")
+    rp.add_argument("--dedup", action="store_true",
+                    help="collapse near-duplicate experiences (via sig_dedup) before prioritizing")
+    rp.set_defaults(func=_cmd_replay)
 
     lp = sub.add_parser("loop",
                         help="continuous self-improvement: generate -> solve -> export [-> train]")

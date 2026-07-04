@@ -38,6 +38,13 @@ class RewardWeights:
     dense: bool = False           # when True + group_pass_rates given + NOT all-pass, add bounded dense term
     alpha: float = 2.0            # difficulty sharpening for reward_dense.difficulty_weights
     dense_cap: float = 1.8        # max dense contribution; MUST be < all_pass (0.9*per_check=1.8 << all_pass 10.0)
+    # --- Batch-6 Upgrade 1: correctness-gated EFFICIENCY reward from measured duration_s (OFF by
+    # default; ADDITIVE). Only an ALL-PASS patch earns a tiny group-relative speed bonus, and only
+    # when group_durations is supplied (train_grpo aggregates the ALL-PASS members' real check
+    # seconds). ANCHORED strictly below minimal_diff by reward_efficiency.combine_efficiency, so
+    # speed is a pure tie-breaker among already-correct patches and can never rival correctness. ---
+    efficiency: bool = False      # when True + group_durations given + all-pass, add bounded speed bonus
+    efficiency_cap: float = 1.5   # max efficiency contribution; forced < minimal_diff (2.0) by combine_efficiency
 
 
 @dataclass
@@ -50,14 +57,21 @@ class RewardResult:
     components: dict = field(default_factory=dict)
     patch: str = ""
     per_check: list = field(default_factory=list)  # (command, passed) for every non-setup check that ran (visible+hidden); shared contract for selection signatures
+    check_durations: list = field(default_factory=list)  # (command, duration_s) for every non-setup check that ran; REAL measured wall-clock for the efficiency reward (Batch-6 Upgrade 1)
 
 
 def score_completion(task, completion_text: str, sandbox,
                      weights: Optional[RewardWeights] = None,
-                     group_pass_rates: Optional[dict] = None) -> RewardResult:
+                     group_pass_rates: Optional[dict] = None,
+                     group_durations: Optional[list] = None) -> RewardResult:
     """Parse a patch from `completion_text`, apply it in `sandbox`, run the verifier, return reward.
 
-    The sandbox is reset to base first, so each completion is scored independently."""
+    The sandbox is reset to base first, so each completion is scored independently.
+
+    `group_durations` (Batch-6 Upgrade 1, used only when weights.efficiency is set) is the list of
+    TOTAL real check-seconds for the ALL-PASS members of this GRPO group; an all-pass patch then earns
+    a tiny group-relative speed bonus (anchored strictly below minimal_diff). When None or the patch
+    is not all-pass, no efficiency is added — default behavior is unchanged."""
     w = weights or RewardWeights()
     comp: dict[str, float] = {}
 
@@ -81,6 +95,10 @@ def score_completion(task, completion_text: str, sandbox,
 
     checks, passed = run_verifier(sandbox, task)
     per_check = [(c.command, c.passed) for c in checks if not c.is_setup]
+    # REAL measured wall-clock per non-setup check (CheckResult.duration_s, recorded by the command
+    # runner via time.monotonic()). Only consumed by the OFF-by-default efficiency reward below; kept
+    # on the RewardResult so train_grpo can aggregate the ALL-PASS members' total seconds per group.
+    check_durations = [(c.command, getattr(c, "duration_s", 0.0)) for c in checks if not c.is_setup]
     verdict = hidden_mod.evaluate_results(checks)
     # per-check partial credit stays as today: every non-setup check that passed (visible OR hidden).
     n_pass = sum(1 for c in checks if c.passed and not c.is_setup)
@@ -166,9 +184,26 @@ def score_completion(task, completion_text: str, sandbox,
         comp["dense"] = new_total - reward
         reward = new_total
 
+    # --- Batch-6 Upgrade 1: correctness-gated EFFICIENCY bonus from REAL measured seconds (OFF by
+    # default). Only when weights.efficiency AND the group's all-pass durations were supplied AND this
+    # patch is all-pass: a group-RELATIVE (rank-based) speed bonus, folded in by combine_efficiency,
+    # which clamps it strictly BELOW minimal_diff. A failing patch is untouched (correctness gate), so
+    # speed can never trade against correctness. No model scores anything — the only input is duration_s.
+    if getattr(w, "efficiency", False) and group_durations is not None and passed:
+        from forgeloop.training import reward_efficiency
+        _patch_seconds = reward_efficiency.total_check_seconds(check_durations)
+        _eff_bonus = reward_efficiency.efficiency_bonus(_patch_seconds, group_durations,
+                                                        cap=w.efficiency_cap)
+        _eff_total = reward_efficiency.combine_efficiency(
+            reward, _eff_bonus, all_pass=passed, minimal_diff_bonus=w.minimal_diff,
+            cap=w.efficiency_cap)
+        comp["efficiency"] = _eff_total - reward
+        reward = _eff_total
+
     return RewardResult(total=reward, passed=passed, checks_passed=n_pass,
                         checks_total=n_total, failure_type=failure_type,
-                        components=comp, patch=patch, per_check=per_check)
+                        components=comp, patch=patch, per_check=per_check,
+                        check_durations=check_durations)
 
 
 class TaskReward:

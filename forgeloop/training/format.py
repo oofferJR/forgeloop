@@ -50,6 +50,7 @@ def _write_jsonl(path: Path, rows: list[dict]) -> int:
 def build_sft(dataset_dir: Optional[Path] = None, out_path: Optional[Path] = None,
               include_repair: bool = True, dedup: bool = False,
               drop_test_deletions: bool = False, max_per_task: Optional[int] = None,
+              minhash_dedup: bool = False, minhash_threshold: float = 0.8,
               log=print) -> tuple[Path, int]:
     """Build a chat-format SFT file from sft.jsonl (+ repair.jsonl). Returns (path, n_rows)."""
     dataset_dir = Path(dataset_dir or DATASET_DIR)
@@ -64,6 +65,17 @@ def build_sft(dataset_dir: Optional[Path] = None, out_path: Optional[Path] = Non
             f"(test_deletions={_stats['dropped_test_deletions']}, "
             f"duplicates={_stats['dropped_duplicates']}, "
             f"over_cap={_stats['dropped_over_cap']})")
+    if minhash_dedup and _raw:
+        # Upgrade-4: collapse NEAR-duplicate rows the exact-hash --dedup filter above misses,
+        # keyed on each row's EXECUTED per-check signature (falls back to patch text). Lazy import
+        # keeps format.py pure-stdlib until this opt-in path runs. Order-preserving; keeps the first
+        # occurrence of each near-dup family.
+        from forgeloop.training import sig_dedup as _sig_dedup_mod
+        _before = len(_raw)
+        _raw, _near_dropped = _sig_dedup_mod.dedup_by_minhash(
+            _raw, key=_sig_dedup_mod.exec_signature_key, threshold=minhash_threshold)
+        log(f"  sft minhash-dedup: kept {len(_raw)}/{_before} "
+            f"(near_duplicates={len(_near_dropped)}, threshold={minhash_threshold})")
     for r in _raw:
         prompt = r.get("prompt", "")
         completion = r.get("completion") or r.get("patch") or ""

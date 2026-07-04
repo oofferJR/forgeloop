@@ -46,6 +46,21 @@ training:
   # grpo_scale_rewards: false
   # grpo_beta: 0.0
   # grpo_mask_truncated_completions: true   # trl>=0.14 per-token loss mask (complements the reward-mean substitution)
+  # --- Batch-6 Upgrade 1: correctness-gated EFFICIENCY reward (OFF by default; strictly additive) ---
+  # Only an ALL-PASS patch earns a tiny group-relative speed bonus from measured duration_s; anchored
+  # strictly below minimal_diff. Speed is a pure tie-breaker among correct patches. reward = reality.
+  # efficiency_reward: false        # true -> add the efficiency bonus to the GRPO reward vector
+  # efficiency_cap: 1.5             # max efficiency contribution; forced < minimal_diff (2.0)
+  # --- Batch-6 Upgrade 2: DAPO shaping (OFF by default; strictly additive) ---
+  # soft_overlong: bounded graded length penalty before truncation (weight below all_pass/minimal).
+  # dynamic_sampling: report-only advantage-collapse detection. Neither scores correctness.
+  # soft_overlong: false            # true -> subtract the DAPO overlong penalty from the GRPO reward vector
+  # soft_overlong_cache_len: 64     # width (tokens) of the overlong-cache window the penalty ramps over
+  # soft_overlong_weight: 0.5       # penalty scale (small)
+  # dynamic_sampling: false         # true -> log advantage-collapsed GRPO groups (report-only)
+  # DAPO clip-higher passthrough -> GRPOConfig (needs trl>=0.14; _supported drops unknowns on old trl).
+  # dapo_epsilon_low: 0.2           # GRPOConfig.epsilon (PPO low clip)
+  # dapo_epsilon_high: 0.28         # GRPOConfig.epsilon_high (DAPO clip-higher)
 
 # Verifier ORM (outcome reward model) — also 7B QLoRA on 24 GB. Trains on harvested runs/ verdicts.
 verifier:

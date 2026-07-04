@@ -42,6 +42,32 @@ training:
   # grpo_scale_rewards: false               # GRPOConfig.scale_rewards
   # grpo_beta: 0.0                          # GRPOConfig.beta (KL coefficient)
   # grpo_mask_truncated_completions: true   # GRPOConfig.mask_truncated_completions (trl per-token loss mask)
+  # --- Batch-6 Upgrade 1: correctness-gated EFFICIENCY reward (OFF by default; strictly additive) ---
+  # Only an ALL-PASS patch earns a tiny group-relative speed bonus from measured duration_s; ANCHORED
+  # strictly below minimal_diff (combine_efficiency clamps it), so speed is a pure tie-breaker among
+  # already-correct patches and can never trade against correctness. reward = reality (only real seconds).
+  # efficiency_reward: false        # true -> add the efficiency bonus to the GRPO reward vector
+  # efficiency_cap: 1.5             # max efficiency contribution; forced < minimal_diff (2.0)
+  # --- Batch-6 Upgrade 2: DAPO shaping (OFF by default; strictly additive) ---
+  # soft_overlong applies a BOUNDED graded length penalty as a completion APPROACHES the token budget
+  # (before truncation); the weight is kept small + strictly below the all_pass/minimal bonus so it can
+  # never flip a correct patch below an incorrect one. dynamic_sampling is REPORT-ONLY (logs the
+  # fraction of advantage-collapsed groups; a CPU trainer cannot resample). Neither SCORES correctness.
+  # soft_overlong: false            # true -> subtract the DAPO overlong penalty from the GRPO reward vector
+  # soft_overlong_cache_len: 64     # width (tokens) of the overlong-cache window the penalty ramps over
+  # soft_overlong_weight: 0.5       # penalty scale (small; below all_pass/minimal)
+  # dynamic_sampling: false         # true -> log advantage-collapsed GRPO groups (report-only)
+  # DAPO GRPOConfig passthrough knobs -> asymmetric clip-higher. UNSET by default; _supported() drops
+  # any the installed trl's GRPOConfig doesn't define. Set only on the trl>=0.14 GPU box.
+  # dapo_epsilon_low: 0.2           # GRPOConfig.epsilon (PPO low clip)
+  # dapo_epsilon_high: 0.28         # GRPOConfig.epsilon_high (DAPO clip-higher)
+  # --- Batch-6 Upgrade 3: RLEP prioritized experience replay (OFF by default; report-only) ---
+  # The `forgeloop replay` subcommand builds a prioritized replay buffer from harvested data, scored by
+  # REAL signals only (verified pass / harder-won / recency). These keys give it defaults; it alters no
+  # training path. Run: forgeloop replay --config configs/training.yaml [--alpha A] [--dedup].
+  # replay_file: dataset/           # harvested dir (or a file inside it) the buffer reads
+  # replay_alpha: 1.0               # PER sharpening exponent (0 == uniform; larger == sharper)
+  # replay_dedup: false             # collapse near-duplicate experiences (sig_dedup) before prioritizing
   # --- Frontier curriculum (OPTIONAL, OFF by default) ---
   # The `forgeloop curriculum` subcommand takes its inputs entirely from the CLI (--bench / --out /
   # --dead-floor) and needs NO config keys to run. These commented keys are ONLY a convenience anchor if

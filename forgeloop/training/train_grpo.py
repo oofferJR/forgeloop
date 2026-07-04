@@ -18,11 +18,15 @@ from forgeloop.training.train_lora import (_SMOKE_MODEL, TrainConfig, _bind_dten
 def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
     """Validate the RL task + config (no torch). The reward is the real verifier."""
     from forgeloop.schemas.task import Task
-    from forgeloop.training import compact_filter
+    from forgeloop.training import compact_filter, dapo
 
     task = Task.from_yaml(task_file)
     if not task.verifier.checks:
         raise ValueError(f"RL task '{task.task_id}' has no verifier checks to reward against")
+    # Merge the DeepSWE (compact_filter) and DAPO passthrough knob sets — both default {} when unset,
+    # and both are filtered by _supported() on the trainer, so they compose without clobbering.
+    _passthrough = dict(compact_filter.deepswe_grpo_kwargs(cfg))
+    _passthrough.update(dapo.dapo_grpo_kwargs(cfg))
     return {
         "mode": "grpo-dry-run",
         "base_model": cfg.base_model,
@@ -34,7 +38,13 @@ def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
         "compact_filter": bool(cfg.compact_filter),
         "mask_timeout": bool(cfg.mask_timeout),
         "mask_truncated": bool(cfg.mask_truncated),
+        # Batch-6 Upgrade 1/2 report-only flags — all OFF by default, so the plan is unchanged unless
+        # explicitly enabled in the config.
+        "efficiency_reward": bool(getattr(cfg, "efficiency_reward", False)),
+        "soft_overlong": bool(getattr(cfg, "soft_overlong", False)),
+        "dynamic_sampling": bool(getattr(cfg, "dynamic_sampling", False)),
         "deepswe_grpo_kwargs": compact_filter.deepswe_grpo_kwargs(cfg),
+        "dapo_grpo_kwargs": dapo.dapo_grpo_kwargs(cfg),
         "out_dir": cfg.grpo_out_dir,
     }
 
@@ -63,7 +73,7 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
     from forgeloop.agents.context import build_context
     from forgeloop.agents.prompts import CODER_SYSTEM, build_coder_user
     from forgeloop.schemas.task import Task
-    from forgeloop.training import compact_filter
+    from forgeloop.training import compact_filter, dapo, reward_efficiency
     from forgeloop.training.reward import TaskReward, score_completion
 
     task = Task.from_yaml(task_file)
@@ -88,6 +98,9 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
     # Build the task prompt and a verifier-grounded reward over a prepared sandbox.
     reward = TaskReward(task, Path(cfg.grpo_out_dir) / "_work")
     reward.weights.dense = cfg.dense_reward
+    # Batch-6 Upgrade 1: correctness-gated efficiency reward (OFF unless cfg.efficiency_reward).
+    reward.weights.efficiency = getattr(cfg, "efficiency_reward", False)
+    reward.weights.efficiency_cap = getattr(cfg, "efficiency_cap", 1.5)
     context = build_context(reward.sandbox, task)
     user = build_coder_user(task, context, [])
     if getattr(tok, "chat_template", None):
@@ -111,22 +124,53 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
                  for t, r in zip(texts, results)]
         return compact_filter.apply_compact_filter(totals, masks)
 
+    def _shape(texts, results, totals):
+        """Apply the OFF-by-default reward-vector shaping, in order: (1) DeepSWE compact-filter mask,
+        (2) DAPO soft-overlong length penalty, (3) DAPO dynamic-sampling report. Each stage is guarded
+        by its own flag, so with all three off `totals` is returned byte-identical. reward = reality:
+        none of these SCORE correctness — they only mask/penalize on executed failure_type + length,
+        and the report is log-only."""
+        if cfg.compact_filter:
+            totals = _compact_apply(texts, results, totals)
+        # DAPO soft-overlong: subtract a bounded graded penalty as a completion APPROACHES the token
+        # budget (char-proxy). Applied to the FINAL vector; weight kept strictly below the
+        # all_pass/minimal bonus so it can never flip a correct patch below an incorrect one.
+        if getattr(cfg, "soft_overlong", False):
+            totals = dapo.apply_soft_overlong(
+                totals, texts, max_completion_length,
+                getattr(cfg, "soft_overlong_cache_len", 64),
+                getattr(cfg, "soft_overlong_weight", 0.5))
+        # DAPO dynamic-sampling: REPORT-ONLY advantage-collapse detection (a CPU trainer cannot
+        # resample). Never mutates the reward — just logs how flat this group's rewards are.
+        if getattr(cfg, "dynamic_sampling", False):
+            # `totals and ...` guards the empty-vector case: is_degenerate_group([]) is True (no
+            # spread to learn from), but max([])/min([]) would raise — an empty group is never
+            # produced by the real trainer, so we simply skip the report for it.
+            if totals and dapo.is_degenerate_group(totals):
+                log(f"  [GRPO] dynamic-sampling: advantage-collapsed group "
+                    f"(rewards span {max(totals) - min(totals):.4g}) — resample on the GPU box")
+        return totals
+
     def verifier_reward(completions, **kwargs):
         """The RL reward: apply each completion and run the real verifier -> scalar.
 
         Batch-2 P: when reward.weights.dense, do TWO passes over the group so dense credit is
         weighted by the EMPIRICAL per-check pass-rate measured across THIS group.
-        DeepSWE GRPO++: when cfg.compact_filter, MASK budget-truncated/timeout trajectories on the
-        FINAL reward vector (applies in BOTH branches; strictly additive when off)."""
+        Batch-6 Upgrade 1: when reward.weights.efficiency, the second pass also receives the group's
+        ALL-PASS check-second totals so an all-pass patch earns a group-relative speed bonus.
+        DeepSWE GRPO++ / DAPO: _shape() MASKS budget-truncated/timeout trajectories and applies the
+        DAPO soft-overlong penalty + dynamic-sampling report on the FINAL reward vector (both branches;
+        strictly additive — byte-identical when every flag is off)."""
         texts = [c if isinstance(c, str) else (c[-1].get("content", "") if c else "")
                  for c in completions]
-        if not getattr(reward.weights, "dense", False):
+        _two_pass = (getattr(reward.weights, "dense", False)
+                     or getattr(reward.weights, "efficiency", False))
+        if not _two_pass:
             results = [reward.score(t) for t in texts]  # RewardResults (not bare floats) so we have
             totals = [float(r.total) for r in results]  # failure_type for the compact-filter masks
-            if cfg.compact_filter:
-                return _compact_apply(texts, results, totals)
-            return totals
-        first = [reward.score(t) for t in texts]  # pass 1: harvest executed per_check vectors
+            return _shape(texts, results, totals)
+        first = [reward.score(t) for t in texts]  # pass 1: harvest executed per_check + durations
+        # Dense: empirical per-check pass-rate across THIS group (only used when weights.dense).
         tallies: dict[str, list[int]] = {}
         for r in first:
             for cmd, ok in getattr(r, "per_check", []):
@@ -135,13 +179,18 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
                 if ok:
                     agg[0] += 1
         group_pass_rates = {cmd: (p / n if n else 0.0) for cmd, (p, n) in tallies.items()}
+        # Efficiency: total REAL check-seconds for the ALL-PASS members of the group (only used when
+        # weights.efficiency). None when efficiency is off, so pass 2 skips the efficiency term.
+        group_durations = None
+        if getattr(reward.weights, "efficiency", False):
+            group_durations = [reward_efficiency.total_check_seconds(getattr(r, "check_durations", []))
+                               for r in first if getattr(r, "passed", False)]
         second = [score_completion(reward.task, t, reward.sandbox, reward.weights,
-                                   group_pass_rates=group_pass_rates)
+                                   group_pass_rates=group_pass_rates,
+                                   group_durations=group_durations)
                   for t in texts]  # pass 2 (RewardResults; carry failure_type for masks)
         totals = [float(r.total) for r in second]
-        if cfg.compact_filter:
-            return _compact_apply(texts, second, totals)
-        return totals
+        return _shape(texts, second, totals)
 
     verifier_reward.__name__ = "verifier_reward"
 
@@ -181,6 +230,10 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
     # drops any the installed trl's GRPOConfig doesn't define, so an old trl silently ignores them.
     if not smoke:
         config_kwargs.update(compact_filter.deepswe_grpo_kwargs(cfg))
+        # DAPO passthrough knobs (epsilon / epsilon_high — the asymmetric clip-higher). Same
+        # discipline: only the SET ones, never on smoke, and _supported drops unknowns on old trl.
+        # deepswe_grpo_kwargs may also set epsilon_high; dapo's value wins if both are configured.
+        config_kwargs.update(dapo.dapo_grpo_kwargs(cfg))
     args = GRPOConfig(**_supported(GRPOConfig.__init__, config_kwargs))
     trainer = GRPOTrainer(**_supported(GRPOTrainer.__init__, dict(
         model=model, reward_funcs=[verifier_reward], args=args, train_dataset=ds,

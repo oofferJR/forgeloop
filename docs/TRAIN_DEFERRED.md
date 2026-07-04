@@ -694,3 +694,113 @@ python -m forgeloop.cli eval --tasks <held_out>.yaml --models configs/models.yam
   --challenger configs/models.challenger.yaml --min-gain 0.0
 # exit 0 (and promote=true) only if the challenger beats the incumbent by >= min-gain.
 ```
+
+---
+
+## Batch-6 additive upgrades (all OFF by default — default paths byte-identical)
+
+Four more grounded, opt-in upgrades. As everywhere in ForgeLoop, **reward = reality**: every new
+quantity is derived from what actually executed (measured `duration_s`, executed per-check
+pass/fail, real pass verdicts). No model scores, gates, or decides correctness anywhere below.
+
+### Upgrade 1 — Correctness-gated EFFICIENCY reward (`efficiency_reward`)
+
+Pure-stdlib `forgeloop/training/reward_efficiency.py` turns the REAL measured per-check wall-clock
+(`CheckResult.duration_s`, recorded by the command runner via `time.monotonic()`) into a *tiny*
+speed bonus for an **all-pass** patch — nothing else. Two deliberate design choices keep it honest:
+
+* **Group-relative, rank-based.** The bonus is this patch's rank/percentile of total check time
+  *within the all-pass members of its GRPO group* (fastest → near `cap`, median → ~`cap/2`, slowest
+  → ~0). Wall-clock is noisy, so an absolute seconds→bonus map would reward noise; a rank shifts by
+  at most one slot under a lone outlier. Fewer than two all-pass members → no relative signal → 0.
+* **Anchored strictly below `minimal_diff`.** `combine_efficiency` clamps the whole contribution to
+  `[0, cap]` and forces `cap < minimal_diff_bonus`, so a fast patch can never rival the minimal-diff
+  anchor (itself dwarfed by the all-pass bonus). A failing patch earns exactly zero efficiency (the
+  correctness gate). Speed is a pure tie-breaker among already-correct patches.
+
+Wired into `reward.score_completion` (behind `RewardWeights.efficiency`, OFF) and `train_grpo`, which
+does a second group aggregation: `verifier_reward` harvests each candidate's `check_durations` in
+pass 1, sums the ALL-PASS members' real seconds into `group_durations`, and re-scores in pass 2 (the
+same two-pass shape the dense reward already uses; they compose). Enable with `efficiency_reward: true`
+in the training config. Covered offline by `tests/test_reward_efficiency.py`.
+
+### Upgrade 2 — DAPO shaping: soft-overlong penalty + dynamic-sampling report (`soft_overlong` / `dynamic_sampling`)
+
+Pure-stdlib `forgeloop/training/dapo.py` (the DAPO sibling of Batch-3's `compact_filter`). Two knobs,
+neither of which SCORES correctness:
+
+* **Soft-overlong penalty** (`soft_overlong`, `soft_overlong_weight`, `soft_overlong_cache_len`):
+  DAPO's overlong reward shaping — instead of a hard cut at the token budget, subtract a BOUNDED
+  graded penalty in `[0,1]` that ramps linearly as a completion APPROACHES the budget (char length is
+  a conservative ≥1-char/token proxy, so genuinely short completions score 0). The weight is kept
+  small and strictly below the all_pass/minimal bonus, so it can never flip a correct patch below an
+  incorrect one — the same anchoring guarantee as `compact_filter`'s mask. The two compose: compact
+  filtering masks a give-up that was *already* truncated; soft-overlong penalizes as one *approaches*
+  the budget.
+* **Dynamic-sampling guard** (`dynamic_sampling`): REPORT-ONLY detection of advantage-collapsed groups
+  (every candidate ~tied → ~zero mean-centered advantage → a wasted update). On CPU we cannot resample
+  the trainer, so `train_grpo` only logs the collapse; the GPU-box trainer/logger acts on it. Never
+  mutates the reward.
+
+Both are applied by `train_grpo`'s `_shape()` helper on the FINAL reward vector, each behind its own
+OFF-by-default flag, so with all flags off the vector is byte-identical. DAPO's asymmetric
+clip-higher (`dapo_epsilon_low` → `GRPOConfig.epsilon`, `dapo_epsilon_high` → `epsilon_high`) is a
+passthrough that defaults `None` and is dropped by `_supported()` on old trl. Covered offline by
+`tests/test_dapo.py`.
+
+### Upgrade 3 — RLEP prioritized experience replay (`forgeloop replay`)
+
+Pure-stdlib `forgeloop/training/replay.py` reads the harvested `sft`/`dpo`/`repair` JSONL off disk and
+builds a PRIORITIZED sampling buffer for an RL warm-start (RLEP, arxiv 2507.07451). **No model scores
+value** — every priority term is read off the row's own fields: a REAL verified pass (the dominant,
+anchoring term), the harvested difficulty (a solution that followed a real failure), and recency
+(later-harvested == fresher). The priority is a *sampling* weight, never a reward added to the RL
+objective, so it cannot rival end-to-end correctness; the reward each replayed experience earns still
+comes from re-executing the real verifier.
+
+Report-only via the new subcommand — it alters no training path:
+
+```bash
+forgeloop replay --config configs/training.yaml            # buffer size + priority stats (no torch)
+forgeloop replay --dataset dataset/ --alpha 2.0 --dedup    # sharper prioritization; near-dup-collapsed first
+```
+
+`--alpha` is the PER sharpening exponent (`0` == uniform, larger == sharper); `--dedup` collapses
+near-duplicate experiences via Upgrade-4's `sig_dedup` before prioritizing. Covered offline by
+`tests/test_replay.py`.
+
+### Upgrade 4 — Execution-signature MinHash near-duplicate dedup (`sig_dedup`)
+
+`forgeloop/training/dataset_filter` already drops **exact** duplicate rows. But an RL replay buffer or
+SFT set is just as easily degraded by **near**-duplicate trajectories — the *same fix* over and over,
+differing only in whitespace or a renamed local — which a single changed byte hides from exact-hash
+dedup. `forgeloop.training.sig_dedup` is the complementary **near-dup** gate. It is **pure stdlib**
+(`hashlib`/`re`; imports no torch/numpy) and, like every term in this repo, is grounded only in **real
+artifacts** — the actual patch bytes and/or the trajectory's **executed** per-check signature
+(`RewardResult.per_check`, the same tuple `select.best_of_n_signature` clusters on). No model, no
+embedding net.
+
+It estimates the Jaccard similarity of two items' character-shingle sets with a deterministic MinHash
+sketch (fixed `blake2b` salts per permutation — no RNG, so the same input yields the same sketch on
+every run and machine) and greedily removes near-dups in a single order-preserving pass:
+
+```python
+from forgeloop.training.sig_dedup import dedup_by_minhash, exec_signature_key
+kept, dropped = dedup_by_minhash(rows, key=exec_signature_key, threshold=0.8)
+```
+
+`exec_signature_key` prefers a row's executed per-check signature and falls back to patch text, so
+callers dedup by **what the verifier actually observed** whenever that is recorded, and by the raw
+patch bytes otherwise. A **higher** `threshold` is a stricter definition of "near", so it keeps
+**more** rows (monotone). Everything is opt-in and off by default:
+
+* **`format-data`** takes `--minhash-dedup [--minhash-threshold T]` (default `0.8`), which runs
+  `sig_dedup` over the SFT rows **after** the exact `--dedup` filter and **before** writing, so the
+  two dedup passes compose. DPO preference triples are left untouched (no single patch to shingle).
+  Example: `python -m forgeloop.cli format-data --minhash-dedup --dataset dataset/`.
+* **`build_replay_buffer(dedup=True)`** (RLEP warm-start) collapses near-duplicate experiences via
+  `sig_dedup` before prioritizing, keeping the first (oldest) occurrence of each family; priority
+  then re-ranks the survivors. With `dedup=False` (the default) the buffer is byte-identical.
+
+Determinism, threshold monotonicity, the executed-signature-vs-patch fallback, empty-input handling,
+and the pure-stdlib import boundary are all covered offline by `tests/test_sig_dedup.py`.
