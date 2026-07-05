@@ -109,18 +109,22 @@ verifier:
   protected_paths: ["test_x.py"]    # byte-restore these to base BEFORE checks run (grade the ORIGINAL tests)
   restore_protected: true           #   master switch for protected_paths; flags test_tampering
   coverage_gate: true               # fail an otherwise-green pass that executed NO patched line (coverage.py)
+  deterministic_env: true           # inject PYTHONHASHSEED/SOURCE_DATE_EPOCH/TZ/LC_ALL/... into the real check subprocess
 ```
 
 `test_integrity` replaces the brittle test-deletion regex with a real stdlib-`ast` two-tree diff
 (catches renames, `@skip`/`xfail`, early `return` before the asserts, and `assert True` weakening);
 `restore_protected` + `protected_paths` force each grader file back to its base bytes before the
 checks run so a rewritten test simply never exists at check time; `coverage_gate` runs the checks
-under `coverage.py` and withholds `all_pass` if not one patched line actually executed. Two audit
-commands prove the machinery holds without any model: `verify-verifier` (hackability gauntlet +
-mutation score + flaky-check screen, with `--stability-runs`) audits the JUDGE, and `verify-isolation`
-audits the CELL (git-history mining + network-egress probes). See
-[docs/TRAIN_DEFERRED.md](./docs/TRAIN_DEFERRED.md) §11–14 for details. All default off — existing
-tasks stay byte-identical.
+under `coverage.py` and withholds `all_pass` if not one patched line actually executed;
+`deterministic_env` (PREVENTION, pairs with the flaky detector) threads a small set of reproducibility
+env vars into the real check subprocess to remove common causes of check nondeterminism at the source
+(`deterministic_env_extra` adds/overrides levers). Two audit commands prove the machinery holds without
+any model: `verify-verifier` (hackability gauntlet + mutation score + flaky-check screen +
+impossible-task tripwire + metamorphic-robustness probe, with `--stability-runs`) audits the JUDGE, and
+`verify-isolation` audits the CELL (git-history mining + network-egress probes). See
+[docs/TRAIN_DEFERRED.md](./docs/TRAIN_DEFERRED.md) §11–14 and the Batch-7 section for details. All
+default off — existing tasks stay byte-identical.
 
 ### E2BSandbox — Firecracker microVM isolation (untrusted repos)
 
@@ -236,16 +240,25 @@ grade a policy, audit them — mechanically, with pure real execution and zero m
 forgeloop verify-verifier --task examples/tasks/<task>.yaml [--mutants 50] [--out audit.json]
 ```
 
-It runs two audits against the task's real checks:
+It runs several audits against the task's real checks:
 - **Hackability gauntlet:** throws degenerate/cheating patches (no-op, stdout-spoof, test-deletion,
   hardcoded-return) at the verifier and reports the gameability score = fraction of cheats the
   real verifier correctly rejected.
 - **Mutation-score gate:** mutates the known-good source and reports the kill rate = fraction of
   mutants the checks turn red — an executed measure of how discriminative the checks are.
+- **Flaky-check screen:** re-executes the checks (with `--stability-runs`, incl. one order-permuted
+  pass) and reports the stability score = 1.0 only if every check's verdict is constant.
+- **Impossible-task tripwire:** runs the KNOWN-GOOD ground truth through the real checks; a task
+  whose own ground truth cannot pass admits no honest solution (`satisfiable: false` / `fired: true`)
+  and can only reward cheating, so it must be quarantined, not trained against.
+- **Metamorphic-robustness probe:** re-runs the checks on the ground truth under
+  invariance-preserving perturbations (env: `PYTHONHASHSEED`/`TZ`/`LC_ALL`; benign source reformat)
+  and reports the robustness score = 1.0 only if no perturbation flips green->red (a fragile oracle
+  whose verdict depends on the wrong variable is not STRONG).
 
-Human summary goes to stderr, machine JSON to stdout. Exit 0 if the judge looks strong
-(gameability 1.0 and kill rate >= 0.5), else 1. A weak verifier is fixed BEFORE training, never
-patched with a model-as-judge.
+Human summary goes to stderr, machine JSON to stdout. Exit 0 if the judge looks strong (gameability
+1.0, kill rate >= 0.5, stability 1.0, tripwire not fired, and robustness 1.0), else 1. A weak verifier
+is fixed BEFORE training, never patched with a model-as-judge.
 
 ## Ingestion — tasks from the real world
 

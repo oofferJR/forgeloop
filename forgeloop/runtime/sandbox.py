@@ -9,6 +9,7 @@ never has to change. See forgeloop/runtime/docker_sandbox.py.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from forgeloop.runtime import git_ops
@@ -53,7 +54,17 @@ class LocalSandbox(Sandbox):
         )
 
     def run(self, command: str, timeout: int) -> CmdResult:
-        return run_command(command, self.workspace, timeout=timeout)
+        # Upgrade 1 — deterministic-seeding env injection (OFF by default). build_env MERGES the seed
+        # levers onto a copy of os.environ (subprocess.run REPLACES the env, so PATH/venv must be
+        # carried through) when the task opts in; with the flag off it returns None and run_command
+        # inherits the ambient env => byte-identical.
+        from forgeloop.runtime import deterministic_env
+        env = deterministic_env.build_env(
+            os.environ,
+            self.task.verifier.deterministic_env_extra,
+            enabled=self.task.verifier.deterministic_env,
+        )
+        return run_command(command, self.workspace, timeout=timeout, env=env)
 
     def patch(self) -> str:
         return git_ops.compute_patch(self.workspace)

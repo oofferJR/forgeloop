@@ -167,6 +167,13 @@ class DockerSandbox(Sandbox):
 
     # --- command execution inside the container ------------------------------
 
+    # Upgrade 1 note (DEFERRED — not CI-testable on the CPU box). To carry the same deterministic
+    # seeding into the container, add `-e KEY=VAL` flags to the `docker exec` argv from
+    # forgeloop.runtime.deterministic_env.DEFAULT_SEED_ENV (+ self.task.verifier.deterministic_env_extra)
+    # in _exec_argv, gated on self.task.verifier.deterministic_env. Do NOT reuse build_env's host-merged
+    # dict here — the container has its own base environment; inject ONLY the seed levers via -e so the
+    # guest PATH is untouched. Leave OFF by default. Intentionally left unimplemented until a Docker box
+    # can exercise it.
     def run(self, command: str, timeout: int) -> CmdResult:
         """Run `command` inside the container via `docker exec ... sh -lc`.
 

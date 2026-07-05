@@ -56,6 +56,17 @@ class VerifierSpec(BaseModel):
     # under coverage (leave empty to reuse the task's own checks).
     coverage_cmd: Optional[str] = None
 
+    # Upgrade 1 — Deterministic-seeding verifier env (PREVENTION; pairs with the Batch-4 flaky
+    # DETECTOR forgeloop/verifiers/determinism.py). When True, LocalSandbox.run injects a small set of
+    # well-established reproducibility env vars (PYTHONHASHSEED=0, SOURCE_DATE_EPOCH, TZ=UTC, LC_ALL=C,
+    # LANG=C, PYTHONDONTWRITEBYTECODE=1, PYTHONUTF8=1 — see forgeloop/runtime/deterministic_env.py)
+    # into the real check subprocess, removing common causes of check nondeterminism at the source.
+    # deterministic_env_extra lets a task add/override individual levers (values coerced to str; e.g.
+    # a fixed PYTHONPATH). Pure execution, zero models. Both OFF by default => build_env returns None
+    # and run_command inherits the ambient env => behavior byte-identical.
+    deterministic_env: bool = False
+    deterministic_env_extra: dict = Field(default_factory=dict)
+
 
 class Limits(BaseModel):
     max_attempts: int = 3

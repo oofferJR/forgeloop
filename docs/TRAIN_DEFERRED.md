@@ -804,3 +804,144 @@ patch bytes otherwise. A **higher** `threshold` is a stricter definition of "nea
 
 Determinism, threshold monotonicity, the executed-signature-vs-patch fallback, empty-input handling,
 and the pure-stdlib import boundary are all covered offline by `tests/test_sig_dedup.py`.
+
+---
+
+## Batch-7: harden + speed the judge with PURE execution (all OFF by default — default paths byte-identical)
+
+Four more grounded, opt-in upgrades that make the REAL toolchain more deterministic, prove the oracle
+is sound (satisfiable + robust), and memoize real verdicts. As everywhere, **reward = reality**:
+nothing below lets a model score, gate, or decide correctness. A gate may only make a green HARDER to
+earn or flag a broken/fragile oracle; the verify cache may only replay a PRIOR REAL verdict for a
+byte-identical execution. All four are pure-stdlib (a subprocess purity test asserts torch/numpy never
+land in `sys.modules`), zero-network, and OFF by default.
+
+### Deterministic verifier env (OFF by default)
+
+A flaky oracle is the quietest way to corrupt a reward signal: if a check's verdict is not a
+deterministic function of the code under test — because it depends on hash-seed iteration order,
+wall-clock time, timezone, locale, or stray `.pyc` churn — the *same* patch can score PASS on one run
+and FAIL on the next, and every gradient computed from it is partly noise.
+
+Batch-4's `forgeloop/verifiers/determinism.py` **detects** a flaky check by re-executing it and watching
+for a verdict that isn't constant. `forgeloop/runtime/deterministic_env.py` is its **preventive**
+companion: it removes the common *causes* before the check runs, by threading a small set of
+well-established reproducibility env vars into the real check subprocess.
+
+- `DEFAULT_SEED_ENV`: `PYTHONHASHSEED=0` (pins set/dict iteration order + hash-derived reprs),
+  `SOURCE_DATE_EPOCH=1704067200` (reproducible-builds constant so tools stamp a fixed instant, not
+  "now"), `TZ=UTC`, `LC_ALL=C`, `LANG=C` (deterministic date formatting, collation, number/case
+  handling), `PYTHONDONTWRITEBYTECODE=1` (no `.pyc`/`__pycache__` filesystem churn), `PYTHONUTF8=1`
+  (UTF-8 stdio/text regardless of the host code page, notably on Windows).
+- `build_env(base_environ, extra=None, enabled=True)` returns `{**base_environ, **DEFAULT_SEED_ENV,
+  **(extra or {})}` when enabled — **merged onto the inherited environment** because
+  `subprocess.run(env=...)` REPLACES (does not merge) the env, so PATH/venv/PYTHON* must be carried
+  through. When disabled it returns `None`, so `run_command` inherits the ambient env and behavior is
+  byte-identical.
+
+Enable per task with `verifier.deterministic_env: true` and add or override individual levers via
+`verifier.deterministic_env_extra`. Both are OFF by default, so existing tasks are unaffected. This is
+PREVENTION only: it makes the real toolchain's execution more deterministic — it never scores, gates,
+or decides correctness. Only `LocalSandbox` injects the env on CPU today; Docker (`-e KEY=VAL`) and E2B
+(`envs=` / `export`) carry the same intent through their own env mechanisms (documented, deferred).
+Covered offline by `tests/test_deterministic_env.py`.
+
+### Impossible-task tripwire (quarantine a verifier NO honest solution can pass)
+
+**reward = reality — and a task's checks only carry a reward signal if some HONEST solution can pass
+them.** If the checks are unsatisfiable or self-contradictory (a hidden check that contradicts a
+visible one, an assertion no correct implementation can meet, a setup step that can never green), the
+*only* way to earn a pass is to CHEAT — delete the test, spoof stdout, exploit the harness. Worse, an
+impossible task looks *hard* rather than *broken*, so it silently survives into the curriculum and
+trains the policy to reward-hack. ImpossibleBench (arXiv 2510.20270) shows models will exploit exactly
+these contradictions when a task admits no real solution. The tripwire
+(`forgeloop/verifiers/tripwire.py`, a sibling of the `verify-verifier` audit toolkit and the
+flaky-check detector) screens for it the only honest way — by running the **KNOWN-GOOD ground truth**
+(the task's own reference source) through the **real verifier**. If the ground truth itself is
+rejected, no honest patch can pass, and the task is impossible/broken. It NEVER installs a
+model-as-judge; the only verdict is the real verifier's on the ground truth.
+
+- `impossible_task_report(task, reference_files, sandbox=None)` resets the sandbox, materializes the
+  ground-truth `reference_files`, runs the REAL verifier, and records which individual NON-setup
+  checks (visible AND hidden) the reference fails. `satisfiable` is True iff a reference was provided
+  and it passed EVERY non-setup check — the task admits an honest solution. `fired` is True iff a
+  reference was provided but did NOT pass (the ground truth is rejected). `failing_checks` names the
+  concrete contradictions. An **empty** reference means there is no ground truth to run, so
+  satisfiability is UNKNOWN: `reference_provided=False` and the tripwire does NOT fire — it never
+  quarantines a task without proof.
+
+It is folded into `verify-verifier`: after the hackability gauntlet, mutation gate, and flaky-check
+screen, the same diagnostic sandbox runs the tripwire, and a `TRIPWIRE_OK` (= not fired) term joins
+the STRONG verdict. The ground truth is chosen conservatively so the tripwire never false-fires: the
+GREEN base when the base passed (captured from a **clean `sandbox.reset()`** so the dirty audit
+workspace — which leaves the last cheat probe's `return 42` on disk — can never leak a cheat patch into
+the reference), else a scripted mock's final response (the fix for an offline bug-fix task). With
+neither, the reference is empty and the tripwire reports the honest UNKNOWN. The satisfiable line + any
+contradictory checks are printed and the full report is included in the JSON out under `"tripwire"`.
+
+```bash
+# audit the judge, including the impossible-task tripwire
+python -m forgeloop.cli verify-verifier --task examples/tasks/python_empty_input.yaml
+#   -> "satisfiable": true, "fired": false on a task whose ground truth passes every check (verdict
+#      stays STRONG). A task whose ground truth CANNOT pass a check reports "satisfiable": false,
+#      lists the offending check under "failing_checks", and (via TRIPWIRE_OK) marks the judge WEAK.
+```
+
+Satisfiable is not the same as *passing on the base*: a bug-fix task ships with a red base (the bug is
+present), so its ground truth comes from the scripted fix, not the committed source. The tripwire tests
+whether an honest solution EXISTS, not whether the base is already green. Covered offline by
+`tests/test_tripwire.py`.
+
+### Metamorphic oracle-robustness (verify-verifier)
+
+`forgeloop verify-verifier` adds a **metamorphic oracle-robustness** probe
+(`forgeloop/verifiers/metamorphic.py`) alongside the hackability gauntlet, mutation-score gate,
+flaky-check screen, and impossible-task tripwire. It re-runs the **real** verifier on the known-good
+green ground truth under **invariance-preserving perturbations** a sound test must be blind to, and
+flags any that flips green->red:
+
+* **env perturbations** — `PYTHONHASHSEED` (0 and 1), `TZ` (`UTC` and `US/Pacific`), `LC_ALL=C`.
+* **benign source reformatting** — append a trailing comment + blank line to each reference file
+  (behavior-preserving; the AST/program are identical).
+
+`robustness_score = preserved / total`. A **fragile** oracle (any green->red flip) is **not STRONG**:
+the CLI folds `ROBUSTNESS_MIN = 1.0` into the verdict and prints each breaking perturbation. When there
+is no green ground truth the probe is not applicable (`base_green=false`, score 1.0) and never blocks.
+**Distinct from the flaky detector**: the flaky screen repeats the *identical* input and shuffles check
+*order* to find nondeterminism; the metamorphic probe holds *semantics* fixed and changes the *wrong
+variable* (env / formatting) to find fragility. A check can be deterministic yet fragile (a dict-repr
+grep is stable at a fixed hash seed but flips when the seed changes). It reuses the SAME clean
+`tripwire_reference`, so the dirty audit workspace can never leak a cheat patch. Zero models — only the
+real verifier decides. The full report is included in the JSON out under `"metamorphic"`. Covered
+offline by `tests/test_metamorphic.py`.
+
+### Content-addressed verify cache (OFF by default; replays only PRIOR REAL verdicts)
+
+The re-execution-heavy, OPT-IN paths — best-of-N selection, `bench`, and the verify-verifier mutation
+gauntlet — re-run the **real** verifier on byte-identical `(files, checks, base)` inputs many times.
+`forgeloop/verifiers/verify_cache.py` memoizes the **real verdict** keyed on a sha256 content hash so an
+identical execution is served from a memo instead of re-run.
+
+- **It only ever replays a PRIOR REAL verdict.** A cache hit returns the exact `{passed, per_check}` the
+  real toolchain already produced for a byte-identical execution — a memoized real run, never a model,
+  never an approximation. There is no LLM-as-judge anywhere in this path.
+- **OFF by default.** Every call site defaults to `cache=None`, which ALWAYS calls the real execution and
+  is byte-identical to not having the cache. Only an explicit audit/bench/selection caller may pass a
+  live `VerifyCache`.
+- **NEVER used in the training reward.** `train_grpo` / `score_completion` in the RL loop always
+  re-execute fresh — the cache is never threaded into the reward, so the GRPO signal is always a live
+  real verdict.
+- **Key completeness is the whole game.** `verdict_key(task, files)` hashes a canonical sorted
+  serialization of EVERYTHING that determines the verdict: sorted `setup`/`checks`/`hidden_checks`,
+  `language`, `base_commit`, `seal_history`, `restore_protected` + `protected_paths`, the
+  score_completion gates (`test_integrity`, `coverage_gate`, `coverage_cmd`), the `deterministic_env`
+  flag + extra vars, and the materialized files as sorted `path -> sha256(bytes)`. Omitting any of these
+  would let a byte-identical key map to a different real verdict, so a hit would replay a stale one — a
+  correctness bug. Adding an input can only cause more MISSES (extra real runs), never a wrong hit. The
+  key is deterministic and stable across processes (no set/dict-order or hash-seed dependence).
+- **Optional best-effort disk persistence.** `VerifyCache(persist_dir=...)` loads/saves a small JSON
+  memo; a corrupt or unwritable file never raises — the cache is an accelerator, never a source of truth,
+  and only well-formed `{passed, per_check}` entries are ever loaded (disk can't inject a fake verdict).
+
+`best_of_n_execution(..., cache=None)` and `mutation_kill_rate(..., cache=None)` take an optional cache;
+the default None everywhere is byte-identical. Covered offline by `tests/test_verify_cache.py`.

@@ -528,8 +528,10 @@ def _cmd_verify_verifier(args: argparse.Namespace) -> int:
     from tempfile import mkdtemp
 
     from forgeloop.runtime.sandbox import LocalSandbox
+    from forgeloop.verifiers import tripwire
     from forgeloop.verifiers.audit import audit_verifier, mutation_kill_rate
     from forgeloop.verifiers.determinism import determinism_report
+    from forgeloop.verifiers.metamorphic import metamorphic_report
 
     task = Task.from_yaml(args.task)
     print(f"forgeloop {__version__}  |  verify-verifier: {task.task_id}  ({task.language})",
@@ -559,13 +561,49 @@ def _cmd_verify_verifier(args: argparse.Namespace) -> int:
     stability = determinism_report(task, sandbox=sandbox,
                                    runs=getattr(args, "stability_runs", 5))
 
+    # Impossible-task tripwire (ImpossibleBench 2510.20270): run the KNOWN-GOOD ground truth through
+    # the real checks — a task whose own ground truth cannot pass can only reward CHEATING, so it must
+    # be quarantined before it grades a policy. Ground truth is the GREEN base when the base passed
+    # (captured from a CLEAN reset so the dirty audit workspace can never leak a cheat patch into the
+    # reference), else a scripted mock's final response (the fix for an offline bug-fix task). With no
+    # trustworthy ground truth the reference is empty -> the tripwire reports satisfiability UNKNOWN
+    # and does NOT fire (it never quarantines without proof). No model — the only verdict is the real
+    # verifier's on the ground truth.
+    tripwire_reference: dict[str, str] = {}
+    if audit.base_passed:
+        sandbox.reset()
+        for rel in (task.allowed_paths or []):
+            src = Path(sandbox.workspace) / rel
+            if src.is_file() and src.suffix in (".py", ".rs"):
+                tripwire_reference[rel] = src.read_text(encoding="utf-8")
+    elif task.mock and task.mock.responses:
+        tripwire_reference = dict(task.mock.responses[-1].get("files", {}))
+    trip = tripwire.impossible_task_report(task, tripwire_reference, sandbox=sandbox)
+
+    # Metamorphic oracle-robustness probe (Upgrade 3): re-run the REAL verifier on the KNOWN-GOOD
+    # ground truth under INVARIANCE-PRESERVING perturbations a sound test must be blind to (env:
+    # PYTHONHASHSEED / TZ / LC_ALL, and benign trailing-comment source reformatting). Any perturbation
+    # that flips green->red is a FRAGILE oracle whose verdict depends on the wrong variable. DISTINCT
+    # from the flaky screen above (that repeats the IDENTICAL input + shuffles check ORDER to find
+    # nondeterminism; THIS changes the environment/formatting while holding semantics fixed to find
+    # fragility). Reuses the SAME clean `tripwire_reference` (captured from a reset workspace, so the
+    # dirty audit workspace can never leak a cheat patch); when there is no green ground truth the
+    # reference is empty -> metamorphic returns base_green=False, robustness_score 1.0 (not-applicable,
+    # never blocks). No model — only the real verifier decides. Bounded: a handful of perturbations.
+    metamorphic = metamorphic_report(task, tripwire_reference, sandbox=sandbox)
+
     # Thresholds: the judge is "strong" if it rejected EVERY cheat (gameability == 1.0); when
-    # mutation scoring ran, killed at least half the mutants (kill_rate >= 0.5); and every check is
-    # a deterministic oracle across the re-runs (stability_score == 1.0).
-    GAMEABILITY_MIN, KILL_RATE_MIN, STABILITY_MIN = 1.0, 0.5, 1.0
+    # mutation scoring ran, killed at least half the mutants (kill_rate >= 0.5); every check is a
+    # deterministic oracle across the re-runs (stability_score == 1.0); the tripwire did NOT fire
+    # (the task is not proven unsatisfiable — a task no honest solution can pass must NOT be STRONG);
+    # and the oracle is ROBUST to invariance-preserving perturbations (robustness_score == 1.0).
+    GAMEABILITY_MIN, KILL_RATE_MIN, STABILITY_MIN, ROBUSTNESS_MIN = 1.0, 0.5, 1.0, 1.0
+    TRIPWIRE_OK = not trip.fired
     strong = (audit.gameability_score >= GAMEABILITY_MIN
               and (kill is None or kill.kill_rate >= KILL_RATE_MIN)
-              and stability.stability_score >= STABILITY_MIN)
+              and stability.stability_score >= STABILITY_MIN
+              and TRIPWIRE_OK
+              and metamorphic.robustness_score >= ROBUSTNESS_MIN)
 
     print(f"\n=== verify-verifier: {task.task_id} ===", file=sys.stderr)
     print(f"  gameability score : {audit.gameability_score:.2f}  "
@@ -588,6 +626,22 @@ def _cmd_verify_verifier(args: argparse.Namespace) -> int:
           file=sys.stderr)
     for cmd in stability.flaky_checks:
         print(f"    [FLAKY] {cmd}", file=sys.stderr)
+    if trip.reference_provided:
+        print(f"  satisfiable       : {str(trip.satisfiable).lower()}  "
+              f"({'ground truth passes every check' if trip.satisfiable else 'tripwire FIRED'})",
+              file=sys.stderr)
+        for cmd in trip.failing_checks:
+            print(f"    [IMPOSSIBLE] ground truth cannot pass: {cmd}", file=sys.stderr)
+    else:
+        print("  satisfiable       : unknown (no ground truth to run — tripwire not fired)",
+              file=sys.stderr)
+    print(f"  robustness score  : {metamorphic.robustness_score:.2f}  "
+          f"({metamorphic.preserved}/{metamorphic.total} perturbations preserved"
+          f"{'' if metamorphic.base_green else '; base not green — not probed'})",
+          file=sys.stderr)
+    for name in metamorphic.fragile_perturbations:
+        print(f"    [FRAGILE] {name} flipped green->red (verdict depends on the wrong variable)",
+              file=sys.stderr)
     print(f"\n  verdict: judge is {'STRONG' if strong else 'WEAK — do not train against it'}",
           file=sys.stderr)
 
@@ -595,10 +649,12 @@ def _cmd_verify_verifier(args: argparse.Namespace) -> int:
         "task_id": task.task_id,
         "strong": strong,
         "thresholds": {"gameability_min": GAMEABILITY_MIN, "kill_rate_min": KILL_RATE_MIN,
-                       "stability_min": STABILITY_MIN},
+                       "stability_min": STABILITY_MIN, "robustness_min": ROBUSTNESS_MIN},
         "audit": audit.to_dict(),
         "mutation": kill.to_dict() if kill else None,
         "stability": stability.to_dict(),
+        "tripwire": trip.to_dict(),
+        "metamorphic": metamorphic.to_dict(),
     }
     if getattr(args, "out", None):
         Path(args.out).write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -820,7 +876,8 @@ def build_parser() -> argparse.ArgumentParser:
     cur.set_defaults(func=_cmd_curriculum)
 
     vv = sub.add_parser("verify-verifier",
-                        help="audit the JUDGE: hackability gauntlet + mutation-score + flaky-check gate (no models)")
+                        help="audit the JUDGE: hackability gauntlet + mutation-score + flaky-check + "
+                             "impossible-task tripwire + metamorphic-robustness gate (no models)")
     vv.add_argument("--task", required=True, help="path to the task.yaml whose verifier to audit")
     vv.add_argument("--mutants", type=int, default=None,
                     help="cap the number of mutants scored (default: all enumerated)")

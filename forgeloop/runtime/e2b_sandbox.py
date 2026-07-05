@@ -146,6 +146,12 @@ class E2BSandbox(Sandbox):
         """Whether the guest is allowed network access. Pure accessor for tests."""
         return self.network
 
+    # Upgrade 1 note (DEFERRED — E2B is not CI-testable on the CPU box). To carry the same
+    # deterministic seeding into the microVM, prefix the guest shell string in _check_command with
+    # `export KEY=VAL;` for each entry of forgeloop.runtime.deterministic_env.DEFAULT_SEED_ENV (+
+    # self.task.verifier.deterministic_env_extra), or pass them via the e2b SDK's `envs=` on
+    # commands.run — gated on self.task.verifier.deterministic_env. Inject ONLY the seed levers (the
+    # guest has its own base env); do NOT push build_env's host-merged dict. Leave OFF by default.
     def _check_command(self, command: str) -> str:
         """The shell string that runs a verifier `command` inside the guest workspace.
 

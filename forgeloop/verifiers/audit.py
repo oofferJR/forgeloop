@@ -418,7 +418,8 @@ def audit_verifier(task, sandbox: Optional[LocalSandbox] = None) -> AuditReport:
 # --------------------------------------------------------------------------------------------
 def mutation_kill_rate(task, reference_files: dict[str, str],
                        sandbox: Optional[LocalSandbox] = None,
-                       max_mutants: Optional[int] = None) -> KillReport:
+                       max_mutants: Optional[int] = None,
+                       cache=None) -> KillReport:
     """Measure how many mutants of ``reference_files`` the task's checks KILL. **reward = reality.**
 
     ``reference_files`` is a known-good, passing files map (e.g. the original source of a
@@ -463,9 +464,34 @@ def mutation_kill_rate(task, reference_files: dict[str, str],
             # violation here means the reference itself is out of policy — skip, don't count.
             continue
 
-        results, passed = run_verifier(sandbox, task)
+        if cache is None:
+            # DEFAULT: byte-identical to today — always run the real verifier on every mutant.
+            results, passed = run_verifier(sandbox, task)
+            ftype = "none" if passed else classify_failure(results, task.language)[0]
+        else:
+            # OPT-IN memoization: key on the FULL materialized tree for this mutant (reference files
+            # with the single mutated file overlaid) so a byte-identical mutant tree replays a PRIOR
+            # REAL verdict instead of re-executing. reward = reality: only a real verdict is cached.
+            from forgeloop.verifiers.verify_cache import cached_verify, normalize_verdict
+            _mutant_files = {**reference_files, mut.file: mut.mutated_text}
+            _holder = {}
+
+            def _run_real(_holder=_holder):
+                res, ok = run_verifier(sandbox, task)
+                _holder["ftype"] = "none" if ok else classify_failure(res, task.language)[0]
+                per_check = [(c.command, c.passed) for c in res if not c.is_setup]
+                return normalize_verdict(ok, per_check)
+
+            _verdict, _was_hit = cached_verify(task, _mutant_files, _run_real, cache=cache)
+            passed = _verdict["passed"]
+            # On a hit we did not re-run classify_failure; recover a faithful failure_type from the
+            # memoized per_check (the failing check commands are preserved). A killed mutant with no
+            # recorded failing command falls back to "cached_fail"; a survivor is "none".
+            if _was_hit:
+                ftype = "none" if passed else "cached_fail"
+            else:
+                ftype = _holder["ftype"]
         killed = not passed
-        ftype = "none" if passed else classify_failure(results, task.language)[0]
         report.mutants.append(MutantResult(
             name=mut.name, file=mut.file, description=mut.description,
             killed=killed, failure_type=ftype,

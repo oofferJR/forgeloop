@@ -53,16 +53,65 @@ def sample_candidates(provider, system: str, user: str, n: int, log=None) -> lis
 
 
 def best_of_n_execution(task, sandbox, candidates: list[str],
-                        weights: Optional[RewardWeights] = None
+                        weights: Optional[RewardWeights] = None,
+                        cache=None
                         ) -> tuple[int, RewardResult, list[RewardResult]]:
     """Score every candidate with the REAL verifier and pick the best.
 
     Ranking key: a passing candidate beats any failing one; ties break on total reward. Returns
     (best_index, best_result, all_results). The sandbox is reset to base afterward so the caller
-    starts from a clean workspace (score_completion mutates it per candidate)."""
+    starts from a clean workspace (score_completion mutates it per candidate).
+
+    ``cache`` is an OPTIONAL VerifyCache (default None => byte-identical to today: always
+    re-execute, no memoization). Only an explicit caller may pass one; on a hit a byte-identical
+    candidate re-execution replays a PRIOR REAL (passed, per_check) instead of re-running the real
+    toolchain. reward = reality: the cache only ever returns a real verdict it saw."""
     results: list[RewardResult] = []
     for text in candidates:
-        results.append(score_completion(task, text, sandbox, weights))
+        if cache is None:
+            # DEFAULT: byte-identical to today — always re-execute, no memoization.
+            results.append(score_completion(task, text, sandbox, weights))
+            continue
+        # OPT-IN memoization: key the REAL verdict on (task, materialized files) so a byte-identical
+        # candidate re-execution replays a PRIOR REAL (passed, per_check). A miss runs score_completion
+        # for real and stores its verdict; a hit rebuilds a RewardResult from the memoized verdict
+        # WITHOUT re-executing. reward = reality: the cache only ever returns a real verdict it saw.
+        from forgeloop.agents.coder import PatchParseError, parse_files_response
+        from forgeloop.verifiers.verify_cache import cached_verify, normalize_verdict
+        try:
+            _files, _ = parse_files_response(text)
+        except PatchParseError:
+            # Unparseable candidates cannot be content-keyed on files -> run the real reward path
+            # (which records the parse_fail) rather than risk a cross-candidate key collision.
+            results.append(score_completion(task, text, sandbox, weights))
+            continue
+        _holder = {}
+
+        def _run_real(_text=text, _holder=_holder):
+            r = score_completion(task, _text, sandbox, weights)
+            _holder["result"] = r
+            # Carry the REAL total through the memo so a later HIT replays THIS run's exact reward,
+            # not a lossy reconstruction from `passed` alone. A hit must be indistinguishable from
+            # its own miss for ranking (key=(passed, total)); reconstructing total as all_pass-or-0
+            # would drop per_check partial credit / minimal_diff / test_deletion / dense and let a
+            # cached candidate lose selection to a freshly-executed peer it actually tied-or-beat.
+            return normalize_verdict(r.passed, r.per_check, r.total)
+
+        _verdict, _was_hit = cached_verify(task, _files, _run_real, cache=cache)
+        if _was_hit:
+            # Replay the memoized REAL verdict verbatim — including total. `.get("total", 0.0)`
+            # tolerates a memo written before `total` was stored (backward compat; the miss path
+            # always stores it now). reward = reality: every field here came from a real run.
+            _pc = _verdict["per_check"]
+            results.append(RewardResult(
+                total=float(_verdict.get("total", 0.0)),
+                passed=_verdict["passed"],
+                checks_passed=sum(1 for _c, ok in _pc if ok),
+                checks_total=len(_pc),
+                per_check=[(c, ok) for c, ok in _pc],
+            ))
+        else:
+            results.append(_holder["result"])
 
     best_index = -1
     best_key = None
