@@ -18,7 +18,7 @@ from forgeloop.training.train_lora import (_SMOKE_MODEL, TrainConfig, _bind_dten
 def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
     """Validate the RL task + config (no torch). The reward is the real verifier."""
     from forgeloop.schemas.task import Task
-    from forgeloop.training import compact_filter, dapo
+    from forgeloop.training import compact_filter, dapo, resample
 
     task = Task.from_yaml(task_file)
     if not task.verifier.checks:
@@ -27,6 +27,9 @@ def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
     # and both are filtered by _supported() on the trainer, so they compose without clobbering.
     _passthrough = dict(compact_filter.deepswe_grpo_kwargs(cfg))
     _passthrough.update(dapo.dapo_grpo_kwargs(cfg))
+    # Batch-9 Upgrade 3: DAPO dynamic-sampling knobs — merged last so a dynamic-sampling value wins on
+    # any key overlap; {} when unset, and _supported drops unknowns on old trl.
+    _passthrough.update(resample.dapo_dynamic_sampling_kwargs(cfg))
     return {
         "mode": "grpo-dry-run",
         "base_model": cfg.base_model,
@@ -43,8 +46,14 @@ def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
         "efficiency_reward": bool(getattr(cfg, "efficiency_reward", False)),
         "soft_overlong": bool(getattr(cfg, "soft_overlong", False)),
         "dynamic_sampling": bool(getattr(cfg, "dynamic_sampling", False)),
+        # Batch-9 Upgrade 3/4 report-only flags — OFF by default, so the plan is unchanged unless enabled.
+        "dynamic_resample": bool(getattr(cfg, "dynamic_resample", False)),
+        "max_resample_frac": float(getattr(cfg, "max_resample_frac", 0.5)),
+        "difficulty_advantage": bool(getattr(cfg, "difficulty_advantage", False)),
+        "difficulty_alpha": float(getattr(cfg, "difficulty_alpha", 1.0)),
         "deepswe_grpo_kwargs": compact_filter.deepswe_grpo_kwargs(cfg),
         "dapo_grpo_kwargs": dapo.dapo_grpo_kwargs(cfg),
+        "dapo_dynamic_sampling_kwargs": resample.dapo_dynamic_sampling_kwargs(cfg),
         "out_dir": cfg.grpo_out_dir,
     }
 
@@ -73,7 +82,7 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
     from forgeloop.agents.context import build_context
     from forgeloop.agents.prompts import CODER_SYSTEM, build_coder_user
     from forgeloop.schemas.task import Task
-    from forgeloop.training import compact_filter, dapo, reward_efficiency
+    from forgeloop.training import advantage, compact_filter, dapo, resample, reward_efficiency
     from forgeloop.training.reward import TaskReward, score_completion
 
     task = Task.from_yaml(task_file)
@@ -101,6 +110,9 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
     # Batch-6 Upgrade 1: correctness-gated efficiency reward (OFF unless cfg.efficiency_reward).
     reward.weights.efficiency = getattr(cfg, "efficiency_reward", False)
     reward.weights.efficiency_cap = getattr(cfg, "efficiency_cap", 1.5)
+    # Batch-9 Upgrade 2: executed step/stage credit (OFF unless cfg.stage_credit). Needs no group data,
+    # so it folds in inside score_completion per-completion — no two-pass change required here.
+    reward.weights.stage_credit = getattr(cfg, "stage_credit", False)
     context = build_context(reward.sandbox, task)
     user = build_coder_user(task, context, [])
     if getattr(tok, "chat_template", None):
@@ -126,10 +138,12 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
 
     def _shape(texts, results, totals):
         """Apply the OFF-by-default reward-vector shaping, in order: (1) DeepSWE compact-filter mask,
-        (2) DAPO soft-overlong length penalty, (3) DAPO dynamic-sampling report. Each stage is guarded
-        by its own flag, so with all three off `totals` is returned byte-identical. reward = reality:
-        none of these SCORE correctness — they only mask/penalize on executed failure_type + length,
-        and the report is log-only."""
+        (2) DAPO soft-overlong length penalty, (3) DAPO dynamic-sampling report, (4) DAPO dynamic-
+        resample report, (5) difficulty-normalized advantage. Each stage is guarded by its own flag, so
+        with all five off `totals` is returned byte-identical. reward = reality: none of these SCORE
+        correctness — they only mask/penalize on executed failure_type + length, the reports are
+        log-only, and the difficulty rescale is an ORDER-PRESERVING magnitude scale keyed on the group's
+        MEASURED all-pass rate (it can never reorder a fully-correct patch below an incorrect one)."""
         if cfg.compact_filter:
             totals = _compact_apply(texts, results, totals)
         # DAPO soft-overlong: subtract a bounded graded penalty as a completion APPROACHES the token
@@ -149,6 +163,40 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
             if totals and dapo.is_degenerate_group(totals):
                 log(f"  [GRPO] dynamic-sampling: advantage-collapsed group "
                     f"(rewards span {max(totals) - min(totals):.4g}) — resample on the GPU box")
+        # Batch-9 Upgrade 3: DAPO dynamic RESAMPLING — REPORT-ONLY on CPU. The reward func sees one
+        # group's reward vector per call, so treat `totals` as a single-group batch [totals] and log the
+        # bounded plan (which prompts to re-draw, capped at max_resample_frac). The trl>=0.14 GPU-box
+        # trainer consumes dapo_dynamic_sampling_kwargs and executes the actual re-draw; here we never
+        # mutate `totals`. Guarded by `totals` so an empty vector is skipped.
+        #
+        # NOTE (per-group flooring): under the per-group reward-func call pattern the batch is size 1
+        # ([totals]), so budget = floor(max_resample_frac * 1) = 0 for any max_resample_frac < 1.0 — the
+        # correct DAPO "never re-draw the whole batch" behavior. resample_plan therefore returns
+        # resample==[] for the single-group call, so we key the log on `degenerate` (the collapse is
+        # real and worth reporting) rather than `resample` (which needs a batch of >1 group to be
+        # non-empty). The plan itself is unchanged and the reward vector is never mutated; the actual
+        # re-draw is scheduled on the GPU box where the batch spans many groups.
+        if getattr(cfg, "dynamic_resample", False) and totals:
+            _plan = resample.resample_plan(
+                [totals], max_resample_frac=getattr(cfg, "max_resample_frac", 0.5))
+            if _plan["degenerate"]:
+                log(f"  [GRPO] dynamic-resample: {_plan['degenerate_fraction']:.0%} of groups "
+                    f"collapsed; plan re-draws {len(_plan['resample'])}/{_plan['n_groups']} "
+                    f"(budget {_plan['budget']}) — re-draw on the GPU box")
+        # Batch-9 Upgrade 4: difficulty-normalize the FINAL reward vector's WITHIN-GROUP spread by a
+        # bounded factor from THIS group's measured empirical all-pass rate (harder group -> bigger
+        # factor -> its rare success pulls a bigger gradient). Applied LAST, after every mask/penalty/
+        # report, because it only rescales MAGNITUDE and PRESERVES the within-group ranking whatever
+        # ordering the earlier stages left — so a fully-correct patch (the group max) can never be
+        # reordered below an incorrect one. The pass-rate is real: the fraction of this group whose
+        # patches actually passed end-to-end (RewardResult.passed). Kept AFTER the dynamic-sampling /
+        # resample reports so those still describe the true pre-scaled spread (advantage-collapse is
+        # scale-invariant: a zero-spread group stays zero-spread under any factor). Byte-identical off.
+        if getattr(cfg, "difficulty_advantage", False):
+            group_pass_rate = ((sum(1 for r in results if getattr(r, "passed", False)) / len(results))
+                               if results else None)
+            totals = advantage.difficulty_normalized(
+                totals, group_pass_rate, alpha=getattr(cfg, "difficulty_alpha", 1.0))
         return totals
 
     def verifier_reward(completions, **kwargs):
@@ -234,6 +282,17 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
         # discipline: only the SET ones, never on smoke, and _supported drops unknowns on old trl.
         # deepswe_grpo_kwargs may also set epsilon_high; dapo's value wins if both are configured.
         config_kwargs.update(dapo.dapo_grpo_kwargs(cfg))
+        # Batch-9 Upgrade 3: DAPO dynamic-sampling passthrough. Merged last so a dynamic-sampling value
+        # wins on any key overlap (e.g. num_generations); only SET knobs, never on smoke, and _supported
+        # below drops any the installed trl's GRPOConfig doesn't define.
+        config_kwargs.update(resample.dapo_dynamic_sampling_kwargs(cfg))
+        # Batch-9 Upgrade 4: optional native difficulty/scale knob (scale_rewards). Only forwarded when
+        # SET, never on smoke; _supported drops it on a trl whose GRPOConfig lacks it. The order-
+        # preserving reward-vector rescale in _shape is the portable CPU path; this is its GPU-box native
+        # complement. NOTE: compact_filter's grpo_scale_rewards also maps to scale_rewards; if BOTH are
+        # set this assignment (later) wins — they are the SAME GRPOConfig field, so set only one.
+        if getattr(cfg, "difficulty_scale_rewards", None) is not None:
+            config_kwargs["scale_rewards"] = cfg.difficulty_scale_rewards
     args = GRPOConfig(**_supported(GRPOConfig.__init__, config_kwargs))
     trainer = GRPOTrainer(**_supported(GRPOTrainer.__init__, dict(
         model=model, reward_funcs=[verifier_reward], args=args, train_dataset=ds,

@@ -61,6 +61,36 @@ training:
   # DAPO clip-higher passthrough -> GRPOConfig (needs trl>=0.14; _supported drops unknowns on old trl).
   # dapo_epsilon_low: 0.2           # GRPOConfig.epsilon (PPO low clip)
   # dapo_epsilon_high: 0.28         # GRPOConfig.epsilon_high (DAPO clip-higher)
+  # --- Batch-9 Upgrade 2: executed STEP/STAGE credit (OFF by default; strictly additive) ---
+  # A NOT-all-pass patch earns bounded credit for the SETUP stages (deps/build/lint) that actually ran
+  # GREEN — ANCHORED strictly below one per-check's worth (far below all_pass), so it is a pure tie-breaker
+  # among not-all-pass attempts and never reorders a correct patch below an incorrect one. reward = reality.
+  # stage_credit: false             # true -> add executed-stage credit (setup stages that ran GREEN) to the GRPO reward
+  # --- Batch-9 Upgrade 3 (DAPO dynamic sampling): advantage-collapse RESAMPLING (OFF by default; additive) ---
+  # dynamic_resample adds the POLICY on top of Batch-6's detection: train_grpo logs a BOUNDED resample
+  # plan over advantage-collapsed GRPO groups (capped at max_resample_frac; never the whole batch).
+  # Report-only on CPU; the trl>=0.14 GPU box consumes the dynamic-sampling kwargs and executes the
+  # re-draw. dynamic_resample:false (default) => the GRPO reward vector is byte-identical.
+  # dynamic_resample: false         # true -> log the DAPO resample plan for advantage-collapsed groups (report-only)
+  # max_resample_frac: 0.5          # cap the resample set at floor(max_resample_frac * n_groups) (never the whole batch)
+  # DAPO dynamic-sampling knobs -> GRPOConfig (needs trl>=0.14; _supported drops unknowns on old trl).
+  # dynamic_num_generations: 16          # GRPOConfig.num_generations (wider group G; leaves the batch-sizing num_generations untouched)
+  # dynamic_generation_batch_size: 64    # GRPOConfig.generation_batch_size (oversample prompts per round)
+  # dynamic_num_iterations: 2            # GRPOConfig.num_iterations (per-batch resample/optimization iterations mu)
+  # --- Batch-9 Upgrade 4: difficulty-normalized GRPO advantage (OFF by default; strictly additive) ---
+  # Scale each GRPO group's mean-centered spread by a bounded difficulty factor from the group's measured
+  # empirical all-pass rate (harder group -> bigger factor) so rare hard-task wins are not washed out.
+  # Order-preserving within a group (never reorders a correct patch below an incorrect one). reward =
+  # reality (real RewardResult.passed verdicts). difficulty_advantage:false => byte-identical.
+  # difficulty_advantage: false     # true -> difficulty-normalize the FINAL GRPO reward vector's within-group spread
+  # difficulty_alpha: 1.0           # sharpness; larger == more up-weight for hard (low-pass-rate) groups
+  # difficulty_scale_rewards: false # GRPOConfig.scale_rewards (native; trl>=0.14). Same field as grpo_scale_rewards — set only one.
+  # --- Batch-9 execution-derived PROCESS reward (OFF by default; report-only data path) ---
+  # `forgeloop process-data` reads harvested multi-attempt repair trajectories and assigns each attempt
+  # shaped credit from the REAL per-check pass-count DELTA vs its predecessor (progress rewarded,
+  # regression penalized), bounded STRICTLY below correctness. It alters no training path. No model.
+  # process_cap: 1.5                # max magnitude of a single attempt's process credit (strictly below all_pass 10.0)
+  # process_regression_penalty: 1.0 # extra multiplier on the regression (negative) side; floored at 1.0
 
 # Verifier ORM (outcome reward model) — also 7B QLoRA on 24 GB. Trains on harvested runs/ verdicts.
 verifier:

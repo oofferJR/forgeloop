@@ -51,6 +51,15 @@ class TrainConfig:
     vllm_gpu_memory_utilization: float = 0.3
     seed: int = 0
     dense_reward: bool = False    # Batch-2 P: execution-derived dense partial credit in GRPO reward (OFF by default)
+    stage_credit: bool = False    # Batch-9 Upgrade 2: executed step/stage credit (setup stages that ran GREEN) in GRPO reward (OFF by default)
+    # --- Batch-9 Upgrade (process reward): execution-derived PROCESS credit from multi-attempt repair
+    # trajectories. These fields are read ONLY by the `forgeloop process-data` dry-run /
+    # reward_process.build_process_rows — they alter NO existing training path (report-only data path,
+    # mirroring the replay_* knobs). cap is a small per-attempt bound STRICTLY below the all-pass anchor
+    # (10.0); regression_penalty (>=1.0) makes breaking a passing check at least as costly as making one
+    # pass. reward = reality: the process signal is the EXECUTED per-check delta, no model. OFF by default.
+    process_cap: float = 1.5                             # max magnitude of a single attempt's process credit; kept strictly below all_pass (10.0)
+    process_regression_penalty: float = 1.0              # extra multiplier on the regression (negative) side; floored at 1.0
     # --- Upgrade 1: CIPO correction-RL (OFF by default; opt-in via `train --cipo`). These fields
     # alter NO existing path — they are only read by train_cipo / correction.correction_dry_run.
     correction_file: str = "dataset/repair.jsonl"        # harvested (broken patch + verifier error -> fix) rows
@@ -81,6 +90,32 @@ class TrainConfig:
     soft_overlong_cache_len: int = 64                     # width of the overlong-cache window (tokens) the penalty ramps over
     soft_overlong_weight: float = 0.5                     # penalty scale; kept small + strictly below the all_pass/minimal bonus so it never flips a correct patch below an incorrect one
     dynamic_sampling: bool = False                        # report-only: measure the fraction of advantage-collapsed GRPO groups (resampling is a GPU-box trainer concern)
+    # --- Batch-9 Upgrade 3: DAPO dynamic sampling / advantage-collapse RESAMPLING (OFF by default;
+    # ADDITIVE). Batch-6 shipped detection (dynamic_sampling, report-only). This adds the POLICY: when
+    # dynamic_resample, train_grpo computes a BOUNDED resample plan over the observed group reward
+    # vectors and LOGS it (report-only on CPU; the trl>=0.14 GPU-box trainer consumes the dynamic-
+    # sampling kwargs below and executes the re-draw). No model scores/gates anything; the reward vector
+    # is untouched. See forgeloop/training/resample.py + train_grpo.py. ---
+    dynamic_resample: bool = False                        # master toggle: log the DAPO resample plan over advantage-collapsed GRPO groups (report-only; re-draw runs on the GPU box)
+    max_resample_frac: float = 0.5                        # only used when dynamic_resample: cap the resample set at floor(max_resample_frac * n_groups) so a bounded fraction is re-drawn, never the whole batch
+    # DAPO dynamic-sampling GRPOConfig passthrough knobs (Optional, default None so _supported drops
+    # them on old trl -> no behavior change). Set only on the trl>=0.14 GPU box; the CPU-pinned
+    # trl 0.12.2 has no GRPOConfig, so all are dropped. See resample.dapo_dynamic_sampling_kwargs.
+    dynamic_num_generations: Optional[int] = None         # GRPOConfig.num_generations (wider group G for dynamic sampling; leaves cfg.num_generations, which sizes the batch, untouched)
+    dynamic_generation_batch_size: Optional[int] = None   # GRPOConfig.generation_batch_size (oversample prompts per round so collapsed groups can be replaced)
+    dynamic_num_iterations: Optional[int] = None          # GRPOConfig.num_iterations (per-batch resample/optimization iterations mu)
+    # --- Batch-9 Upgrade 4: difficulty-normalized GRPO advantage (OFF by default; ADDITIVE). When on,
+    # each GRPO group's mean-centered reward spread is scaled by a bounded DIFFICULTY factor from the
+    # group's MEASURED empirical all-pass rate (harder group -> larger factor), so a rare hard-task
+    # success carries appropriate gradient weight. Order-PRESERVING within a group (never reorders a
+    # correct patch below an incorrect one); byte-identical when off. See forgeloop/training/advantage.py
+    # + train_grpo.py::_shape. reward = reality (the pass-rate is real RewardResult.passed verdicts). ---
+    difficulty_advantage: bool = False                    # master toggle: difficulty-normalize the FINAL GRPO reward vector's within-group spread
+    difficulty_alpha: float = 1.0                         # difficulty sharpness; larger == more up-weight for hard (low-pass-rate) groups
+    # Native difficulty/scale knob passthrough -> GRPOConfig (Optional, default None so _supported drops
+    # it on old trl -> no behavior change). trl's scale_rewards toggles GRPO's std-scaling of advantages,
+    # the closest native lever to this group-relative rescale; set only on the trl>=0.14 GPU box.
+    difficulty_scale_rewards: Optional[bool] = None       # GRPOConfig.scale_rewards (native advantage-scaling toggle)
     # DAPO GRPOConfig passthrough knobs (Optional, default None so _supported drops them on old trl ->
     # no behavior change). DAPO's asymmetric clip-higher; set only on the trl>=0.14 GPU box.
     dapo_epsilon_low: Optional[float] = None              # GRPOConfig.epsilon (PPO low clip)

@@ -344,6 +344,37 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_process(args: argparse.Namespace) -> int:
+    """Build execution-derived PROCESS-reward rows from harvested multi-attempt repair trajectories and
+    print the plan (report-only; no torch).
+
+    Batch-9: reads runs/*/trajectory.json (the rich multi-attempt check-vector chain) and/or
+    dataset/repair.jsonl (the coarse broken->fixed fallback), assigns each attempt shaped credit from
+    the REAL per-check pass-count DELTA vs its predecessor (progress rewarded, regression penalized),
+    and reports the row/trajectory counts + credit stats + the all-pass anchor. Report-only: it alters
+    no training path. Every per-attempt credit is bounded strictly below end-to-end correctness (the
+    anchor), and no model scores anything — the process signal is the EXECUTED check-vector trajectory.
+    Reuses TrainConfig so --config's process_cap / process_regression_penalty are honored, with CLI
+    overrides for cap / regression-penalty / dataset / runs."""
+    from forgeloop.config import DATASET_DIR, RUNS_DIR
+    from forgeloop.training.reward_process import process_dry_run
+    from forgeloop.training.train_lora import TrainConfig
+
+    cfg = TrainConfig.from_yaml(args.config) if args.config else TrainConfig()
+    if args.cap is not None:
+        cfg.process_cap = args.cap
+    if args.regression_penalty is not None:
+        cfg.process_regression_penalty = args.regression_penalty
+    # Default to the package RUNS_DIR / DATASET_DIR so a bare `forgeloop process-data` reads the real
+    # harvest; either can be overridden or silenced (--no-runs / --no-dataset) on the CLI.
+    runs_dir = None if getattr(args, "no_runs", False) else (
+        Path(args.runs) if args.runs else RUNS_DIR)
+    dataset_dir = None if getattr(args, "no_dataset", False) else (
+        Path(args.dataset) if args.dataset else DATASET_DIR)
+    print(json.dumps(process_dry_run(cfg, dataset_dir=dataset_dir, runs_dir=runs_dir), indent=2))
+    return 0
+
+
 def _cmd_loop(args: argparse.Namespace) -> int:
     from forgeloop.continuous import continuous_loop
 
@@ -930,6 +961,27 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--dedup", action="store_true",
                     help="collapse near-duplicate experiences (via sig_dedup) before prioritizing")
     rp.set_defaults(func=_cmd_replay)
+
+    pr = sub.add_parser("process-data",
+                        help="build execution-derived PROCESS-reward rows from harvested multi-attempt "
+                             "repair trajectories and print the plan (report-only; no torch)")
+    pr.add_argument("--config", default=None,
+                    help="path to training.yaml (reads process_cap / process_regression_penalty)")
+    pr.add_argument("--runs", default=None,
+                    help="runs dir to read trajectory.json chains from (default: package runs/)")
+    pr.add_argument("--dataset", default=None,
+                    help="harvested dataset dir to read repair.jsonl from (default: package dataset/)")
+    pr.add_argument("--cap", type=float, default=None,
+                    help="max magnitude of a single attempt's process credit (default: config/1.5; "
+                         "kept strictly below the all-pass anchor 10.0). Overrides config")
+    pr.add_argument("--regression-penalty", type=float, default=None, dest="regression_penalty",
+                    help="extra multiplier on the regression (negative) side; floored at 1.0. "
+                         "Overrides config")
+    pr.add_argument("--no-runs", action="store_true", dest="no_runs",
+                    help="do not read trajectory.json chains (dataset/repair.jsonl only)")
+    pr.add_argument("--no-dataset", action="store_true", dest="no_dataset",
+                    help="do not read dataset/repair.jsonl (runs/ trajectories only)")
+    pr.set_defaults(func=_cmd_process)
 
     lp = sub.add_parser("loop",
                         help="continuous self-improvement: generate -> solve -> export [-> train]")

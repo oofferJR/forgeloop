@@ -1028,3 +1028,173 @@ decision. `should_admit(task, reference_files, min_strength=...)` is the `(bool,
 real-execution oracle is too weak to trust. It NEVER certifies a failing patch as a pass, NEVER admits a
 weak oracle as strong, and there is NO model anywhere — every input is the verdict of the REAL toolchain
 on the task's own ground truth / mutants / cheats.
+
+## Batch-9 — credit assignment: where the reward goes (all OFF by default)
+
+Batch-9 improves CREDIT ASSIGNMENT — *where* the reward lands (per repair-attempt, per executed setup
+stage, per GRPO group, per task difficulty). Every quantity is derived from what ACTUALLY EXECUTED:
+real per-check pass/fail vectors, real per-stage outcomes, real group pass-rates. There is **no
+process-reward MODEL / PRM** — the "process" is the EXECUTED check-vector trajectory, not a model's
+opinion of partial progress. No model scores, gates, or decides correctness anywhere. Every credit /
+shaping term is bounded strictly BELOW end-to-end correctness (mirroring
+`forgeloop/training/reward_dense.py::combine`) and every knob is additive + OFF by default, so default
+behavior is byte-identical.
+
+### Executed step/stage credit (Upgrade 2, OFF by default)
+
+The verifier runs SETUP stages (deps / build / lint) BEFORE the graded checks
+(`forgeloop/verifiers/command_verifier.py::run_verifier` appends each `task.verifier.setup` command as
+a `CheckResult` with `is_setup=True` and aborts early on the first setup failure). Today
+`RewardResult.per_check` EXCLUDES those setup stages (`if not c.is_setup`), so a patch that gets the
+build to COMPILE / setup to SUCCEED but then trips a graded test earns **ZERO** credit for that real
+progress up the toolchain.
+
+`forgeloop/training/reward_step.py` (PURE stdlib — imports only `typing`; subprocess purity test asserts
+torch/numpy never load) adds bounded, ANCHORED credit for verifier stages that actually **executed
+GREEN**, grounded entirely in the executed `(command, passed)` outcomes of the `is_setup` stages — no
+model scores, gates, or decides anything. This is distinct from `reward_dense`'s failure-**TIER** (which
+grades the *failing* category of a run that never got a graded check to pass): stage credit rewards the
+*successful* intermediate stages a run got through.
+
+- `stage_credit(stage_outcomes, cap) -> float` returns `cap * (passed_setup_stages / total_setup_stages)`
+  in `[0, cap]` (all setup green -> ~cap; none -> 0; empty -> 0; negative cap -> 0; monotonic).
+- `combine_stage(base_reward, credit, all_pass, per_check_bonus, cap)` mirrors
+  `reward_dense.combine`: it returns `base_reward` **unchanged** for an all-pass patch, and for a
+  NOT-all-pass patch clamps the contribution to `[0, effective_cap]` where `effective_cap` is forced
+  **strictly below one `per_check_bonus`** even if the caller mis-specifies `cap`.
+
+**The anchor** (mirrors `reward_dense`, the non-negotiable invariant):
+
+    stage credit  <  a single per-check's worth  <<  the all-pass bonus
+
+So a patch that passes even one more graded check can never be outranked by one that merely got further
+through setup, and a fully-correct patch is never reordered below an incorrect one — stage credit is a
+pure tie-breaker AMONG not-all-pass attempts.
+
+**Wiring (all OFF by default => byte-identical):** `RewardWeights.stage_credit: bool = False` +
+`stage_credit_cap: float = 1.8` (0.9 * per_check; `combine_stage` re-enforces `< per_check` regardless).
+`score_completion` captures the `is_setup` stage outcomes from the same `run_verifier` results
+(`[(c.command, c.passed) for c in checks if c.is_setup]`, alongside the existing `per_check` capture,
+without changing `per_check`'s 2-tuple shape) and, **only when `w.stage_credit` AND not all-pass**, folds
+in `reward_step.combine_stage(...)`. Because stage credit needs NO cross-completion group data, it folds
+in per-completion inside one `score_completion` call — no two-pass change to `train_grpo`. `TrainConfig`
+gains `stage_credit: bool = False`, wired onto `reward.weights.stage_credit` in `train_grpo` next to the
+`dense` / `efficiency` wiring. Covered offline by `tests/test_reward_step.py` (standalone + pytest + purity).
+
+### DAPO dynamic sampling: advantage-collapse RESAMPLING (Upgrade 3, `dynamic_resample`, OFF by default)
+
+Pure-stdlib `forgeloop/training/resample.py` — the DAPO *dynamic sampling* POLICY (arxiv 2503.14476,
+section "Dynamic Sampling") built on top of Batch-6's DETECTION. Batch-6 shipped `dapo.is_degenerate_group`
+(a GRPO group whose G candidates all earn ~the same reward has ~zero mean-centered advantage — a
+wasted, signal-less update) and the report-only `dynamic_sampling` guard. This upgrade adds the
+*policy*: given a batch of groups and their reward vectors, produce a **bounded resampling plan** — which
+degenerate prompts to re-draw, and a capped budget — so the trainer spends its next samples where the
+advantage signal is non-zero.
+
+`resample.py` provides three functions, none of which SCORES correctness:
+
+* `degenerate_group_indices(group_rewards, eps)` — the ascending indices of the collapsed groups,
+  **lazily reusing `dapo.is_degenerate_group`** so "collapsed" has exactly one definition (no drift).
+* `resample_plan(group_rewards, max_resample_frac=0.5, eps)` -> `{n_groups, degenerate, resample, keep,
+  degenerate_fraction, budget}`. The resample set is a **subset** of the degenerate groups capped at
+  `budget = floor(max_resample_frac * n_groups)`, so **even a fully-collapsed batch keeps at least
+  `n - budget` groups — never the whole batch**. `resample` and `keep` partition the batch; ordering is
+  ascending/deterministic (no RNG); an **empty batch yields a valid empty plan** (no division by zero).
+* `dapo_dynamic_sampling_kwargs(cfg)` — the trl>=0.14 GRPOConfig dynamic-sampling passthrough
+  (`dynamic_num_generations` -> `num_generations`, `dynamic_generation_batch_size` ->
+  `generation_batch_size`, `dynamic_num_iterations` -> `num_iterations`); only SET knobs, `{}` when none,
+  merged into `config_kwargs` and filtered by `_supported` (dropped on old trl).
+
+Report-only on the CPU box: with `dynamic_resample: true`, `train_grpo`'s `_shape()` LOGS the plan for
+the observed group (treating the reward func's per-call vector as a single-group batch `[totals]`); it
+never mutates the reward, so **with `dynamic_resample: false` (the default) the reward vector is
+byte-identical**. On the trl>=0.14 GPU box the trainer consumes `dapo_dynamic_sampling_kwargs` and
+executes the actual re-draw loop. `grpo --dry-run` reports `dynamic_resample` + `max_resample_frac` +
+`dapo_dynamic_sampling_kwargs`. Covered offline by `tests/test_resample.py` (purity test asserting
+torch/numpy never load).
+
+Inspect the plan without any ML deps:
+
+    python -c "from forgeloop.training.resample import resample_plan; import json; print(json.dumps(resample_plan([[0.0,0.0,0.0],[10.0,0.0,5.0],[7.0,7.0,7.0],[1.0,2.0,3.0]], max_resample_frac=0.5), indent=2))"
+    #  -> degenerate [0,2], budget 2, resample [0,2], keep [1,3], degenerate_fraction 0.5
+
+### Difficulty-normalized GRPO advantage (Upgrade 4, `difficulty_advantage`, OFF by default)
+
+**reward = reality — and so is the difficulty.** GRPO's advantage is the group-mean-centered reward
+`A_i = r_i - mean(r_group)`. A near-**saturated** easy group (almost everyone passes) and a **hard**
+group (a rare success) produce very different spreads; left un-normalized, the easy groups — where the
+spread is large but the signal is cheap — dominate the gradient and the rare, valuable hard-task
+successes are washed out. `forgeloop/training/advantage.py` (PURE stdlib — only `math`) scales each
+group's mean-centered spread by a **difficulty factor** read straight off the group's **measured
+empirical all-pass rate** (the fraction of the sampled group whose patches actually passed end-to-end
+under the real verifier — the `RewardResult.passed` verdicts). It **reuses** Batch-2's `reward_dense`
+difficulty intuition (`exp(-alpha*rho)`: lower pass-rate `rho` == harder == weighs more).
+
+- `difficulty_factor(group_pass_rate, alpha=1.0, floor=1.0, ceil=4.0)` = `clamp(exp(alpha*(1-rho)),
+  floor, ceil)` — a fully-saturated group (`rho == 1`) gets the neutral baseline `1.0` (a no-op scale),
+  a maximally-hard group (`rho == 0`) gets the largest boost (`exp(alpha)`, capped at `ceil`). `floor`
+  is forced `>= 0` so the factor can **never go negative** (a negative factor would invert the group's
+  ordering); `ceil` caps how much one very-hard group can dominate.
+- `difficulty_normalized(rewards, group_pass_rate, alpha=1.0, ...)` = `[mean + (r_i - mean) * factor]`.
+  Multiplying every centred residual by one shared **non-negative** scalar cannot change their sign or
+  relative magnitude, so **`argsort` is preserved** — the within-group **ranking is identical**; only
+  the **magnitude** the group contributes changes. A fully-correct patch (the group max) stays the
+  max, so this can **never reorder a correct patch below an incorrect one**.
+
+**Anchoring / composition.** This is a magnitude **rescale**, not a credit term: it never adds reward
+and never reorders a group, so it runs **LAST** in `train_grpo`'s `_shape()` — after the compact-filter
+mask, the DAPO soft-overlong penalty, and the dynamic-sampling / resample reports. Whatever ordering
+those leave, this preserves (keeping it after the collapse reports is deliberate: advantage-collapse is
+scale-invariant — a zero-spread group stays zero-spread under any factor). It is keyed on the group
+all-pass rate derived from the `RewardResult.passed` verdicts `_shape` already receives, so it works on
+both the one-pass and two-pass reward branches with no signature change.
+
+**OFF by default and strictly additive.** With `difficulty_advantage: false` (the default) `_shape`
+never calls it and the GRPO reward vector is **byte-identical**. Safe no-ops leave the vector unchanged:
+an empty/singleton group, an all-equal group, a fully-saturated group, and a `None` pass-rate. On the
+trl>=0.14 box you can additionally set `difficulty_scale_rewards: true` -> `GRPOConfig.scale_rewards`
+(trl's native advantage-scaling toggle); it maps to the **same** field as the DeepSWE
+`grpo_scale_rewards` knob, so set only **one**, and `_supported` drops it on a trl that lacks it. `grpo
+--dry-run` reports `difficulty_advantage` + `difficulty_alpha`. Covered offline by
+`tests/test_advantage.py`.
+
+    python -c "from forgeloop.training.advantage import difficulty_normalized as dn, difficulty_factor as df; r=[1.0,3.0,2.0,12.0,0.5]; o=dn(r,0.2,alpha=1.0); a=sorted(range(len(r)),key=lambda i:r[i]); b=sorted(range(len(o)),key=lambda i:o[i]); print('argsort preserved:', a==b)"
+    #  -> hard rho=0.2 factor=2.226 / argsort preserved: True / spread 11.50 -> 25.59 (scaled up)
+
+### Execution-derived PROCESS reward from repair trajectories (`process-data`, OFF by default)
+
+ForgeLoop harvests MULTI-ATTEMPT repair chains (attempt 1 fails 3 checks, attempt 2 fails 1, attempt 3
+passes). Pure outcome reward throws that PROGRESS away. `forgeloop/training/reward_process.py` (PURE
+stdlib — only `json` + `math`; subprocess purity test asserts torch/numpy never load) assigns each
+attempt shaped credit from the REAL per-check pass-count DELTA vs its predecessor: an attempt that made
+MORE non-setup checks PASS earns bounded positive credit; one that REGRESSED (broke a previously-passing
+check) is penalized. This is process supervision grounded in EXECUTION — there is **no process-reward
+MODEL / PRM**; the "process" is the EXECUTED check-vector trajectory (`Attempt.checks` /
+`RewardResult.per_check`), not a model's opinion of partial progress.
+
+- `progress_delta(prev_vector, cur_vector)` — (# checks that went fail->pass) MINUS (# that went
+  pass->fail), matched by command.
+- `process_credit(attempt_vectors, cap=1.5, regression_penalty=1.0)` -> `list[float]`, one credit per
+  attempt (attempt 0 -> 0.0; each later attempt scaled from its normalized delta into `[-cap, +cap]`,
+  the regression side amplified by `max(1.0, regression_penalty)` then re-clamped).
+- `build_process_rows(dataset_dir=None, runs_dir=None, cap=..., regression_penalty=...)` reads
+  `runs/*/trajectory.json` chains (rich) and/or `dataset/repair.jsonl` (coarse broken->fixed fallback)
+  and emits process-credited rows a trainer/replay can weight by. Never raises on a missing dir -> `[]`.
+- `process_dry_run(cfg, dataset_dir, runs_dir)` — the torch-free plan (row/trajectory counts, credit
+  stats, and the `all_pass_anchor`, so the anchor invariant `max|credit| < anchor` is auditable).
+
+**The anchor** (mirrors `reward_dense.combine`): every per-attempt `cap` is a small bound STRICTLY below
+the all-pass outcome bonus (`all_pass_anchor()` == 10.0 == `RewardWeights.all_pass`), so process
+progress can NEVER rival or exceed passing — it is a TIE-BREAKER among non-all-pass attempts, never a
+substitute for a real pass, and can never reorder a fully-correct patch below an incorrect one.
+
+**Report-only, OFF by default.** The **`forgeloop process-data`** subcommand builds and reports the
+rows; it alters no training path (like `forgeloop replay`). `TrainConfig` gains `process_cap: float =
+1.5` and `process_regression_penalty: float = 1.0`, honored from `--config`, with CLI overrides
+`--cap` / `--regression-penalty` and source toggles `--runs` / `--dataset` / `--no-runs` / `--no-dataset`
+(defaulting to the package `runs/` + `dataset/`). Covered offline by `tests/test_reward_process.py`
+(standalone + pytest + purity).
+
+    forgeloop process-data --config configs/training.yaml
+    #  -> {"mode": "process-dry-run", "n_rows": ..., "n_trajectories": ..., "n_progress_rows": ...,
+    #      "credit_stats": {...}, "cap": 1.5, "regression_penalty": 1.0, "all_pass_anchor": 10.0, ...}

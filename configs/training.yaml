@@ -68,6 +68,52 @@ training:
   # replay_file: dataset/           # harvested dir (or a file inside it) the buffer reads
   # replay_alpha: 1.0               # PER sharpening exponent (0 == uniform; larger == sharper)
   # replay_dedup: false             # collapse near-duplicate experiences (sig_dedup) before prioritizing
+  # --- Batch-9 Upgrade 2: executed STEP/STAGE credit (OFF by default; strictly additive) ---
+  # The verifier runs SETUP stages (deps/build/lint) BEFORE the graded checks; the per-check partial
+  # credit EXCLUDES them, so a patch that gets the build to COMPILE / setup to SUCCEED but then fails a
+  # test earns ZERO credit for that real progress up the toolchain. When on, a NOT-all-pass patch earns
+  # bounded credit for the setup stages that actually ran GREEN, ANCHORED strictly below one per-check's
+  # worth (and far below all_pass) — so stage progress is a pure tie-breaker among not-all-pass attempts
+  # and can never reorder a fully-correct patch below an incorrect one. Grounded only in executed stage
+  # outcomes; no model scores anything. reward = reality.
+  # stage_credit: false             # true -> add executed-stage credit (setup stages that ran GREEN) to the GRPO reward
+  # --- Batch-9 Upgrade 3 (DAPO dynamic sampling): advantage-collapse RESAMPLING (OFF by default; additive) ---
+  # Batch-6 shipped detection (dynamic_sampling above, report-only). dynamic_resample adds the POLICY:
+  # train_grpo logs a BOUNDED resample plan over the advantage-collapsed GRPO groups (which prompts to
+  # re-draw, capped at max_resample_frac of the batch so it is NEVER the whole batch). Report-only on
+  # CPU (trl 0.12.2 has no GRPOTrainer); the trl>=0.14 GPU box consumes the dynamic-sampling kwargs and
+  # executes the re-draw. No model scores/gates/decides; the reward vector is untouched. With
+  # dynamic_resample: false (default) the GRPO reward vector is byte-identical.
+  # dynamic_resample: false         # true -> log the DAPO resample plan for advantage-collapsed groups (report-only; re-draw on the GPU box)
+  # max_resample_frac: 0.5          # only used when dynamic_resample: cap the resample set at floor(max_resample_frac * n_groups) (never the whole batch)
+  # DAPO dynamic-sampling GRPOConfig passthrough -> the re-sampling loop. UNSET by default; needs
+  # trl>=0.14; _supported() drops any the installed trl's GRPOConfig doesn't define (old trl unaffected).
+  # dynamic_num_generations: 16          # GRPOConfig.num_generations (wider group G; leaves the batch-sizing num_generations untouched)
+  # dynamic_generation_batch_size: 64    # GRPOConfig.generation_batch_size (oversample prompts per round so collapsed groups can be replaced)
+  # dynamic_num_iterations: 2            # GRPOConfig.num_iterations (per-batch resample/optimization iterations mu)
+  # --- Batch-9 Upgrade 4: difficulty-normalized GRPO advantage (OFF by default; strictly additive) ---
+  # Scale each GRPO group's mean-centered reward spread by a BOUNDED difficulty factor from the group's
+  # MEASURED empirical all-pass rate (harder group -> bigger factor), so a rare success on a hard task
+  # pulls an appropriately bigger gradient instead of being washed out by near-saturated easy groups.
+  # ORDER-PRESERVING within a group (scales a mean-centered spread by a non-negative shared scalar, then
+  # re-adds the mean) — it can never reorder a fully-correct patch below an incorrect one; it only changes
+  # the MAGNITUDE the group contributes. reward = reality: the pass-rate is real RewardResult.passed
+  # verdicts (no model). With difficulty_advantage:false the reward vector is byte-identical.
+  # difficulty_advantage: false     # true -> difficulty-normalize the FINAL GRPO reward vector's within-group spread
+  # difficulty_alpha: 1.0           # sharpness; larger == more up-weight for hard (low-pass-rate) groups
+  # Native difficulty/scale knob -> GRPOConfig. UNSET by default (omitted); _supported() drops it on a trl
+  # whose GRPOConfig lacks it. NOTE: this maps to the SAME GRPOConfig.scale_rewards field as the DeepSWE
+  # grpo_scale_rewards knob — set only ONE of the two. Set only on the trl>=0.14 GPU box.
+  # difficulty_scale_rewards: false # GRPOConfig.scale_rewards (native advantage-scaling toggle)
+  # --- Batch-9 execution-derived PROCESS reward (OFF by default; report-only data path) ---
+  # The `forgeloop process-data` subcommand reads harvested multi-attempt repair trajectories
+  # (runs/*/trajectory.json chains and/or dataset/repair.jsonl) and assigns each attempt shaped credit
+  # from the REAL per-check pass-count DELTA vs its predecessor (progress rewarded, regression penalized),
+  # bounded STRICTLY below end-to-end correctness. It alters no training path (it emits a plan a
+  # trainer/replay can weight by). No model scores anything — the "process" is the EXECUTED check-vector
+  # trajectory. Run: forgeloop process-data [--config configs/training.yaml] [--cap C] [--regression-penalty P].
+  # process_cap: 1.5                # max magnitude of a single attempt's process credit (strictly below all_pass 10.0)
+  # process_regression_penalty: 1.0 # extra multiplier on the regression (negative) side; floored at 1.0
   # --- Frontier curriculum (OPTIONAL, OFF by default) ---
   # The `forgeloop curriculum` subcommand takes its inputs entirely from the CLI (--bench / --out /
   # --dead-floor) and needs NO config keys to run. These commented keys are ONLY a convenience anchor if

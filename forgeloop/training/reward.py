@@ -45,6 +45,15 @@ class RewardWeights:
     # speed is a pure tie-breaker among already-correct patches and can never rival correctness. ---
     efficiency: bool = False      # when True + group_durations given + all-pass, add bounded speed bonus
     efficiency_cap: float = 1.5   # max efficiency contribution; forced < minimal_diff (2.0) by combine_efficiency
+    # --- Batch-9 Upgrade 2: executed STEP/STAGE credit (OFF by default; ADDITIVE). The verifier runs
+    # SETUP stages (deps/build/lint) BEFORE the graded checks; per_check EXCLUDES them, so a patch that
+    # gets the build to COMPILE / setup to SUCCEED but then fails a test earns ZERO credit for that real
+    # progress up the toolchain. When True + NOT all-pass, fold in reward_step.combine_stage bounded,
+    # ANCHORED credit for the is_setup stages that executed GREEN. stage_credit_cap MUST be strictly
+    # < per_check (combine_stage clamps it there regardless): stage progress is worth LESS than passing
+    # a graded check, and far below all_pass. A pure tie-breaker among not-all-pass attempts. No model. ---
+    stage_credit: bool = False    # when True + NOT all-pass, add bounded credit for setup stages that ran GREEN
+    stage_credit_cap: float = 1.8  # max stage contribution; forced < per_check (2.0) by combine_stage (0.9*per_check)
 
 
 @dataclass
@@ -99,6 +108,12 @@ def score_completion(task, completion_text: str, sandbox,
     # runner via time.monotonic()). Only consumed by the OFF-by-default efficiency reward below; kept
     # on the RewardResult so train_grpo can aggregate the ALL-PASS members' total seconds per group.
     check_durations = [(c.command, getattr(c, "duration_s", 0.0)) for c in checks if not c.is_setup]
+    # Batch-9 Upgrade 2: capture the executed SETUP-stage outcomes (is_setup True) so stage credit can
+    # reward intermediate stages that ran GREEN. run_verifier aborts on the first setup failure, so these
+    # are a green prefix optionally followed by the one stage that failed. Captured unconditionally
+    # (cheap, no behavior change); only CONSUMED below when w.stage_credit is set. Distinct from
+    # per_check, whose (command, passed) 2-tuple shape is unchanged.
+    stage_outcomes = [(c.command, c.passed) for c in checks if c.is_setup]
     verdict = hidden_mod.evaluate_results(checks)
     # per-check partial credit stays as today: every non-setup check that passed (visible OR hidden).
     n_pass = sum(1 for c in checks if c.passed and not c.is_setup)
@@ -199,6 +214,25 @@ def score_completion(task, completion_text: str, sandbox,
             cap=w.efficiency_cap)
         comp["efficiency"] = _eff_total - reward
         reward = _eff_total
+
+    # --- Batch-9 Upgrade 2: bounded, ANCHORED executed-stage credit (only when enabled AND NOT all-pass).
+    # Credits SETUP/BUILD stages that ran GREEN so a patch that got the build to compile / setup to
+    # succeed but then failed a graded test earns real credit for that toolchain progress. Grounded
+    # entirely in executed stage outcomes (no model). combine_stage clamps the contribution STRICTLY
+    # below one per_check bonus (<< all_pass), and is a no-op for an all-pass patch, so it can never
+    # reorder a fully-correct patch below an incorrect one — a pure tie-breaker among not-all-pass
+    # attempts. Unlike the dense/efficiency terms it needs NO group data, so it folds in per-completion.
+    # Placed after the dense/efficiency blocks to sit adjacent to the other bounded shaping terms;
+    # double-guarded (`and not passed` PLUS combine_stage's own all_pass no-op) so an all-pass patch is
+    # never touched. Byte-identical when the flag is off.
+    if getattr(w, "stage_credit", False) and not passed:
+        from forgeloop.training import reward_step
+        _stage_term = reward_step.stage_credit(stage_outcomes, w.stage_credit_cap)
+        _stage_total = reward_step.combine_stage(
+            reward, _stage_term, all_pass=passed, per_check_bonus=w.per_check,
+            cap=w.stage_credit_cap)
+        comp["stage_credit"] = _stage_total - reward
+        reward = _stage_total
 
     return RewardResult(total=reward, passed=passed, checks_passed=n_pass,
                         checks_total=n_total, failure_type=failure_type,
