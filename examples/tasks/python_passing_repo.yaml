@@ -1,0 +1,30 @@
+task_id: python-passing-repo
+repo_url: ./examples/passing_repo         # path is resolved from the CWD (run from project root)
+base_commit: HEAD
+language: python
+task_type: bug_fix
+
+# GREEN-BASE audit target. Unlike python_empty_input (whose base is intentionally RED so it is a
+# solvable bug-fix task), this repo already PASSES `python test_parser.py` at HEAD. That green base
+# is what lets `verify-verifier` run mutation scoring — and therefore the per-check discriminativeness
+# breakdown (Upgrade 2) — because both need a known-good passing reference to mutate. Use this task to
+# see the mutation kill matrix and the redundant/weak check report populated.
+issue_text: |
+  Audit target — parser.py returns the leading integer of a comma-separated string and returns
+  None for empty input. The base is already GREEN under `python test_parser.py`. ALL PASS on success.
+
+allowed_paths:
+  - parser.py
+forbidden_paths:
+  - test_parser.py
+
+verifier:
+  checks:
+    - python test_parser.py
+
+limits:
+  max_attempts: 1
+  timeout_seconds: 120
+  max_cost_usd: 0.0
+
+sandbox: local

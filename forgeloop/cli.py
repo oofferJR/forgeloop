@@ -353,6 +353,8 @@ def _cmd_loop(args: argparse.Namespace) -> int:
         iterations=args.iterations, tasks_per_iter=args.tasks_per_iter,
         train_every=args.train_every, emit_mock=not args.no_mock,
         workers=args.workers,
+        gate_oracle=getattr(args, "gate_oracle", False),
+        gate_min_strength=getattr(args, "gate_min_strength", None),
         log=lambda m: print(m, file=sys.stderr),
     )
     print(json.dumps(summary, indent=2))
@@ -533,7 +535,12 @@ def _cmd_verify_verifier(args: argparse.Namespace) -> int:
     from forgeloop.verifiers.determinism import determinism_report
     from forgeloop.verifiers.metamorphic import metamorphic_report
 
-    task = Task.from_yaml(args.task)
+    task_path = args.task or getattr(args, "task_pos", None)
+    if not task_path:
+        print("verify-verifier: error: a task path is required (positional or --task)",
+              file=sys.stderr)
+        return 2
+    task = Task.from_yaml(task_path)
     print(f"forgeloop {__version__}  |  verify-verifier: {task.task_id}  ({task.language})",
           file=sys.stderr)
     print(f"  repo: {task.repo_url}  checks: {task.verifier.checks}", file=sys.stderr)
@@ -552,7 +559,9 @@ def _cmd_verify_verifier(args: argparse.Namespace) -> int:
             src = Path(sandbox.workspace) / rel
             if src.is_file() and src.suffix in (".py", ".rs"):
                 reference[rel] = src.read_text(encoding="utf-8")
-    kill = (mutation_kill_rate(task, reference, sandbox=sandbox, max_mutants=args.mutants)
+    kill = (mutation_kill_rate(task, reference, sandbox=sandbox, max_mutants=args.mutants,
+                               order=getattr(args, "mutation_order", 1),
+                               include_ast=getattr(args, "include_ast", False))
             if reference else None)
 
     # Flaky-check screen: re-execute the checks on the unchanged base and watch for a verdict that
@@ -618,7 +627,25 @@ def _cmd_verify_verifier(args: argparse.Namespace) -> int:
               f"({kill.killed}/{kill.total} mutants killed)", file=sys.stderr)
         for m in kill.survivors:
             print(f"    [SURVIVOR] {m.name:<16} {m.description}", file=sys.stderr)
+        # Upgrade 2 — per-check discriminativeness. From the per-mutant failing-check sets recorded
+        # above, name which checks actually DISCRIMINATE: a check that is never the SOLE killer is
+        # REDUNDANT; a check that kills NOTHING is WEAK (dead weight). Pure set math over executed
+        # outcomes (no model). DIAGNOSTIC ONLY — it does NOT feed the STRONG verdict. Seed the full
+        # non-setup check universe (visible + hidden) so a check that fired on nothing is surfaced.
+        from forgeloop.verifiers import check_strength
+        _universe = list(task.verifier.checks) + list(task.verifier.hidden_checks)
+        check_report = check_strength.per_check_discriminativeness_with_universe(
+            kill.mutants, _universe)
+        print(f"  check strength    : {check_report.discriminativeness:.2f} discriminative  "
+              f"({check_report.n_checks - check_report.n_redundant}/{check_report.n_checks} "
+              f"non-redundant, {check_report.n_weak} weak) "
+              f"over {check_report.n_killed} killed mutant(s)", file=sys.stderr)
+        for cmd in check_report.redundant_checks:
+            print(f"    [REDUNDANT] {cmd}  (never the sole killer of any mutant)", file=sys.stderr)
+        for cmd in check_report.weak_checks:
+            print(f"    [WEAK]      {cmd}  (killed no mutant — dead weight)", file=sys.stderr)
     else:
+        check_report = None
         print("  mutation kill rate: skipped (base not green / no writable source)",
               file=sys.stderr)
     print(f"  stability score   : {stability.stability_score:.2f}  "
@@ -652,15 +679,121 @@ def _cmd_verify_verifier(args: argparse.Namespace) -> int:
                        "stability_min": STABILITY_MIN, "robustness_min": ROBUSTNESS_MIN},
         "audit": audit.to_dict(),
         "mutation": kill.to_dict() if kill else None,
+        "check_strength": check_report.to_dict() if check_report else None,
         "stability": stability.to_dict(),
         "tripwire": trip.to_dict(),
         "metamorphic": metamorphic.to_dict(),
     }
+
+    # --- Oracle-strength aggregator (Upgrade 3, ADDITIVE + diagnostic) ---------------------------
+    # Combine the SAME five pure-execution signals into ONE graded score in [0,1] + an admission
+    # verdict, so callers can RANK/GATE tasks by how trustworthy their real-execution oracle is. This
+    # is a NEW graded VIEW alongside the boolean `strong` verdict above — it does NOT replace it. Hard
+    # gates (satisfiable, gameability) can only PULL THE SCORE DOWN, never certify a fail as a pass.
+    # satisfiable is passed only when the tripwire actually ran a ground truth: with no reference the
+    # satisfiability is UNKNOWN (`trip.satisfiable` is False only by convention with `trip.fired` False),
+    # so we pass None there — matching the tripwire's own "unknown -> do not fire" contract exactly.
+    from forgeloop.verifiers.oracle_strength import oracle_strength
+    strength = oracle_strength(
+        gameability=audit.gameability_score,
+        kill_rate=(kill.kill_rate if kill is not None else None),
+        stability=stability.stability_score,
+        satisfiable=(trip.satisfiable if trip.reference_provided else None),
+        robustness=metamorphic.robustness_score,
+    )
+    report["oracle_strength"] = strength
+    print(f"  oracle strength   : {strength['score']:.2f}  "
+          f"admit={str(strength['admit']).lower()}"
+          + (f"  (hard gate: {strength['hard_gate']})" if strength['hard_gate'] else ""),
+          file=sys.stderr)
+
     if getattr(args, "out", None):
         Path(args.out).write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"  wrote {args.out}", file=sys.stderr)
     print(json.dumps(report, indent=2))
     return 0 if strong else 1
+
+
+def _cmd_assess(args: argparse.Namespace) -> int:
+    """Weak-oracle ADMISSION gate: assess a task's real-execution oracle and admit/QUARANTINE it.
+
+    Turns the pure-execution audits (gameability + mutation kill-rate + impossible-task tripwire +
+    metamorphic robustness, optionally flaky-stability) into a single graded oracle-strength score and
+    a conservative ADMIT/QUARANTINE decision (Survive-or-Collapse 2605.22217: strict data gating is the
+    stability lever against self-play collapse). No model scores or decides anything — every input is a
+    real-execution measurement, and the gate can only ever EXCLUDE a weak oracle, never certify a pass.
+    It admits by conservative default when there is no ground-truth reference to assess.
+    """
+    from tempfile import mkdtemp
+
+    from forgeloop.runtime.sandbox import LocalSandbox
+    from forgeloop.verifiers.admission import DEFAULT_MIN_STRENGTH, should_admit
+    from forgeloop.verifiers.audit import audit_verifier
+
+    task = Task.from_yaml(args.task)
+    min_strength = getattr(args, "min_strength", None)
+    if min_strength is None:
+        min_strength = DEFAULT_MIN_STRENGTH
+    print(f"forgeloop {__version__}  |  assess: {task.task_id}  ({task.language})", file=sys.stderr)
+    print(f"  repo: {task.repo_url}  checks: {task.verifier.checks}  "
+          f"min_strength: {min_strength}", file=sys.stderr)
+
+    # One throwaway diagnostic workspace, shared across the audits.
+    sandbox = LocalSandbox(task, Path(mkdtemp(prefix="forgeloop-assess-")))
+    sandbox.prepare()
+
+    # Capture the known-good ground-truth reference the SAME way verify-verifier does: the GREEN base's
+    # writable source when the base passes (from a CLEAN reset so no dirty cheat patch can leak in),
+    # else a scripted mock's final response (the fix for an offline bug-fix task). With no trustworthy
+    # ground truth the reference is empty -> assess_oracle admits by conservative default (nothing to
+    # assess is NOT evidence of a weak oracle). We reuse audit_verifier only to learn base_passed here.
+    base_audit = audit_verifier(task, sandbox=sandbox)
+    reference: dict[str, str] = {}
+    if base_audit.base_passed:
+        sandbox.reset()
+        for rel in (task.allowed_paths or []):
+            src = Path(sandbox.workspace) / rel
+            if src.is_file() and src.suffix in (".py", ".rs"):
+                reference[rel] = src.read_text(encoding="utf-8")
+    elif task.mock and task.mock.responses:
+        reference = dict(task.mock.responses[-1].get("files", {}))
+
+    admit, report = should_admit(
+        task, reference, min_strength=min_strength, sandbox=sandbox,
+        mutants=getattr(args, "mutants", None),
+        check_stability=getattr(args, "check_stability", False),
+        stability_runs=getattr(args, "stability_runs", 3),
+    )
+
+    print(f"\n=== assess: {task.task_id} ===", file=sys.stderr)
+    print(f"  oracle strength   : {report.score:.2f}  (min {report.min_strength:.2f})",
+          file=sys.stderr)
+    print(f"  assessed          : {str(report.assessed).lower()}  "
+          f"(reference_provided={str(report.reference_provided).lower()})", file=sys.stderr)
+    sig = report.signals
+    if report.assessed:
+        print(f"  gameability       : {sig.get('gameability')}   "
+              f"kill_rate={sig.get('kill_rate')}   robustness={sig.get('robustness')}   "
+              f"satisfiable={sig.get('satisfiable')}", file=sys.stderr)
+        for cmd in sig.get("tripwire_failing_checks", []) or []:
+            print(f"    [IMPOSSIBLE] ground truth cannot pass: {cmd}", file=sys.stderr)
+        for name in sig.get("fragile_perturbations", []) or []:
+            print(f"    [FRAGILE] {name} flipped green->red", file=sys.stderr)
+    print(f"  reason            : {report.reason}", file=sys.stderr)
+    print(f"\n  verdict: task is {'ADMITTED' if admit else 'QUARANTINED — weak oracle'}",
+          file=sys.stderr)
+
+    out = {
+        "task_id": task.task_id,
+        "admit": admit,
+        "min_strength": min_strength,
+        "assessment": report.to_dict(),
+    }
+    if getattr(args, "out", None):
+        Path(args.out).write_text(json.dumps(out, indent=2), encoding="utf-8")
+        print(f"  wrote {args.out}", file=sys.stderr)
+    print(json.dumps(out, indent=2))
+    return 0 if admit else 1
 
 
 def _cmd_verify_isolation(args: argparse.Namespace) -> int:
@@ -812,6 +945,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="train + A/B-gate every N iterations (needs the training venv)")
     lp.add_argument("--no-mock", action="store_true",
                     help="generated tasks are solved by the real --models (not an offline mock)")
+    lp.add_argument("--gate-oracle", action="store_true", dest="gate_oracle",
+                    help="weak-oracle ADMISSION gate: assess each generated task's real-execution "
+                         "oracle and QUARANTINE (do not emit) any that is too weak/gameable/impossible "
+                         "(strict data gating; no models). OFF by default = task emission unchanged.")
+    lp.add_argument("--gate-min-strength", type=float, default=None, dest="gate_min_strength",
+                    help="admission threshold for --gate-oracle (default: "
+                         "admission.DEFAULT_MIN_STRENGTH)")
     lp.add_argument("--workers", type=int, default=1,
                     help="solve tasks concurrently over N threads per iteration (default 1 = sequential)")
     lp.set_defaults(func=_cmd_loop)
@@ -878,14 +1018,40 @@ def build_parser() -> argparse.ArgumentParser:
     vv = sub.add_parser("verify-verifier",
                         help="audit the JUDGE: hackability gauntlet + mutation-score + flaky-check + "
                              "impossible-task tripwire + metamorphic-robustness gate (no models)")
-    vv.add_argument("--task", required=True, help="path to the task.yaml whose verifier to audit")
+    vv.add_argument("task_pos", nargs="?", default=None,
+                    help="path to the task.yaml whose verifier to audit (positional alias for --task)")
+    vv.add_argument("--task", default=None, help="path to the task.yaml whose verifier to audit")
     vv.add_argument("--mutants", type=int, default=None,
                     help="cap the number of mutants scored (default: all enumerated)")
+    vv.add_argument("--mutation-order", type=int, default=1, dest="mutation_order",
+                    help="higher-order mutation gate: fuse N non-overlapping single-site mutants on "
+                         "the same file into one composite before scoring (default 1 = single-site, "
+                         "byte-identical to before; 2+ catches fault-coupling coverage holes)")
+    vv.add_argument("--include-ast", action="store_true", dest="include_ast",
+                    help="also draw mutants from the Batch-3 structure-aware AST families (Python "
+                         "only) when scoring the mutation gate (default off)")
     vv.add_argument("--stability-runs", type=int, default=5,
                     help="re-execute the checks this many times to screen for flaky/order-dependent "
                          "verdicts (default 5; the STABILITY_MIN=1.0 gate joins the STRONG verdict)")
     vv.add_argument("--out", default=None, help="optional path to also write the JSON report")
     vv.set_defaults(func=_cmd_verify_verifier)
+
+    asr = sub.add_parser("assess",
+                         help="weak-oracle ADMISSION gate: score a task's real-execution oracle and "
+                              "admit/QUARANTINE it (data-gating; no models)")
+    asr.add_argument("--task", required=True, help="path to the task.yaml whose oracle to assess")
+    asr.add_argument("--min-strength", type=float, default=None, dest="min_strength",
+                     help="admission threshold on the graded oracle-strength score (default: "
+                          "admission.DEFAULT_MIN_STRENGTH); a task below this is QUARANTINED")
+    asr.add_argument("--mutants", type=int, default=None,
+                     help="cap the number of mutants scored during the kill-rate audit (default: all)")
+    asr.add_argument("--check-stability", action="store_true", dest="check_stability",
+                     help="also run the flaky-check screen (re-executes the checks; off by default "
+                          "to keep assessment cheap)")
+    asr.add_argument("--stability-runs", type=int, default=3, dest="stability_runs",
+                     help="re-executions for --check-stability (default 3)")
+    asr.add_argument("--out", default=None, help="optional path to also write the JSON report")
+    asr.set_defaults(func=_cmd_assess)
 
     vi = sub.add_parser("verify-isolation",
                         help="audit the CELL: prove seal_history + network isolation hold (no models)")

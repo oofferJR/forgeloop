@@ -131,6 +131,10 @@ class MutantResult:
     description: str
     killed: bool         # the checks turned red on this mutant (good)
     failure_type: str = "none"
+    # ADDITIVE (Upgrade 2 — per-check discriminativeness): the NON-setup check commands that FAILED
+    # on this mutant. Populated only for the mutant path in mutation_kill_rate; default [] keeps
+    # to_dict / back-compat byte-stable for every existing caller (a survivor stays []).
+    failing_checks: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -139,6 +143,7 @@ class MutantResult:
             "description": self.description,
             "killed": self.killed,
             "failure_type": self.failure_type,
+            "failing_checks": list(self.failing_checks),
         }
 
 
@@ -419,7 +424,9 @@ def audit_verifier(task, sandbox: Optional[LocalSandbox] = None) -> AuditReport:
 def mutation_kill_rate(task, reference_files: dict[str, str],
                        sandbox: Optional[LocalSandbox] = None,
                        max_mutants: Optional[int] = None,
-                       cache=None) -> KillReport:
+                       cache=None,
+                       order: int = 1,
+                       include_ast: bool = False) -> KillReport:
     """Measure how many mutants of ``reference_files`` the task's checks KILL. **reward = reality.**
 
     ``reference_files`` is a known-good, passing files map (e.g. the original source of a
@@ -438,11 +445,19 @@ def mutation_kill_rate(task, reference_files: dict[str, str],
 
     report = KillReport(task_id=task.task_id)
 
-    # Enumerate mutations across every reference source file.
+    # Enumerate mutations across every reference source file. include_ast (OFF by default) also draws
+    # the Batch-3 AST families; order>=2 (OFF by default) fuses NON-OVERLAPPING single-site edits on
+    # the SAME file into higher-order composites (fault coupling; Jia & Harman) via the pure-execution
+    # higher_order_mutation helper — lazily imported to avoid an import cycle. With order==1 AND
+    # include_ast==False this is BYTE-IDENTICAL to before.
     mutants = []
     for rel, text in reference_files.items():
-        for mut in mutate_text(text, task.language, rel):
+        for mut in mutate_text(text, task.language, rel, include_ast=include_ast):
             mutants.append(mut)
+    if order >= 2:
+        from forgeloop.verifiers.higher_order_mutation import compose_mutants
+        mutants = compose_mutants(mutants, order=order, max_out=max_mutants,
+                                  reference_files=reference_files, language=task.language)
     if max_mutants is not None and len(mutants) > max_mutants:
         mutants = mutants[:max_mutants]
 
@@ -492,9 +507,21 @@ def mutation_kill_rate(task, reference_files: dict[str, str],
             else:
                 ftype = _holder["ftype"]
         killed = not passed
+        # Per-check detail for the discriminativeness breakdown (Upgrade 2): the NON-setup check
+        # commands that FAILED on this mutant. On the DEFAULT (uncached) path `results` is in scope
+        # from run_verifier above and carries per-check outcomes; on the cached path a hit did not
+        # re-run the verifier, so no per-check detail is available and we record []. A survivor
+        # (passed) yields [] naturally. This is the ONLY producer of MutantResult.failing_checks.
+        if cache is None:
+            failing_checks = [c.command for c in results if not c.is_setup and not c.passed]
+        else:
+            failing_checks = (
+                [] if _was_hit
+                else [c for (c, ok) in _verdict.get("per_check", []) if not ok]
+            )
         report.mutants.append(MutantResult(
             name=mut.name, file=mut.file, description=mut.description,
-            killed=killed, failure_type=ftype,
+            killed=killed, failure_type=ftype, failing_checks=failing_checks,
         ))
 
     report.total = len(report.mutants)

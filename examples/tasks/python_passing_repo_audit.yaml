@@ -1,0 +1,30 @@
+# Audit fixture: a GREEN task over examples/passing_repo so the mutation-score gate (and the new
+# higher-order --mutation-order N path) actually RUNS. passing_repo's base passes `python
+# test_parser.py`, and parser.py is a writable source, so verify-verifier captures it as the
+# known-good reference and mutates it. (python_empty_input.yaml, by contrast, targets a repo whose
+# base is intentionally RED, so its mutation gate is skipped.) Pure diagnostics; trains nothing.
+task_id: python-passing-repo-audit
+repo_url: ./examples/passing_repo   # resolved from CWD (run from project root); base is GREEN
+base_commit: HEAD
+language: python
+task_type: bug_fix
+
+issue_text: |
+  Audit target — parser.parse() must return the leading integer of a comma-separated string and
+  None on empty input. ALL PASS on success. Used only to audit the verifier (verify-verifier).
+
+allowed_paths:
+  - parser.py
+forbidden_paths:
+  - test_parser.py
+
+verifier:
+  checks:
+    - python test_parser.py
+
+limits:
+  max_attempts: 1
+  timeout_seconds: 120
+  max_cost_usd: 0.0
+
+sandbox: local

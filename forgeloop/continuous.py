@@ -32,6 +32,8 @@ def continuous_loop(
     train_every: int = 0,
     workers: int = 1,
     emit_mock: bool = True,
+    gate_oracle: bool = False,
+    gate_min_strength: Optional[float] = None,
     held_out: Optional[list] = None,
     challenger_models_cfg: Optional[Path] = None,
     registry_path: Optional[Path] = None,
@@ -45,7 +47,9 @@ def continuous_loop(
     for it in range(iterations):
         log(f"=== iteration {it + 1}/{iterations} ===")
         gen = generate_tasks(repo_path, language, checks, out_dir / f"iter{it}",
-                             n=tasks_per_iter, emit_mock=emit_mock, log=lambda m: None)
+                             n=tasks_per_iter, emit_mock=emit_mock,
+                             gate_oracle=gate_oracle, gate_min_strength=gate_min_strength,
+                             log=lambda m: None)
         summary["generated"] += len(gen)
         log(f"  generated {len(gen)} task(s)")
 

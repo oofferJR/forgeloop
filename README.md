@@ -260,6 +260,51 @@ Human summary goes to stderr, machine JSON to stdout. Exit 0 if the judge looks 
 1.0, kill rate >= 0.5, stability 1.0, tripwire not fired, and robustness 1.0), else 1. A weak verifier
 is fixed BEFORE training, never patched with a model-as-judge.
 
+**Deeper, graded, and actionable (all ADDITIVE, OFF by default — the STRONG verdict is untouched):**
+
+- **Higher-order (combinatorial) mutation** — `--mutation-order N` (default 1) fuses `N`
+  non-overlapping single-site mutants on the same file into one composite before scoring, catching
+  *fault-coupling* coverage holes a check can hide when it catches each fault alone but misses their
+  composition (Jia & Harman). `--include-ast` also draws the structure-aware AST bug families. Default
+  `--mutation-order 1` is byte-identical to the single-site gate.
+- **Per-check discriminativeness** (`report["check_strength"]`) — pure set math over the executed kill
+  matrix names *which* checks pull weight: a check that is never the SOLE killer of any mutant is
+  **redundant**; one that kills nothing is **weak** (dead weight). `discriminativeness` is the fraction
+  of non-redundant checks. Diagnostic only — it never changes the verdict, it only *names* the offenders.
+- **Oracle-strength aggregator** (`report["oracle_strength"]`) — combines the same five pure-execution
+  signals into ONE graded `score` in `[0,1]` plus an `admit` verdict, so callers can RANK tasks or pick
+  the strongest of several variants. Two hard gates (a fired tripwire, or gameability < 1.0) can only
+  pull the score to 0; the rest is a weighted convex blend of the available graded signals (a missing
+  signal is dropped, never counted as 0). It rides ALONGSIDE the boolean STRONG verdict, never replaces it.
+
+```bash
+# green-base audit fixture, so the mutation gate (and the breakdowns) actually run
+forgeloop verify-verifier --task examples/tasks/python_passing_repo_audit.yaml
+# harder population: fuse pairs + draw the AST families
+forgeloop verify-verifier --task examples/tasks/python_passing_repo_audit.yaml --mutation-order 2 --include-ast
+```
+
+### Data-gating the pool (`assess`) — quarantine weak-oracle tasks
+
+Measuring oracle strength is only half the job; the actionable form is to keep a weak-oracle task OUT
+of the training pool (Survive-or-Collapse 2605.22217: strict data gating is the sufficient stability
+lever against self-play collapse). `assess` turns the audits into an admit/QUARANTINE decision:
+
+```bash
+forgeloop assess --task examples/tasks/<task>.yaml [--min-strength 0.6] [--mutants 50] [--check-stability]
+```
+
+It assembles the pure-execution signals for the task + its known-good ground truth and admits the task
+iff its graded oracle strength clears `--min-strength`; a too-weak / gameable / impossible oracle is
+QUARANTINED. Exit 0 = admitted, 1 = quarantined. **The one inviolable rule:** the gate may only ever
+EXCLUDE a weak oracle — it NEVER certifies a fail as a pass, NEVER admits a weak oracle as strong, and
+consults no model (every input is the real toolchain's verdict). With no ground-truth reference to
+assess it ADMITS by conservative default (nothing to assess is not evidence of a weak oracle).
+
+The generator wires the same gate in-line: `forgeloop loop --gate-oracle [--gate-min-strength F]` (and
+`generate_tasks(..., gate_oracle=True)`) assesses each freshly-minted task and quarantines a weak one
+before it is ever emitted. OFF by default — without `--gate-oracle`, task emission is byte-identical.
+
 ## Ingestion — tasks from the real world
 
 Beyond synthetic bug-injection (`generate`), forgeloop can mint tasks from real sources.

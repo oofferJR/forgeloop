@@ -945,3 +945,86 @@ identical execution is served from a memo instead of re-run.
 
 `best_of_n_execution(..., cache=None)` and `mutation_kill_rate(..., cache=None)` take an optional cache;
 the default None everywhere is byte-identical. Covered offline by `tests/test_verify_cache.py`.
+
+---
+
+## Measuring AND acting on verifier quality (pure execution, zero models, OFF by default)
+
+Everything below is ADDITIVE and OFF by default: the `verify-verifier` STRONG boolean, its exit code,
+and `generate_tasks` emission are BYTE-IDENTICAL unless a new flag is explicitly turned on. No module
+here runs torch/transformers/network — each has a subprocess purity test asserting torch/numpy never
+land in `sys.modules` on import. Nothing lets a model score, gate, or decide correctness; a gate may
+only ever EXCLUDE a task whose real-execution oracle is too weak to trust.
+
+### Higher-order (combinatorial) mutation gate
+
+The Batch-1 mutation gate measures how many **single-site** mutants the checks kill — blind to *fault
+coupling* (Jia & Harman, arXiv 1608.02436): a check can catch each single fault yet miss their
+composition. `forgeloop/verifiers/higher_order_mutation.py` fuses `order` NON-OVERLAPPING single-site
+mutants **on the same file** into one composite (line-splicing each edit's changed lines onto the shared
+reference so every edit lands; Python composites must still `ast.parse`) and runs each through the
+**real** verifier — the same reset → materialize-reference → overlay → `run_verifier` → `classify`
+path the single-site gate uses. `compose_mutants(...)` reuses `ast_mutations.combine_mutations` for the
+k=2 case and generalizes to `order>=3` and mixed regex+AST pairs; line-count-changing families
+(`remove_*`/`delete_statement`) don't compose (they'd shift line indices) and still contribute at order 1.
+
+`verify-verifier` gains `--mutation-order N` (default 1 = single-site, byte-identical) and `--include-ast`
+(also draw the AST families). `audit.mutation_kill_rate` gains matching OFF-by-default `order=1` /
+`include_ast=False` kwargs. On `examples/passing_repo` the added signal is concrete: order-2 + AST lifts
+the scored population from 6 single-site mutants to 13 composites. Covered by
+`tests/test_higher_order_mutation.py`.
+
+### Per-check discriminativeness breakdown
+
+The mutation gate reports ONE aggregate kill-rate; it hides *which* checks do the work.
+`forgeloop/verifiers/check_strength.py` turns the per-mutant, per-check kill matrix into a breakdown with
+pure set math: for each non-setup check, over the KILLED mutants, `total_kills` (mutants it failed on)
+and `unique_kills` (mutants it was the SOLE failing check for) — from which **redundant**
+(`unique_kills == 0`, never the sole killer) and **weak** (`total_kills == 0`, killed nothing) follow.
+`discriminativeness` is the fraction of non-redundant checks. It needs the per-mutant detail:
+`MutantResult` carries an additive `failing_checks` list populated by `mutation_kill_rate` from the real
+`run_verifier` results; the CLI seeds the full visible+hidden check universe so a check that fired on
+*nothing* is still surfaced as weak. It appears in `report["check_strength"]` (null when mutation scoring
+was skipped, e.g. base not green). **Diagnostic only — it never changes the STRONG verdict**; it only
+names redundant/weak checks. Covered by `tests/test_check_strength.py`.
+
+### Oracle-strength aggregator — the graded [0,1] view
+
+`verify-verifier` ANDs its five signals into a single STRONG boolean (the right SHIP gate) but throws
+away ordering. `forgeloop/verifiers/oracle_strength.py` adds the complementary GRADED view: one `score`
+in `[0,1]` plus an `admit` verdict, so callers can RANK tasks or pick the strongest of several variants.
+`oracle_strength(gameability, kill_rate=None, stability=None, satisfiable=None, robustness=None,
+discriminativeness=None, weights=None)` evaluates **two hard gates first** — a fired tripwire
+(`satisfiable is False`) or a certified cheat (`gameability < 1.0`) force `score=0.0`, `admit=False`, and
+name the gate — then a **weighted convex blend** of the AVAILABLE graded signals (a missing/`None` signal
+is DROPPED and the weights renormalized over the present ones, so absence can never inflate OR deflate
+the score). `admit` is a conservative threshold (`ADMIT_THRESHOLD = 0.85`) AND all hard gates passing.
+`verify_verifier_strength(report)` reads a saved `verify-verifier` JSON report and computes the same
+score (honoring the tripwire's `reference_provided` so an UNKNOWN satisfiability maps to `None`, not a
+hard gate). It rides ALONGSIDE the boolean STRONG verdict as `report["oracle_strength"]` — it does NOT
+replace it. Covered by `tests/test_oracle_strength.py`.
+
+### Weak-oracle ADMISSION gate (`assess` / `--gate-oracle`) — turn measurement into ACTION
+
+The actionable form of "audit the judge" is to keep a weak-oracle task OUT of the pool (Survive-or-Collapse
+arXiv 2605.22217: strict data gating is the sufficient stability lever against self-play collapse).
+`forgeloop/verifiers/admission.py` assembles the pure-execution signals for a task + its known-good
+ground truth (gameability, mutation kill-rate, impossible-task tripwire, metamorphic robustness, and
+optionally flaky-stability), combines them into a graded score (via the `oracle_strength` aggregator,
+with a conservative built-in fallback), and returns an `AdmissionReport` with an admit/QUARANTINE
+decision. `should_admit(task, reference_files, min_strength=...)` is the `(bool, report)` gate.
+
+- **`forgeloop assess --task <t> [--min-strength F] [--mutants N] [--check-stability]`** — assess one
+  task's oracle and admit/quarantine it. Exit 0 = admitted, 1 = quarantined. JSON on stdout, human
+  summary on stderr. Captures the ground-truth reference the same way `verify-verifier` does (green
+  base's writable source, else a mock's final response); with no reference it ADMITS by conservative
+  default. Covered by `tests/test_admission.py`.
+- **`forgeloop loop --gate-oracle [--gate-min-strength F]`** (and `generate_tasks(..., gate_oracle=True,
+  gate_min_strength=F)`) — assess each freshly-minted task on its ORIGINAL (passing) source and
+  QUARANTINE a weak one *before it is emitted* (its task_dir is discarded, a `[quarantine]` reason
+  logged). **OFF by default: without `--gate-oracle` the generated tasks are byte-identical.**
+
+**The one inviolable rule** (the whole ForgeLoop thesis): the gate can only ever EXCLUDE a task whose
+real-execution oracle is too weak to trust. It NEVER certifies a failing patch as a pass, NEVER admits a
+weak oracle as strong, and there is NO model anywhere — every input is the verdict of the REAL toolchain
+on the task's own ground truth / mutants / cheats.

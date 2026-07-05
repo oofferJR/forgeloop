@@ -145,12 +145,25 @@ def generate_tasks(
     backtranslate: bool = False,
     provider=None,
     include_ast: bool = False,
+    gate_oracle: bool = False,
+    gate_min_strength: float | None = None,
     log=print,
 ) -> list[GeneratedTask]:
     """Generate up to `n` verified bug-injection tasks from a passing repo.
 
     Returns the list of GeneratedTask actually emitted (each one verified to FAIL in
     its buggy seed state). Returns [] if the clean repo does not pass the checks.
+
+    ``gate_oracle`` (OFF by default) turns on the weak-oracle ADMISSION gate
+    (:mod:`forgeloop.verifiers.admission`): before a verified task is emitted, its real-execution
+    oracle is assessed on the task + its known-good ground truth (the ORIGINAL source), and a task
+    whose oracle is too weak / gameable / impossible is QUARANTINED (skipped, not emitted) —
+    Survive-or-Collapse (2605.22217): strict data gating is the sufficient stability lever against
+    self-play collapse. The gate can only ever EXCLUDE a weak oracle; it never certifies a pass and
+    consults no model (every signal is the real toolchain's verdict on the task's own ground
+    truth/mutants/cheats). With ``gate_oracle=False`` (the default) NO admission audit runs and task
+    emission is BYTE-IDENTICAL to before. ``gate_min_strength`` overrides the admission threshold
+    (default: ``admission.DEFAULT_MIN_STRENGTH``).
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -273,6 +286,23 @@ def generate_tasks(
             yaml.safe_dump(task_obj, sort_keys=False, default_flow_style=False),
             encoding="utf-8",
         )
+
+        # Weak-oracle ADMISSION gate (OFF by default). Assess THIS task's real-execution oracle on its
+        # known-good ground truth (the ORIGINAL, passing source) and QUARANTINE it if the oracle is too
+        # weak / gameable / impossible — strict data gating against self-play collapse (2605.22217). The
+        # gate only ever EXCLUDES; it never certifies a pass and runs no model. When it quarantines, we
+        # discard the just-written task_dir so a rejected task leaves no artifact. Lazy import keeps the
+        # generator's default import surface (and behavior) byte-identical when gate_oracle is off.
+        if gate_oracle:
+            from forgeloop.verifiers.admission import DEFAULT_MIN_STRENGTH, should_admit
+            _thr = gate_min_strength if gate_min_strength is not None else DEFAULT_MIN_STRENGTH
+            emitted_task = Task.from_yaml(task_yaml)
+            gate_reference = {mut.file: originals[mut.file]}
+            admit, admission = should_admit(emitted_task, gate_reference, min_strength=_thr)
+            if not admit:
+                log(f"  [quarantine] {task_id} — {admission.reason}")
+                shutil.rmtree(task_dir, ignore_errors=True)
+                continue
 
         gt = GeneratedTask(
             task_id=task_id,
