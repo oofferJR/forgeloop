@@ -875,6 +875,33 @@ def _cmd_verify_isolation(args: argparse.Namespace) -> int:
     return 0 if sealed else 1
 
 
+def _cmd_ui(args: argparse.Namespace) -> int:
+    from forgeloop import ui
+
+    return ui.interactive_menu(force_plain=getattr(args, "plain", False))
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    from forgeloop import ui
+
+    ui.render_status(force_plain=getattr(args, "plain", False))
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    from forgeloop import ui
+
+    return ui.render_doctor(force_plain=getattr(args, "plain", False))
+
+
+def _cmd_home(args: argparse.Namespace) -> int:
+    """The no-argument landing screen (also reachable as `forgeloop home`)."""
+    from forgeloop import ui
+
+    ui.render_home(force_plain=getattr(args, "plain", False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="forgeloop", description=__doc__)
     p.add_argument("--version", action="version", version=f"forgeloop {__version__}")
@@ -1153,10 +1180,32 @@ def build_parser() -> argparse.ArgumentParser:
                      choices=["swegym", "r2e-gym", "swe-smith"],
                      help="field-normalization profile for --swegym/--hf-dataset (default: swegym)")
     ing.set_defaults(func=_cmd_ingest)
+
+    # --- friendly front-end (additive): home / ui / status / doctor. See forgeloop/ui.py. ---
+    home = sub.add_parser("home", help="the branded home screen (also shown when you run `forgeloop`)")
+    home.add_argument("--plain", action="store_true", help="disable colours / rich formatting")
+    home.set_defaults(func=_cmd_home)
+
+    uip = sub.add_parser("ui", help="interactive menu — browse every command grouped by goal")
+    uip.add_argument("--plain", action="store_true", help="disable colours / rich formatting")
+    uip.set_defaults(func=_cmd_ui)
+
+    stp = sub.add_parser("status", help="show project status (tasks, harvest, dataset rows, deps)")
+    stp.add_argument("--plain", action="store_true", help="disable colours / rich formatting")
+    stp.set_defaults(func=_cmd_status)
+
+    doc = sub.add_parser("doctor", help="check your environment + optional dependencies")
+    doc.add_argument("--plain", action="store_true", help="disable colours / rich formatting")
+    doc.set_defaults(func=_cmd_doctor)
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
+    # No subcommand -> the friendly home screen (instead of argparse's bare "required" error).
+    # Explicit --version/-h still fall through to argparse below.
+    effective = sys.argv[1:] if argv is None else argv
+    if not effective:
+        return _cmd_home(argparse.Namespace(plain=False))
     args = build_parser().parse_args(argv)
     return args.func(args)
 

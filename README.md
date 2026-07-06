@@ -16,6 +16,22 @@ Task (repo + issue + verifier commands)
    -> store trajectory  ->  build SFT / DPO / repair datasets
 ```
 
+## Quick start
+
+New here? Just run `forgeloop` with no arguments for a branded home screen with live project
+status and the commands you'll use most:
+
+```
+forgeloop            # home screen: status + quick-start commands
+forgeloop ui         # interactive menu — every command grouped by what you want to do
+forgeloop status     # tasks, harvest, dataset rows, optional deps
+forgeloop doctor     # check your environment (python, git, torch/trl/…)
+forgeloop <cmd> -h   # detailed help for any command
+```
+
+The front-end uses [`rich`](https://github.com/Textualize/rich) when available and degrades to
+clean plain text otherwise (add `--plain` to force it); it never changes what any subcommand does.
+
 ## Status — all four batches DONE (proven end-to-end on real hardware)
 
 What works **today**, fully offline (no Docker, no API key, no network):
