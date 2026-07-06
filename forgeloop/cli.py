@@ -89,13 +89,17 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         n=args.n,
         backtranslate=getattr(args, "backtranslate", False),
         include_ast=getattr(args, "ast_mutations", False),
+        multi_file=getattr(args, "multi_file", 1),
+        target_difficulty=getattr(args, "target_difficulty", None),
+        difficulty_band=getattr(args, "difficulty_band", 0.25),
+        variants=getattr(args, "variants", 1),
         log=lambda m: print(m, file=sys.stderr),
     )
 
     print(f"\ngenerated {len(tasks)} valid task(s)", file=sys.stderr)
     for t in tasks:
         print(f"  [{t.failure_type}] {t.task_id}  ({t.mutation_name} in "
-              f"{t.mutated_file})  ->  {t.task_yaml}", file=sys.stderr)
+              f"{t.mutated_file})  diff={t.difficulty:.3f}  ->  {t.task_yaml}", file=sys.stderr)
 
     report = {
         "generated": len(tasks),
@@ -110,6 +114,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
                 "mutation_name": t.mutation_name,
                 "failure_type": t.failure_type,
                 "failure_summary": t.failure_summary,
+                "difficulty": round(t.difficulty, 6),
             }
             for t in tasks
         ],
@@ -875,6 +880,44 @@ def _cmd_verify_isolation(args: argparse.Namespace) -> int:
     return 0 if sealed else 1
 
 
+def _cmd_generate_tests(args: argparse.Namespace) -> int:
+    from forgeloop.generators.testgen import make_testgen_task, testgen_dry_run
+
+    if not args.checks:
+        print("error: at least one --checks command is required", file=sys.stderr)
+        return 2
+    _log = lambda m: print(m, file=sys.stderr)
+    print(f"forgeloop {__version__}  |  generate-tests from: {args.repo}  ({args.language})",
+          file=sys.stderr)
+    if args.dry_run:
+        plan = testgen_dry_run(args.repo, args.language, args.checks,
+                               max_mutants=args.max_mutants, log=_log)
+        plan = plan if isinstance(plan, dict) else vars(plan)
+        print(json.dumps(plan, indent=2))
+        return 0 if plan.get("would_emit") else 1
+    if not args.out:
+        print("error: --out is required (unless --dry-run)", file=sys.stderr)
+        return 2
+    task = make_testgen_task(args.repo, args.language, args.out, checks=args.checks,
+                             max_mutants=args.max_mutants, log=_log)
+    if task is None:
+        print("error: could not mint a test_gen task (base not green, no mutable source, or no "
+              "surviving mutants for a suite to kill)", file=sys.stderr)
+        return 1
+    print(f"  [ok] {task.task_id}: write {task.test_path} to kill {task.n_mutants} mutant(s)  ->  "
+          f"{task.task_yaml}", file=sys.stderr)
+    print(json.dumps({
+        "task_id": task.task_id,
+        "task_yaml": str(task.task_yaml),
+        "seed_repo": str(task.seed_repo),
+        "mutants_manifest": str(task.mutants_manifest),
+        "test_path": task.test_path,
+        "reference_files": list(task.reference_files),
+        "n_mutants": task.n_mutants,
+    }, indent=2))
+    return 0
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     from forgeloop import ui
 
@@ -1153,7 +1196,33 @@ def build_parser() -> argparse.ArgumentParser:
                           "fix-free); deterministic offline template unless a provider is wired in")
     gen.add_argument("--ast-mutations", action="store_true",
                      help="also enumerate SWE-smith-style AST bug families (python only); OFF by default")
+    # Batch-11 richer generation (all OFF by default -> emitted task set is byte-identical):
+    gen.add_argument("--multi-file", type=int, default=1, metavar="N",
+                     help="fuse N non-overlapping mutations (across files) into one harder task; each "
+                          "composite is real-verified (default 1 = single-site, unchanged)")
+    gen.add_argument("--variants", type=int, default=1, metavar="N",
+                     help="also emit N-1 identifier-permuted (isomorphic) variants per task as an "
+                          "overfit guard; each re-verified fail->pass (default 1 = off)")
+    gen.add_argument("--target-difficulty", type=float, default=None, metavar="F",
+                     help="keep only tasks whose executed-signal difficulty estimate is within the band "
+                          "around F in [0,1] (frontier-targeted generation; default off = emit all)")
+    gen.add_argument("--difficulty-band", type=float, default=0.25, metavar="F",
+                     help="half-width of the --target-difficulty band (default 0.25)")
     gen.set_defaults(func=_cmd_generate)
+
+    gt = sub.add_parser("generate-tests",
+                        help="mint a test_gen task: the agent writes tests, judged by real coverage + "
+                             "mutation-kill (no model)")
+    gt.add_argument("--repo", required=True, help="path to a PASSING source repo (the reference)")
+    gt.add_argument("--language", default="python", help="python | rust (default: python)")
+    gt.add_argument("--checks", action="append", default=[], required=True,
+                    help="a verifier check command that PASSES on the reference (repeatable)")
+    gt.add_argument("--out", default=None, help="output directory for the test_gen task (required unless --dry-run)")
+    gt.add_argument("--max-mutants", type=int, default=40,
+                    help="cap the mutant set the written tests should kill (default: 40)")
+    gt.add_argument("--dry-run", action="store_true",
+                    help="plan only: report how many real mutants a suite would need to kill (no emit)")
+    gt.set_defaults(func=_cmd_generate_tests)
 
     ing = sub.add_parser("ingest", help="build tasks from SWE-bench instances or a GitHub issue")
     ing.add_argument("--swebench", default=None,

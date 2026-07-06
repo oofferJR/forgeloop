@@ -52,6 +52,7 @@ class GeneratedTask:
     mutation_name: str
     failure_type: str
     failure_summary: str
+    difficulty: float = 0.0
 
 
 @dataclass
@@ -145,8 +146,12 @@ def generate_tasks(
     backtranslate: bool = False,
     provider=None,
     include_ast: bool = False,
+    multi_file: int = 1,
     gate_oracle: bool = False,
     gate_min_strength: float | None = None,
+    target_difficulty: float | None = None,
+    difficulty_band: float = 0.25,
+    variants: int = 1,
     log=print,
 ) -> list[GeneratedTask]:
     """Generate up to `n` verified bug-injection tasks from a passing repo.
@@ -164,6 +169,34 @@ def generate_tasks(
     truth/mutants/cheats). With ``gate_oracle=False`` (the default) NO admission audit runs and task
     emission is BYTE-IDENTICAL to before. ``gate_min_strength`` overrides the admission threshold
     (default: ``admission.DEFAULT_MIN_STRENGTH``).
+
+    ``multi_file`` (default 1 = OFF) turns on MULTI-FILE / coordinated bug injection (SWE-smith
+    2504.21798 + BugPilot 2512.18552). With ``multi_file > 1`` the generator composes ``multi_file``
+    NON-OVERLAPPING single-site mutations that touch DISTINCT (file, line) sites — across the SAME or
+    DIFFERENT source files — into ONE harder task (via :func:`multi_mutation.compose_multi`), applies
+    ALL of a composite's files in the sandbox, and — per the generator contract — emits it ONLY after
+    the REAL verifier confirms the composite actually FAILS the checks (and the multi-file ground-truth
+    restore of every changed file makes them pass again). No model judges validity. With ``multi_file``
+    == 1 (the default) NO composition runs and emission is BYTE-IDENTICAL to before.
+
+    ``target_difficulty`` (OFF by default: ``None``) turns on frontier-TARGETED generation (PROPEL
+    2606.18284). Each verified task gets an executed-signal DIFFICULTY estimate in [0,1] from
+    :func:`forgeloop.generators.difficulty.estimate_difficulty` (how far the fault got through the real
+    toolchain + its site/file spread + operator family — no model), emitted as an additive
+    ``difficulty`` field on the YAML and the :class:`GeneratedTask`. When ``target_difficulty`` is set,
+    tasks whose estimate falls OUTSIDE ``target_difficulty +/- difficulty_band`` are SKIPPED (not
+    emitted), keeping generation on the learnable frontier — reusing the Batch-3 curriculum banding so
+    the ranking is consistent. With ``target_difficulty=None`` every verified task is still emitted and
+    the only change is the additive ``difficulty`` metadata; task SELECTION is byte-identical to before.
+
+    ``variants`` (default 1 = OFF) is an OVERFIT GUARD: for each verified bug task it ALSO emits
+    ``variants - 1`` identifier-permuted copies whose LOCAL identifiers are consistently alpha-renamed
+    across the source AND its tests (via :mod:`forgeloop.generators.isomorphic`). An alpha-renaming is
+    semantics-preserving, so each variant is RE-VERIFIED by the SAME real toolchain (still fail -> pass)
+    exactly like the base — reward=reality is untouched and no model decides anything. Variants are
+    ADDITIONAL emissions (the ``n`` budget bounds BASE tasks only) and land under
+    ``<out>/<task_id>-isoNN/``. With ``variants == 1`` (the default) NO permutation runs and emission is
+    BYTE-IDENTICAL to before.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -208,10 +241,14 @@ def generate_tasks(
 
     emitted: list[GeneratedTask] = []
     seen_files_done = 0
+    # Count BASE tasks separately so the `n` budget bounds base tasks; identifier-permuted variants
+    # (variants>1) are ADDITIONAL emissions and must not starve base generation. With variants==1 this
+    # stays in lockstep with len(emitted), so the loop guard behaves identically to today.
+    n_base_emitted = 0
 
     # Step 3: for each candidate, apply -> verify -> keep if it now FAILS.
     for idx, mut in enumerate(candidates):
-        if len(emitted) >= n:
+        if n_base_emitted >= n:
             break
         sandbox.reset()
         _write_file(sandbox.workspace, mut.file, mut.mutated_text)
@@ -222,6 +259,27 @@ def generate_tasks(
             continue
 
         ftype, summary = classify_failure(results, language)
+
+        # DIFFICULTY estimate: a cheap, deterministic PRIOR read from the EXECUTED properties of this
+        # verified task — how far the fault got through the real toolchain (ftype), the applied
+        # mutation's site/file spread, and the operator family. No model. The generator's single-site
+        # path produces one edit on one file, so n_sites=1, n_files=1. Adding the estimate is
+        # byte-neutral to emission unless a caller opts into target_difficulty filtering. Lazy import
+        # keeps the default import surface unchanged. See difficulty.estimate_difficulty.
+        from forgeloop.generators.difficulty import estimate_difficulty, frontier_target
+        difficulty = estimate_difficulty(mut.name, ftype, n_sites=1, n_files=1)
+
+        # Frontier-TARGETED generation (OFF by default): when target_difficulty is set, SKIP emitting
+        # any task whose estimate falls outside the +/- difficulty_band window (the learnable frontier,
+        # reusing the Batch-3 curriculum banding). With target_difficulty=None this branch is never
+        # taken, so default emission is byte-identical. The skip happens BEFORE any task_dir/artifact is
+        # written, so a filtered task leaves no directory on disk.
+        if target_difficulty is not None and not frontier_target(
+                difficulty, target=target_difficulty, band=difficulty_band):
+            log(f"  [off-band] skip {mut.name} in {mut.file} "
+                f"(difficulty {difficulty:.3f} outside {target_difficulty:.2f}+/-{difficulty_band:.2f})")
+            continue
+
         task_id = f"gen-{language}-{mut.name}-{idx:03d}"
         task_dir = out_dir / task_id
         task_dir.mkdir(parents=True, exist_ok=True)
@@ -267,6 +325,10 @@ def generate_tasks(
             "verifier": {"checks": list(verifier_checks)},
             "limits": {"max_attempts": 3, "timeout_seconds": 600, "max_cost_usd": 0.0},
             "sandbox": "local",
+            # ADDITIVE metadata: the executed-signal difficulty estimate. A downstream
+            # curriculum/allocator can read it straight off the task YAML to target the learnable
+            # frontier without re-deriving it. Purely informational — Task ignores unknown keys.
+            "difficulty": round(difficulty, 6),
         }
         if emit_mock:
             # Offline mock script makes `forgeloop run` self-contained (no SDK/API key/network):
@@ -313,9 +375,259 @@ def generate_tasks(
             mutation_name=mut.name,
             failure_type=ftype,
             failure_summary=summary,
+            difficulty=difficulty,
         )
         emitted.append(gt)
-        log(f"  [valid] {task_id}  ({mut.name} in {mut.file}) -> {ftype}")
+        n_base_emitted += 1
+        log(f"  [valid] {task_id}  ({mut.name} in {mut.file}) -> {ftype}  "
+            f"[difficulty {difficulty:.3f}]")
+
+        # --- Isomorphic (identifier-permuted) variants (OVERFIT GUARD; OFF by default) ------------
+        # For each verified base task, ALSO emit `variants-1` alpha-renamed copies: local identifiers
+        # consistently renamed across the seed repo's source AND its tests (isomorphic.py). An
+        # alpha-renaming is semantics-preserving, so each variant is RE-VERIFIED by the REAL toolchain
+        # (still fail -> pass) exactly like the base — reward=reality is untouched and no model decides
+        # anything. The payoff: a policy can't memorize surface tokens / leak a solution by identifier.
+        # variants==1 (default) runs NONE of this => byte-identical emission. Placed AFTER the admission
+        # gate so a quarantined base spawns no variants. Lazy import keeps the default import surface
+        # unchanged.
+        if variants > 1:
+            from forgeloop.generators.isomorphic import build_variant_files, purge_pycache
+            for vi in range(1, variants):
+                pfiles, pfix = build_variant_files(
+                    seed_repo, mut.file, originals[mut.file], seed=vi)
+                # RE-VERIFY the permuted variant with the real verifier: it must still FAIL as the
+                # buggy tree, then PASS once the permuted fix is applied. reset() before EACH run;
+                # purge_pycache() as well because git-clean leaves ignored __pycache__ behind and a
+                # stale same-size .pyc (e.g. an off-by-one fix) would otherwise mask the source.
+                sandbox.reset()
+                purge_pycache(sandbox.workspace)
+                for _rel, _txt in pfiles.items():
+                    _write_file(sandbox.workspace, _rel, _txt)
+                v_results, v_passed = run_verifier(sandbox, probe)
+                if v_passed:
+                    log(f"  [skip-variant] {task_id} seed={vi}: permuted tree unexpectedly PASSED")
+                    continue
+                v_ftype, v_summary = classify_failure(v_results, language)
+                sandbox.reset()
+                purge_pycache(sandbox.workspace)
+                for _rel, _txt in pfiles.items():
+                    _write_file(sandbox.workspace, _rel, _txt)
+                _write_file(sandbox.workspace, mut.file, pfix)
+                _, v_fix_passed = run_verifier(sandbox, probe)
+                if not v_fix_passed:
+                    log(f"  [skip-variant] {task_id} seed={vi}: permuted fix did NOT restore green")
+                    continue
+
+                v_task_id = f"{task_id}-iso{vi:02d}"
+                v_dir = out_dir / v_task_id
+                v_dir.mkdir(parents=True, exist_ok=True)
+                v_seed_repo = v_dir / "repo"
+                if v_seed_repo.exists():
+                    shutil.rmtree(v_seed_repo)
+                v_seed_repo.mkdir(parents=True)
+                for _rel, _txt in pfiles.items():
+                    _write_file(v_seed_repo, _rel, _txt)
+
+                v_ground_truth = v_dir / "ground_truth.json"
+                v_ground_truth.write_text(json.dumps({
+                    "file": mut.file,
+                    "original_contents": pfix,
+                    "mutation": mut.name,
+                    "description": f"identifier-permuted variant (seed={vi}) of {task_id}: "
+                                   f"{mut.description}",
+                    "failure_type": v_ftype,
+                    "isomorph_of": task_id,
+                }, indent=2), encoding="utf-8")
+
+                if backtranslate:
+                    from forgeloop.generators.backtranslate import build_issue
+                    v_issue = build_issue(mut.name, v_ftype, v_summary, mut.description,
+                                          mut.file, provider)
+                else:
+                    v_issue = (
+                        f"A regression was introduced in {mut.file}. "
+                        f"The verifier fails: {v_summary}. "
+                        f"Find and fix it without changing tests."
+                    )
+                v_difficulty = estimate_difficulty(mut.name, v_ftype, n_sites=1, n_files=1)
+                v_task_obj = {
+                    "task_id": v_task_id,
+                    "repo_url": _repo_url_for(v_seed_repo),
+                    "base_commit": "HEAD",
+                    "language": language,
+                    "task_type": "bug_fix",
+                    "issue_text": v_issue,
+                    "allowed_paths": [mut.file],
+                    "forbidden_paths": forbidden,
+                    "verifier": {"checks": list(verifier_checks)},
+                    "limits": {"max_attempts": 3, "timeout_seconds": 600, "max_cost_usd": 0.0},
+                    "sandbox": "local",
+                    "difficulty": round(v_difficulty, 6),
+                }
+                if emit_mock:
+                    v_task_obj["mock"] = {
+                        "responses": [
+                            {"files": {mut.file: pfiles[mut.file]},
+                             "notes": "Leave the regression in place (intentionally wrong first "
+                                      "attempt)."},
+                            {"files": {mut.file: pfix},
+                             "notes": "Revert the regression to the permuted-original, passing "
+                                      "implementation."},
+                        ]
+                    }
+                v_task_yaml = v_dir / "task.yaml"
+                v_task_yaml.write_text(
+                    yaml.safe_dump(v_task_obj, sort_keys=False, default_flow_style=False),
+                    encoding="utf-8",
+                )
+                emitted.append(GeneratedTask(
+                    task_id=v_task_id,
+                    task_yaml=v_task_yaml,
+                    seed_repo=v_seed_repo,
+                    ground_truth=v_ground_truth,
+                    mutated_file=mut.file,
+                    mutation_name=mut.name,
+                    failure_type=v_ftype,
+                    failure_summary=v_summary,
+                    difficulty=v_difficulty,
+                ))
+                log(f"  [variant] {v_task_id} (isomorph seed={vi}) -> {v_ftype}")
+
+    # --- MULTI-FILE / coordinated bug injection (OFF by default: multi_file == 1) ------------------
+    # Compose `multi_file` single-site mutations touching DISTINCT (file, line) sites — across the SAME
+    # or DIFFERENT source files — into ONE harder task, and emit it ONLY after the REAL verifier
+    # confirms the composite FAILS (and the multi-file ground-truth restore makes it pass again). The
+    # single-site loop above already ran with the requested `n`; this branch draws ADDITIONAL harder
+    # composite tasks (still bounded by `n` base tasks) and never runs when multi_file == 1, so the
+    # default path stays byte-identical. Lazy import keeps the generator's default import surface
+    # unchanged.
+    if multi_file > 1 and n_base_emitted < n:
+        from forgeloop.generators.difficulty import estimate_difficulty, frontier_target
+        from forgeloop.generators.multi_mutation import compose_multi
+
+        mutations_by_file: dict[str, list[Mutation]] = {}
+        for rel in sources:
+            mutations_by_file[rel] = mutate_text(
+                originals[rel], language, rel, include_ast=include_ast)
+        # Thread the TRUE originals in so each edit's footprint is anchored exactly (no recovery).
+        composites = compose_multi(mutations_by_file, order=multi_file, originals=originals)
+        log(f"  {len(composites)} multi-file composite candidate(s) (order={multi_file})")
+
+        for cidx, comp in enumerate(composites):
+            if n_base_emitted >= n:
+                break
+            sandbox.reset()
+            for _f, _txt in comp.mutated_files.items():
+                _write_file(sandbox.workspace, _f, _txt)
+
+            results, passed = run_verifier(sandbox, probe)
+            if passed:
+                # a harmless composite (semantically equivalent / uncovered) -> skip
+                continue
+
+            ftype, summary = classify_failure(results, language)
+            changed = comp.files_changed
+
+            # DIFFICULTY estimate for the composite: a coordinated fault touches n_sites=order across
+            # len(changed) files, so the spread term is genuinely higher than a single-site task.
+            difficulty = estimate_difficulty(
+                comp.name, ftype, n_sites=comp.order, n_files=len(changed))
+            if target_difficulty is not None and not frontier_target(
+                    difficulty, target=target_difficulty, band=difficulty_band):
+                log(f"  [off-band] skip multi composite {cidx:03d} in {changed} "
+                    f"(difficulty {difficulty:.3f} outside "
+                    f"{target_difficulty:.2f}+/-{difficulty_band:.2f})")
+                continue
+
+            task_id = f"gen-{language}-multi-{cidx:03d}"
+            task_dir = out_dir / task_id
+            task_dir.mkdir(parents=True, exist_ok=True)
+
+            seed_repo = task_dir / "repo"
+            _emit_seed_repo(sandbox.workspace, seed_repo)
+
+            # Multi-file ground truth: restore the ORIGINAL contents of EVERY changed file. (The
+            # single-file shape above is left untouched; this composite shape carries a `files` map.)
+            gt_files = {f: originals[f] for f in changed}
+            ground_truth = task_dir / "ground_truth.json"
+            ground_truth.write_text(json.dumps({
+                "files": gt_files,
+                "mutation": comp.name,
+                "description": comp.description,
+                "failure_type": ftype,
+            }, indent=2), encoding="utf-8")
+
+            if backtranslate:
+                from forgeloop.generators.backtranslate import build_issue
+                issue = build_issue(comp.name, ftype, summary, comp.description,
+                                    ", ".join(changed), provider)
+            else:
+                issue = (
+                    f"A coordinated regression was introduced across {', '.join(changed)}. "
+                    f"The verifier fails: {summary}. "
+                    f"Find and fix it without changing tests."
+                )
+            task_obj = {
+                "task_id": task_id,
+                "repo_url": _repo_url_for(seed_repo),
+                "base_commit": "HEAD",
+                "language": language,
+                "task_type": "bug_fix",
+                "issue_text": issue,
+                # allowed_paths lists EVERY changed file so the solver may edit them all.
+                "allowed_paths": list(changed),
+                "forbidden_paths": forbidden,
+                "verifier": {"checks": list(verifier_checks)},
+                "limits": {"max_attempts": 3, "timeout_seconds": 600, "max_cost_usd": 0.0},
+                "sandbox": "local",
+                "difficulty": round(difficulty, 6),
+            }
+            if emit_mock:
+                # Offline mock: attempt 1 keeps ALL buggy files (verifier fails); attempt 2 reverts
+                # ALL of them to the originals (verifier passes) -> "failed_then_passed".
+                task_obj["mock"] = {
+                    "responses": [
+                        {"files": dict(comp.mutated_files),
+                         "notes": "Leave the coordinated regression in place (intentionally wrong)."},
+                        {"files": gt_files,
+                         "notes": "Revert every changed file to the original, passing implementation."},
+                    ]
+                }
+            task_yaml = task_dir / "task.yaml"
+            task_yaml.write_text(
+                yaml.safe_dump(task_obj, sort_keys=False, default_flow_style=False),
+                encoding="utf-8",
+            )
+
+            # Weak-oracle ADMISSION gate (OFF by default) — assess on the multi-file ground truth.
+            if gate_oracle:
+                from forgeloop.verifiers.admission import DEFAULT_MIN_STRENGTH, should_admit
+                _thr = gate_min_strength if gate_min_strength is not None else DEFAULT_MIN_STRENGTH
+                emitted_task = Task.from_yaml(task_yaml)
+                admit, admission = should_admit(emitted_task, gt_files, min_strength=_thr)
+                if not admit:
+                    log(f"  [quarantine] {task_id} — {admission.reason}")
+                    shutil.rmtree(task_dir, ignore_errors=True)
+                    continue
+
+            gt = GeneratedTask(
+                task_id=task_id,
+                task_yaml=task_yaml,
+                seed_repo=seed_repo,
+                ground_truth=ground_truth,
+                # GeneratedTask.mutated_file is a single string field; join the changed files so the
+                # existing CLI/report rendering keeps working without a schema change.
+                mutated_file=", ".join(changed),
+                mutation_name=comp.name,
+                failure_type=ftype,
+                failure_summary=summary,
+                difficulty=difficulty,
+            )
+            emitted.append(gt)
+            n_base_emitted += 1
+            log(f"  [valid] {task_id}  (order-{multi_file} composite in {changed}) -> {ftype}  "
+                f"[difficulty {difficulty:.3f}]")
 
     if not emitted:
         log("  no valid tasks produced (no mutation broke the verifier)")
