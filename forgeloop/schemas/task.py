@@ -34,6 +34,18 @@ class VerifierSpec(BaseModel):
     # history + origin remote cannot be mined for the fix. Default False = full history kept (today).
     seal_history: bool = False
 
+    # --- Docker sandbox hardening (DockerSandbox only; all OFF/None by default => the `docker run`
+    # command is byte-identical to today, and Local/E2B ignore these). Opt-in caps + capability
+    # hardening for running GENUINELY UNTRUSTED repos, plus a hook to target an operator-provided
+    # egress-allowlist proxy network. Each maps to a `docker run` flag only when set. ---
+    cpu_limit: Optional[float] = None   # --cpus (e.g. 2.0): cap CPU so a task can't hog the host
+    memory_limit: Optional[str] = None  # --memory (e.g. "2g"): HARD RAM cap (swap pinned to match)
+    pids_limit: Optional[int] = None    # --pids-limit (e.g. 512): stop fork-bombs from exhausting PIDs
+    harden: bool = False                # --cap-drop ALL + --security-opt no-new-privileges + read-only
+                                        # rootfs (/workspace stays writable; /tmp gets a writable tmpfs)
+    network_name: Optional[str] = None  # when `network` is True, join THIS docker network (--network
+                                        # <name>) — the hook for a locked-down egress-proxy; ignored off
+
     # --- Judge-hardening fields (all ADDITIVE + OFF by default => behavior byte-identical) ---
     # Pick 2 — AST-level test-integrity gate. When True, score_completion compares the base test
     # source (HEAD) to the patched test source with a stdlib-ast two-tree diff and FAILS any patch

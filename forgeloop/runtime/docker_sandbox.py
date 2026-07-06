@@ -90,9 +90,36 @@ class DockerSandbox(Sandbox):
         # Docker CLI wants forward slashes even on Windows; backslashes in a -v argument are
         # fragile (network paths, special chars). Normalize unconditionally.
         host_mount = str(self.workspace.resolve()).replace("\\", "/")
+        v = self.task.verifier
         args = ["docker", "run", "-d", "--rm"]
+
+        # Network: default is full isolation (--network none). A task may opt into network
+        # (verifier.network: true); if it ALSO names a network (verifier.network_name), join THAT
+        # network — the hook for an operator-provided egress-allowlist proxy — instead of the bridge.
         if not self.network:
             args += ["--network", "none"]
+        elif getattr(v, "network_name", None):
+            args += ["--network", str(v.network_name)]
+
+        # --- Batch-12 hardening: all OFF/None by default => none of these branches fire and the
+        # command is byte-identical to today. Only meaningful for genuinely untrusted repos. ---
+        cpu = getattr(v, "cpu_limit", None)
+        if cpu is not None:
+            args += ["--cpus", str(cpu)]
+        mem = getattr(v, "memory_limit", None)
+        if mem:
+            # Pin memory-swap == memory so the cap is HARD (no swap escape hatch under memory pressure).
+            args += ["--memory", str(mem), "--memory-swap", str(mem)]
+        pids = getattr(v, "pids_limit", None)
+        if pids is not None:
+            args += ["--pids-limit", str(pids)]
+        if getattr(v, "harden", False):
+            # Drop all Linux capabilities, forbid privilege escalation, and make the container root
+            # filesystem read-only. /workspace is a bind mount (stays writable); give /tmp a writable
+            # tmpfs so tools needing scratch space still work under the read-only rootfs.
+            args += ["--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                     "--read-only", "--tmpfs", "/tmp"]
+
         args += [
             "-v", f"{host_mount}:/workspace",
             "-w", "/workspace",
