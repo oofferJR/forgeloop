@@ -31,7 +31,7 @@ from forgeloop.config import DATASET_DIR, PROJECT_ROOT, RUNS_DIR
 ACCENT = "dark_orange"
 DIM = "grey58"
 
-# A crisp, monospace-safe ASCII wordmark (pure ASCII so it aligns in every terminal font/encoding).
+# ASCII figlet wordmark — the FALLBACK used on a legacy/non-utf8 console (pure ASCII, always aligns).
 _BANNER = r"""
  _____ ___  ____   ____ _____ _     ___   ___  ____
 |  ___/ _ \|  _ \ / ___| ____| |   / _ \ / _ \|  _ \
@@ -39,6 +39,24 @@ _BANNER = r"""
 |  _|| |_| |  _ <| |_| | |___| |__| |_| | |_| |  __/
 |_|   \___/|_| \_\\____|_____|_____\___/ \___/|_|
 """.strip("\n")
+
+# Chunky BLOCK wordmark for utf-8 terminals (the "hot" look). Each glyph is 5 rows x 4 cols of full
+# blocks; rows are assembled in code so alignment is guaranteed. Rendered TWO-TONE: FORGE dim, LOOP
+# bright accent (like opencode's dim->bright wordmark).
+_BLOCK = {
+    "F": ("████", "█   ", "███ ", "█   ", "█   "),
+    "O": ("████", "█  █", "█  █", "█  █", "████"),
+    "R": ("███ ", "█  █", "███ ", "█ █ ", "█  █"),
+    "G": ("████", "█   ", "█ ██", "█  █", "████"),
+    "E": ("████", "█   ", "███ ", "█   ", "████"),
+    "L": ("█   ", "█   ", "█   ", "█   ", "████"),
+    "P": ("███ ", "█  █", "███ ", "█   ", "█   "),
+}
+
+
+def _block_word(word: str) -> list[str]:
+    """Assemble one word into 5 block-rows (letters joined by a single space column)."""
+    return [" ".join(_BLOCK[c][r] for c in word) for r in range(5)]
 
 
 def _supports_unicode() -> bool:
@@ -225,42 +243,55 @@ def render_home(root: Path | None = None, force_plain: bool = False) -> None:
         return
 
     from rich.align import Align
-    from rich.panel import Panel
+    from rich.console import Group
     from rich.table import Table
     from rich.text import Text
 
-    banner = Text("\n".join(_banner_lines()), style=f"bold {ACCENT}")
-    header = Text.assemble(banner, "\n", (f"  {_tagline()}", DIM),
-                           "\n", (f"  v{st['version']}", DIM))
-    con.print(Panel(header, border_style=ACCENT, padding=(0, 1)))
+    # --- wordmark: two-tone BLOCK on utf-8 (FORGE dim, LOOP bright), figlet fallback otherwise ---
+    if _supports_unicode():
+        forge, loop = _block_word("FORGE"), _block_word("LOOP")
+        wm = Text(justify="center")
+        for i in range(5):
+            wm.append(forge[i], style=f"bold {DIM}")
+            wm.append("  ")
+            wm.append(loop[i], style=f"bold {ACCENT}")
+            wm.append("\n" if i < 4 else "")
+    else:
+        wm = Text("\n".join(_banner_lines()), style=f"bold {ACCENT}", justify="center")
 
-    # Status grid.
-    grid = Table.grid(padding=(0, 2))
-    grid.add_column(justify="right", style=DIM)
-    grid.add_column()
+    ver = Text(f"v{st['version']}   {_tagline()}", style=DIM, justify="center")
+
+    # --- command list, opencode-style: command in accent, description dim ---
+    cmds = Table.grid(padding=(0, 2))
+    cmds.add_column(justify="right", style=f"bold {ACCENT}", no_wrap=True)
+    cmds.add_column(style=DIM)
+    for cmd, desc in (
+        ("forgeloop run <task>", f"solve a task {_dash()} the real verifier judges it"),
+        ("forgeloop generate", "mint verified bug-fix tasks from a passing repo"),
+        ("forgeloop bench", "pass@1 / pass@k scoreboard"),
+        ("forgeloop verify-verifier", "audit a task's judge before you trust it"),
+        ("forgeloop ui", "browse every command, grouped by goal"),
+        ("forgeloop doctor", "check your environment"),
+    ):
+        cmds.add_row(cmd, desc)
+
+    con.print("")
+    con.print(Align.center(Group(wm, Text(""), Align.center(ver), Text(""), Align.center(cmds))))
+    con.print("")
+
+    # --- footer status bar (full width): left hint, right live status ---
     d = st["deps"]
-    torch_line = ("ready" if d["torch"]
-                  else f"not installed (train is GPU-gated {_dash()} see docs)")
-    grid.add_row("project", f"{st['root']}  " + ("[green](git)[/green]" if st["is_git"] else "[grey58](no git)[/grey58]"))
-    grid.add_row("tasks", f"{len(st['example_tasks'])} example{_mid()}{st['ingested_tasks']} ingested")
-    grid.add_row("harvest", f"{st['runs']} runs{_mid()}dataset rows: "
-                            f"sft [b]{st['sft_rows']}[/b]{_mid()}dpo [b]{st['dpo_rows']}[/b]{_mid()}repair [b]{st['repair_rows']}[/b]")
-    grid.add_row("training", torch_line + (f"{_mid()}trl " + ("ok" if d["trl"] else "n/a")))
-    con.print(Panel(grid, title="[b]status[/b]", title_align="left", border_style=DIM, padding=(1, 2)))
-
-    # A few headline commands (the full guide is `forgeloop ui`).
-    tbl = Table.grid(padding=(0, 2))
-    tbl.add_column(style=f"bold {ACCENT}", no_wrap=True)
-    tbl.add_column(style=DIM)
-    tbl.add_row("forgeloop ui", "browse every command, grouped by what you want to do")
-    tbl.add_row("forgeloop run <task.yaml>", f"solve a task {_dash()} the real verifier decides pass/fail")
-    tbl.add_row("forgeloop bench --tasks <t>", "score pass@1 / pass@k over a task set")
-    tbl.add_row("forgeloop verify-verifier ...", "audit a task's judge before you trust it")
-    tbl.add_row("forgeloop doctor", "check your environment + optional deps")
-    con.print(Panel(tbl, title="[b]quick start[/b]", title_align="left", border_style=DIM, padding=(1, 2)))
-
-    con.print(Align.left(Text("  tip: run  forgeloop ui  for the interactive menu, or  "
-                              "forgeloop <command> --help  for any command.", style=DIM)))
+    rows = st["sft_rows"] + st["dpo_rows"] + st["repair_rows"]
+    left = Text.assemble(("  forgeloop <command> --help", ACCENT), ("  for any command", DIM))
+    right = Text(
+        f"{len(st['example_tasks'])} tasks{_mid()}{st['runs']} runs{_mid()}{rows} rows"
+        f"{_mid()}train {'ready' if d['torch'] else 'GPU-gated'}  ",
+        style=DIM)
+    bar = Table.grid(expand=True)
+    bar.add_column(justify="left")
+    bar.add_column(justify="right")
+    bar.add_row(left, right)
+    con.print(bar, style="on grey15")
 
 
 def _render_home_plain(st: dict) -> None:
