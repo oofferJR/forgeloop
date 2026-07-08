@@ -1,0 +1,86 @@
+# ============================================================================================
+# ForgeLoop 24 GB "FULL RECIPE" — the verifier-grounded reward with the Batch 3/6/9 shaping ON.
+#
+# This is configs/training.24gb.yaml PLUS the execution-derived reward-shaping knobs that Batches
+# 3/6/9 added (all OFF by default there). EVERY knob below is grounded in real execution and
+# ANCHORED strictly below end-to-end correctness — none can outrank actually passing the checks.
+# See docs/GPU_RUNBOOK.md for the full recipe walk-through and what each knob does.
+#
+#   forgeloop train --grpo --rl-task <task>.yaml --config configs/training.24gb.full.yaml
+#   (Windows GPU box: python scripts/forgeloop_ml.py train --grpo --rl-task <task>.yaml --config ...)
+#
+# Prereqs on the GPU box (docs/GPU_RUNBOOK.md §0): torch>=2.6 (CUDA), trl>=0.14 (GRPO), peft,
+# accelerate, datasets, bitsandbytes; vllm only if use_vllm. `--dry-run` validates all of this
+# with NO torch and reports exactly which knobs are active — always dry-run first.
+# ============================================================================================
+training:
+  # --- base 7B QLoRA profile (identical to configs/training.24gb.yaml) ---
+  base_model: Qwen/Qwen2.5-Coder-7B-Instruct
+  sft_file: dataset/train/sft_chat.jsonl
+  out_dir: models/forgeloop-sft-lora-7b
+  grpo_out_dir: models/forgeloop-grpo-lora-7b
+  epochs: 1.0
+  lr: 0.0002
+  batch_size: 2
+  grad_accum: 8
+  max_seq_len: 2048
+  lora_r: 32
+  lora_alpha: 64
+  lora_dropout: 0.05
+  use_qlora: true
+  seed: 0
+  num_generations: 8               # GRPO group size — a wider group makes the shaping below richer
+  use_vllm: true                   # fast online sampling (Linux + CUDA + vllm); see §5 of the runbook
+  vllm_mode: colocate
+  vllm_gpu_memory_utilization: 0.45
+
+  # --- RECOMMENDED reward shaping (Batches 2/3/6/9) — high-confidence, each ANCHORED below all-pass ---
+  dense_reward: true               # Batch 2/3: execution-derived dense partial credit (per-check pass-rate
+                                    #   weighted), capped strictly below the all-pass anchor (10.0)
+  stage_credit: true               # Batch 9: small credit for setup/build stages that ran GREEN,
+                                    #   clamped below one per-check bonus (stage < per-check << all-pass)
+  efficiency_reward: true          # Batch 6: rank-based speed bonus from measured duration_s, ALL-PASS
+                                    #   only, clamped below minimal_diff
+  efficiency_cap: 1.5              #   (< minimal_diff 2.0 — enforced by combine_efficiency regardless)
+  compact_filter: true             # Batch 3 (DeepSWE): MASK budget-truncated / timeout give-ups so the
+                                    #   policy is neither rewarded nor punished for running out of budget
+  mask_timeout: true
+  mask_truncated: true
+
+  # --- EXPERIMENTAL shaping (safe + anchored, but validate on YOUR data first; uncomment to enable) ---
+  # soft_overlong: true            # Batch 6 (DAPO): graded length penalty ramping toward the budget
+  # soft_overlong_cache_len: 256   #   window (in the char-proxy of max_completion_length) where it ramps
+  # soft_overlong_weight: 0.5      #   bounded penalty magnitude (kept below the correctness bonus)
+  # dynamic_sampling: true         # Batch 6: detect zero-advantage (all-equal-reward) GRPO groups
+  # dynamic_resample: true         # Batch 9: re-draw a bounded fraction of those collapsed groups
+  # max_resample_frac: 0.5         #   never re-draw more than half the batch
+  # difficulty_advantage: true     # Batch 9: scale a group's mean-centered spread by its measured
+  # difficulty_alpha: 1.0          #   all-pass rate — rank-PRESERVING (never reorders correct patches)
+
+  # --- DeepSWE / DAPO passthrough -> GRPOConfig (trl>=0.14 only; dropped by _supported on older trl) ---
+  # grpo_loss_type: dr_grpo        # Batch 3: DeepSWE GRPO++ loss variant
+  # grpo_scale_rewards: false      # Batch 3
+  # dapo_epsilon_low: 0.2          # Batch 6 (DAPO): asymmetric clip
+  # dapo_epsilon_high: 0.28        # Batch 6 (DAPO): higher upper clip ("clip-higher")
+
+  # --- CIPO correction-RL (Batch 3) — used by `train --cipo` (repair.jsonl -> sampled fix) ---
+  correction_file: dataset/repair.jsonl
+  cipo_out_dir: models/forgeloop-cipo-lora-7b
+  regression_penalty: 4.0          # penalty per check a repair BREAKS that the broken baseline passed
+
+  # --- Prioritized replay (Batch 6, RLEP) — used by `forgeloop replay` to build a warm-start buffer ---
+  replay_file: dataset/
+  replay_alpha: 1.0                # priority**alpha sampling sharpness (0 = uniform)
+  replay_dedup: false              # set true to collapse near-duplicate experiences (sig_dedup)
+
+# --- Verifier ORM (unchanged from configs/training.24gb.yaml) — ranks best-of-N without executing ---
+verifier:
+  base_model: Qwen/Qwen2.5-Coder-7B-Instruct
+  out_dir: models/forgeloop-verifier-7b
+  max_seq_len: 2048
+  epochs: 1.0
+  lr: 0.0002
+  batch_size: 4
+  lora_r: 32
+  lora_alpha: 64
+  lora_dropout: 0.05

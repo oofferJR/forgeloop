@@ -1,5 +1,10 @@
 # Deferred training runbook (needs a GPU / Linux box)
 
+> **Looking for the one, ordered end-to-end recipe** (data prep → audit the judge → GRPO/CIPO with
+> the Batch 3/6/9 anchored reward shaping → gate)? See **[docs/GPU_RUNBOOK.md](./GPU_RUNBOOK.md)** +
+> `configs/training.24gb.full.yaml` + `scripts/gpu_rl_pipeline.py`. This file is the per-capability
+> reference it points at.
+
 This is the turnkey runbook for the ForgeLoop training paths that **cannot** run on the CPU dev
 box (no CUDA; `torch 2.5.1+cpu`). Everything here is **opt-in and OFF by default** — nothing in this
 doc changes default behavior. For the single-GPU QLoRA SFT walk-through on a Windows RTX 2060, see

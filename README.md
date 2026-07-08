@@ -32,6 +32,11 @@ forgeloop <cmd> -h   # detailed help for any command
 The front-end uses [`rich`](https://github.com/Textualize/rich) when available and degrades to
 clean plain text otherwise (add `--plain` to force it); it never changes what any subcommand does.
 
+**Training on a GPU?** The real verifier-grounded RL is GPU-gated. See
+**[docs/GPU_RUNBOOK.md](./docs/GPU_RUNBOOK.md)** for the one, ordered walk-through (env → data prep →
+audit the judge → GRPO/CIPO with the anchored reward shaping → gate), the recommended
+`configs/training.24gb.full.yaml`, and a turnkey `scripts/gpu_rl_pipeline.py` (dry-run by default).
+
 ## Status — all four batches DONE (proven end-to-end on real hardware)
 
 What works **today**, fully offline (no Docker, no API key, no network):
