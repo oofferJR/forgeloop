@@ -55,8 +55,13 @@ _BLOCK = {
 
 
 def _block_word(word: str) -> list[str]:
-    """Assemble one word into 5 block-rows (letters joined by a single space column)."""
-    return [" ".join(_BLOCK[c][r] for c in word) for r in range(5)]
+    """Assemble one word into 5 EQUAL-WIDTH block-rows (letters separated by a 2-col gap).
+
+    Every row is padded to the same width so the caller can center the block as a rigid unit —
+    Rich's per-line center-justify strips trailing spaces and would misalign the rows otherwise."""
+    rows = ["  ".join(_BLOCK[c][r] for c in word) for r in range(5)]
+    w = max(len(r) for r in rows)
+    return [r.ljust(w) for r in rows]
 
 
 def _supports_unicode() -> bool:
@@ -243,21 +248,30 @@ def render_home(root: Path | None = None, force_plain: bool = False) -> None:
         return
 
     from rich.align import Align
-    from rich.console import Group
     from rich.table import Table
     from rich.text import Text
 
     # --- wordmark: two-tone BLOCK on utf-8 (FORGE dim, LOOP bright), figlet fallback otherwise ---
+    # Centered MANUALLY (identical left pad on every row) — Rich's per-line center-justify strips
+    # trailing spaces and would stagger the block rows, so the wordmark must be positioned as a unit.
+    width = con.width
+    wm = Text()
     if _supports_unicode():
         forge, loop = _block_word("FORGE"), _block_word("LOOP")
-        wm = Text(justify="center")
+        fw, lw = len(forge[0]), len(loop[0])
+        pad = " " * max(0, (width - (fw + 3 + lw)) // 2)
         for i in range(5):
+            wm.append(pad)
             wm.append(forge[i], style=f"bold {DIM}")
-            wm.append("  ")
+            wm.append("   ")
             wm.append(loop[i], style=f"bold {ACCENT}")
-            wm.append("\n" if i < 4 else "")
+            wm.append("\n")
     else:
-        wm = Text("\n".join(_banner_lines()), style=f"bold {ACCENT}", justify="center")
+        lines = _banner_lines()
+        bw = max(len(ln) for ln in lines)
+        pad = " " * max(0, (width - bw) // 2)
+        for ln in lines:
+            wm.append(pad + ln + "\n", style=f"bold {ACCENT}")
 
     ver = Text(f"v{st['version']}   {_tagline()}", style=DIM, justify="center")
 
@@ -276,7 +290,10 @@ def render_home(root: Path | None = None, force_plain: bool = False) -> None:
         cmds.add_row(cmd, desc)
 
     con.print("")
-    con.print(Align.center(Group(wm, Text(""), Align.center(ver), Text(""), Align.center(cmds))))
+    con.print(wm)                      # already centered as a rigid unit (see above)
+    con.print(Align.center(ver))
+    con.print("")
+    con.print(Align.center(cmds))
     con.print("")
 
     # --- footer status bar (full width): left hint, right live status ---
