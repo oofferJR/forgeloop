@@ -257,6 +257,13 @@ def _cmd_train(args: argparse.Namespace) -> int:
             return 0
         out = train_grpo(cfg, args.rl_task, smoke=args.smoke,
                          log=lambda m: print(m, file=sys.stderr))
+        if out is None:
+            # Batch-10 GRESO: the pre-rollout draw skipped this task — nothing was trained or
+            # saved, so report that honestly (trained:true here would send a pipeline off to load
+            # a missing or stale adapter). The exploration floor revisits the task on a later run.
+            print(json.dumps({"trained": False, "method": "grpo", "smoke": args.smoke,
+                              "skipped": "greso"}, indent=2))
+            return 0
         print(json.dumps({"trained": True, "method": "grpo", "smoke": args.smoke,
                           "out_dir": out}, indent=2))
         return 0
@@ -273,6 +280,48 @@ def _cmd_train(args: argparse.Namespace) -> int:
         out = train_cipo(cfg, args.rl_task, smoke=args.smoke,
                          log=lambda m: print(m, file=sys.stderr))
         print(json.dumps({"trained": True, "method": "cipo", "smoke": args.smoke,
+                          "out_dir": out}, indent=2))
+        return 0
+
+    if getattr(args, "distill", False):
+        # Batch-10: verifier-gated on-policy distillation (Thinking Machines blog, Oct 2025).
+        # DRY-RUN BY DEFAULT: without --execute this only validates the trajectory data + config and
+        # prints the plan (no torch). --execute runs the reverse-KL loop on the GPU box, and the
+        # THESIS GATE is non-negotiable: the score_fn is the REAL verifier over the --rl-task's
+        # sandbox (reward.score_completion) — only trajectories whose patch actually PASSES every
+        # check are ever shown to the teacher. The reverse-KL is a separate imitation loss in
+        # train_distill.py; it never appears in reward.py or the GRPO advantage path.
+        from forgeloop.training.train_distill import (DistillConfig, distill_dry_run,
+                                                      train_distill)
+
+        dcfg = DistillConfig.from_yaml(args.config) if args.config else DistillConfig()
+        if args.base_model:
+            dcfg.student_model = args.base_model
+        if args.dry_run or not getattr(args, "execute", False):
+            print(json.dumps(distill_dry_run(dcfg), indent=2))
+            return 0
+        if not args.rl_task:
+            print("error: --distill --execute requires --rl-task <task.yaml> "
+                  "(its verifier is the distillation gate)", file=sys.stderr)
+            return 2
+        from forgeloop.training.reward import TaskReward
+        from forgeloop.training.reward import score_completion as _score_completion
+
+        task = Task.from_yaml(args.rl_task)
+        tr_reward = TaskReward(task, Path(dcfg.out_dir) / "_work")
+
+        def _score_fn(traj: dict):
+            # The thesis gate: apply the trajectory's patch in the prepared sandbox and run the
+            # REAL verifier; build_distill_dataset keeps the row only on a strict all-pass.
+            return _score_completion(tr_reward.task, traj.get("completion", ""),
+                                     tr_reward.sandbox, tr_reward.weights)
+
+        try:
+            out = train_distill(dcfg, execute=True, smoke=args.smoke, score_fn=_score_fn,
+                                log=lambda m: print(m, file=sys.stderr))
+        finally:
+            tr_reward.close()
+        print(json.dumps({"trained": True, "method": "distill", "smoke": args.smoke,
                           "out_dir": out}, indent=2))
         return 0
 
@@ -1061,6 +1110,14 @@ def build_parser() -> argparse.ArgumentParser:
                          "a regression penalty (needs --rl-task)")
     tr.add_argument("--rl-task", default=None,
                     help="task YAML whose verifier defines the RL reward (for --grpo)")
+    tr.add_argument("--distill", action="store_true",
+                    help="verifier-gated on-policy distillation (Thinking Machines, Oct 2025): "
+                         "per-token reverse-KL to a teacher on trajectories that PASS the real "
+                         "verifier. Prints the dry-run plan unless --execute")
+    tr.add_argument("--execute", action="store_true",
+                    help="with --distill: actually run the distillation loop (GPU box; needs "
+                         "--rl-task for the verifier gate + torch/transformers/peft). Default is "
+                         "dry-run")
     tr.set_defaults(func=_cmd_train)
 
     tv = sub.add_parser("train-verifier",

@@ -9,10 +9,131 @@ Heavy deps are imported lazily. On Windows, run through the ML shim so torch loa
 """
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 from forgeloop.training.train_lora import (_SMOKE_MODEL, TrainConfig, _bind_dtensor,
                                            _cuda_available, _supported)
+
+
+def _validate_loss_recipe(cfg: TrainConfig) -> None:
+    """Batch-10 loss-recipe validation: single-owner guard + mutual-exclusion warnings. Pure python.
+
+    (1) SINGLE-OWNER GUARD (raise): GRPOConfig.scale_rewards is owned by TWO TrainConfig knobs —
+        grpo_scale_rewards (the DeepSWE/Dr.GRPO passthrough) and difficulty_scale_rewards (the
+        Batch-9 native difficulty knob). The difficulty assignment lands LAST in the kwargs merge
+        below, so if both are set it would silently OVERRIDE the explicit grpo_scale_rewards — a
+        Dr.GRPO run could quietly lose its std-removal. Raising is safer than preferring either.
+    (2) Dr.GRPO x difficulty_advantage (warn): grpo_scale_rewards=False removes GRPO's /std advantage
+        scaling (Dr.GRPO arXiv:2503.20783) — combining it with the Batch-9 difficulty_advantage
+        rescale double-counts group difficulty (both up-weight low-variance/hard groups).
+    (3) GSPO pairing (warn): importance_sampling_level='sequence' (GSPO arXiv:2507.18071, trl>=0.20)
+        must pair with loss_type='grpo' — per-token-summing loss types (dr_grpo/cispo/dapo/bnpo)
+        mis-weight sequences under sequence-level IS (trl issue #3823).
+
+    Called by grpo_dry_run and at the top of train_grpo (before any heavy import), so a conflicting
+    config fails fast and identically on the CPU and GPU boxes. With none of the knobs set this is a
+    no-op — byte-identical default behavior."""
+    if (getattr(cfg, "grpo_scale_rewards", None) is not None
+            and getattr(cfg, "difficulty_scale_rewards", None) is not None):
+        raise ValueError(
+            "GRPOConfig.scale_rewards has two owners set: grpo_scale_rewards="
+            f"{cfg.grpo_scale_rewards!r} (DeepSWE/Dr.GRPO passthrough) AND difficulty_scale_rewards="
+            f"{cfg.difficulty_scale_rewards!r} (Batch-9 difficulty knob). difficulty_scale_rewards "
+            "is merged last and would silently override the explicit grpo_scale_rewards — set "
+            "exactly ONE of the two knobs.")
+    if (getattr(cfg, "grpo_scale_rewards", None) is False
+            and getattr(cfg, "difficulty_advantage", False)):
+        warnings.warn(
+            "Dr.GRPO std-removal (grpo_scale_rewards=false) is combined with difficulty_advantage: "
+            "both re-weight low-variance/hard groups, so the difficulty rescale double-counts. "
+            "Consider disabling one of them.", stacklevel=2)
+    if (getattr(cfg, "grpo_importance_sampling_level", None) == "sequence"
+            and getattr(cfg, "grpo_loss_type", None) in ("dr_grpo", "cispo", "dapo", "bnpo")):
+        warnings.warn(
+            "GSPO (grpo_importance_sampling_level='sequence') is paired with grpo_loss_type="
+            f"{cfg.grpo_loss_type!r}: per-token-summing loss types mis-weight sequences under "
+            "sequence-level importance sampling (trl issue #3823). GSPO must pair with "
+            "loss_type='grpo'.", stacklevel=2)
+
+
+def greso_select(cfg: TrainConfig, task_ids, history=None, seed=None):
+    """Batch-10 GRESO pre-rollout selection (arXiv:2506.02177) — pure python, CPU-testable.
+
+    Returns ``(kept, skipped, report, history)``. When ``cfg.greso`` is off (the default) this is a
+    strict no-op: every task is kept, forgeloop.training.greso is never even imported, and the
+    report is ``{"enabled": False}`` — byte-identical task selection. When on, the per-task
+    zero-variance streak history is loaded from ``cfg.greso_state_path`` (when set and present, else
+    a fresh one — or pass ``history`` explicitly) and greso.select_tasks partitions ``task_ids``
+    with skip probability ``1 - greso_pe**z`` per task (exploration floor: greso_pe > 0, enforced by
+    greso). Selection is report-only w.r.t. rewards; the caller records ONE post-rollout epoch
+    verdict per run via ``history.record_epoch`` and persists ``history.to_dict()``. Multi-task
+    drivers (curriculum loops / gpu_rl_pipeline) call this over their whole roster; train_grpo
+    below calls it over its single task.
+
+    Seed discipline (Batch-10 review fix): an EXPLICIT ``seed`` gives a fully deterministic draw
+    (tests). With ``seed=None`` (the trainer path) the RNG is salted with the history's persistent
+    draw counter mixed into ``cfg.seed`` — hash((cfg.seed, n_draws)), deterministic for ints — so
+    every run draws a FRESH uniform. Reusing the raw cfg.seed each run replayed the IDENTICAL u
+    forever: once a task's p_skip crossed that constant it was skipped deterministically on every
+    run (and a skipped run records nothing, freezing z) — permanent abandonment, the exact thing
+    the exploration floor forbids. The bumped counter is persisted even on a skipped run.
+
+    State loading is fault-tolerant: a truncated/corrupt state file (e.g. a run killed mid-write)
+    falls back to a fresh history with a loud warning — the history is a disposable efficiency
+    hint and must never block training."""
+    if not getattr(cfg, "greso", False):
+        return list(task_ids), [], {"enabled": False}, history
+    from forgeloop.training import greso  # lazy: only imported when the gate is on
+
+    if history is None:
+        import json as _json
+        state_path = getattr(cfg, "greso_state_path", None)
+        if state_path and Path(state_path).exists():
+            try:
+                history = greso.GresoHistory.from_dict(
+                    _json.loads(Path(state_path).read_text(encoding="utf-8")))
+            except (ValueError, OSError) as _exc:  # JSONDecodeError is a ValueError
+                warnings.warn(
+                    f"greso: state file {state_path} is unreadable ({_exc}); starting a fresh "
+                    "history (the store is a disposable efficiency hint — it must never block "
+                    "training).", stacklevel=2)
+                history = greso.GresoHistory()
+        else:
+            history = greso.GresoHistory()
+    if seed is None:
+        # Per-run salt: hash of an int tuple is deterministic across processes (PYTHONHASHSEED
+        # only randomizes str/bytes), so runs are reproducible given (cfg.seed, persisted counter)
+        # yet each run draws independent randomness.
+        seed = hash((int(getattr(cfg, "seed", 0)), history.bump_draws()))
+    kept, skipped, report = greso.select_tasks(
+        task_ids, history, p_e=getattr(cfg, "greso_pe", 0.9), seed=seed)
+    report = dict(report)
+    report["enabled"] = True
+    return kept, skipped, report, history
+
+
+def _greso_persist(cfg: TrainConfig, history, log=print) -> None:
+    """Persist the GRESO history ATOMICALLY (tmp file + os.replace) — best-effort, never raising.
+
+    Atomicity matters: the old in-place write_text could be interrupted (OOM-kill / power loss)
+    leaving truncated JSON that poisoned every later startup. os.replace is atomic on POSIX and
+    Windows, so the state file is always either the old snapshot or the new one. Failures are
+    logged and swallowed: persistence must never mask a training error (and greso_select's loader
+    tolerates a corrupt file anyway)."""
+    if history is None or not getattr(cfg, "greso_state_path", None):
+        return
+    try:
+        import json as _json
+        import os as _os
+        _sp = Path(cfg.greso_state_path)
+        _sp.parent.mkdir(parents=True, exist_ok=True)
+        _tmp = _sp.with_name(_sp.name + ".tmp")
+        _tmp.write_text(_json.dumps(history.to_dict()), encoding="utf-8")
+        _os.replace(_tmp, _sp)
+        log(f"  [GRPO] greso: persisted task history to {_sp}")
+    except OSError as _exc:  # noqa: BLE001 - persistence is best-effort
+        log(f"  [GRPO] greso: could not persist history: {_exc}")
 
 
 def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
@@ -23,6 +144,9 @@ def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
     task = Task.from_yaml(task_file)
     if not task.verifier.checks:
         raise ValueError(f"RL task '{task.task_id}' has no verifier checks to reward against")
+    # Batch-10: fail fast on a conflicting loss recipe (scale_rewards single-owner guard + GSPO/
+    # Dr.GRPO pairing warnings) — same validation the real trainer runs.
+    _validate_loss_recipe(cfg)
     # Merge the DeepSWE (compact_filter) and DAPO passthrough knob sets — both default {} when unset,
     # and both are filtered by _supported() on the trainer, so they compose without clobbering.
     _passthrough = dict(compact_filter.deepswe_grpo_kwargs(cfg))
@@ -30,6 +154,12 @@ def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
     # Batch-9 Upgrade 3: DAPO dynamic-sampling knobs — merged last so a dynamic-sampling value wins on
     # any key overlap; {} when unset, and _supported drops unknowns on old trl.
     _passthrough.update(resample.dapo_dynamic_sampling_kwargs(cfg))
+    # Batch-10: IcePop passthrough knobs — gated on the master toggle; inert on every current trl
+    # (no GRPOConfig defines icepop_*, so _supported drops them) but reported here honestly.
+    _icepop_kwargs = {}
+    if getattr(cfg, "icepop", False):
+        from forgeloop.training import icepop
+        _icepop_kwargs = icepop.icepop_grpo_kwargs(cfg)
     return {
         "mode": "grpo-dry-run",
         "base_model": cfg.base_model,
@@ -51,6 +181,11 @@ def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
         "max_resample_frac": float(getattr(cfg, "max_resample_frac", 0.5)),
         "difficulty_advantage": bool(getattr(cfg, "difficulty_advantage", False)),
         "difficulty_alpha": float(getattr(cfg, "difficulty_alpha", 1.0)),
+        # Batch-10 flags — all OFF by default, so the plan is unchanged unless enabled.
+        "greso": bool(getattr(cfg, "greso", False)),
+        "greso_pe": float(getattr(cfg, "greso_pe", 0.9)),
+        "icepop": bool(getattr(cfg, "icepop", False)),
+        "icepop_grpo_kwargs": _icepop_kwargs,
         "deepswe_grpo_kwargs": compact_filter.deepswe_grpo_kwargs(cfg),
         "dapo_grpo_kwargs": dapo.dapo_grpo_kwargs(cfg),
         "dapo_dynamic_sampling_kwargs": resample.dapo_dynamic_sampling_kwargs(cfg),
@@ -58,7 +193,16 @@ def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
     }
 
 
-def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> str:
+def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> "str | None":
+    """Run verifier-grounded GRPO; return the adapter output dir.
+
+    Returns ``None`` (and trains/saves NOTHING) when the OFF-by-default GRESO gate draws a
+    pre-rollout skip — callers must branch on it (cli.py reports trained:false/skipped:greso).
+    Returning the out_dir on the skip path made pipelines load a missing or STALE adapter as if it
+    were this run's output (Batch-10 review fix)."""
+    # Batch-10: loss-recipe validation FIRST (pure python, before any heavy import) so a config
+    # where two knobs own GRPOConfig.scale_rewards fails identically on the CPU and GPU boxes.
+    _validate_loss_recipe(cfg)
     try:
         import torch
         from datasets import Dataset
@@ -89,6 +233,32 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
     base_model = _SMOKE_MODEL if smoke else cfg.base_model
     cuda = _cuda_available()
     log(f"  [GRPO] base_model={base_model} cuda={cuda} task={task.task_id} G={cfg.num_generations}")
+
+    # Batch-10 GRESO (OFF by default): PRE-rollout zero-variance skip over this trainer's task set —
+    # a single task here (multi-task drivers call greso_select over their whole roster). If the
+    # task's recorded streak of zero-variance groups draws a skip this run, honor it: don't roll
+    # out at all (the whole point is not spending rollout compute on a predicted signal-less
+    # update); the exploration floor guarantees a later run keeps it. Post-rollout, _shape collects
+    # each group's collapse verdict and the finally block records ONE epoch entry into the history
+    # (z counts consecutive zero-variance EPOCHS, never per-batch reward calls — Batch-10 review
+    # fix), persisted atomically. Byte-identical when off: no import, no selection, no recording.
+    _greso_history = None
+    _greso_group_verdicts: list = []  # per-group collapse verdicts collected across this run
+    if getattr(cfg, "greso", False):
+        _g_kept, _g_skipped, _g_report, _greso_history = greso_select(cfg, [task.task_id])
+        for _pt in _g_report["per_task"]:
+            log(f"  [GRPO] greso: task={_pt['task_id']} z={_pt['z']} p_skip={_pt['p_skip']:.3f} "
+                f"skipped={_pt['skipped']} (p_e={_g_report['p_e']})")
+        if not _g_kept:
+            log(f"  [GRPO] greso: skipping this rollout entirely (predicted zero-variance group; "
+                f"exploration floor p_e={_g_report['p_e']} will revisit it)")
+            # Persist the BUMPED draw counter even though nothing trains: without this, the next
+            # run re-derives the SAME seed, draws the SAME u against the SAME frozen z, and the
+            # task is skipped deterministically forever (Batch-10 review fix). Return None — NOT
+            # the out_dir: nothing was trained or saved, and reporting the dir made downstream
+            # consumers load a missing/stale adapter as this run's output.
+            _greso_persist(cfg, _greso_history, log)
+            return None
 
     tok = AutoTokenizer.from_pretrained(base_model)
     if tok.pad_token is None:
@@ -197,6 +367,17 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
                                if results else None)
             totals = advantage.difficulty_normalized(
                 totals, group_pass_rate, alpha=getattr(cfg, "difficulty_alpha", 1.0))
+        # Batch-10 GRESO: POST-rollout, COLLECT this group's collapse verdict (the verdict source
+        # is dapo.is_degenerate_group — the same single owner the dynamic-sampling report above
+        # uses). _shape fires once per training batch, i.e. MANY times per run for this one task,
+        # while the GRESO spec's z counts consecutive zero-variance EPOCHS — so we never record
+        # here; the finally block reduces these verdicts to ONE record_epoch call per run
+        # (Batch-10 review fix: per-call recording inflated z by ~the batch count in a single run,
+        # over-skipping ~6x and feeding the permanent-abandonment threshold). Collecting never
+        # mutates `totals`. Guarded on the history object, which exists only when cfg.greso —
+        # byte-identical off.
+        if _greso_history is not None and totals:
+            _greso_group_verdicts.append(dapo.is_degenerate_group(totals))
         return totals
 
     def verifier_reward(completions, **kwargs):
@@ -289,10 +470,25 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
         # Batch-9 Upgrade 4: optional native difficulty/scale knob (scale_rewards). Only forwarded when
         # SET, never on smoke; _supported drops it on a trl whose GRPOConfig lacks it. The order-
         # preserving reward-vector rescale in _shape is the portable CPU path; this is its GPU-box native
-        # complement. NOTE: compact_filter's grpo_scale_rewards also maps to scale_rewards; if BOTH are
-        # set this assignment (later) wins — they are the SAME GRPOConfig field, so set only one.
+        # complement. NOTE: compact_filter's grpo_scale_rewards also maps to scale_rewards; setting BOTH
+        # is a config bug caught by _validate_loss_recipe at the top of this function (raises), so this
+        # later assignment can never silently override an explicitly-set grpo_scale_rewards.
         if getattr(cfg, "difficulty_scale_rewards", None) is not None:
             config_kwargs["scale_rewards"] = cfg.difficulty_scale_rewards
+        # Batch-10 IcePop: forward the icepop_* knobs ONLY when the master gate is on. INERT today by
+        # construction — no released GRPOConfig defines icepop_* kwargs, so _supported below always
+        # drops them (verified against this box's trl 0.12.2 in tests/test_loss_recipes.py); they name
+        # the config surface for the future GPU-side loss patch. REPORT HOOK (GPU box, report-only):
+        # when the trainer exposes per-token logprobs from BOTH engines (trainer recompute + vLLM
+        # rollout), log
+        #     icepop.icepop_report(lp_train, lp_infer, beta=cfg.icepop_beta or 2.0)["masked_fraction"]
+        # per step as the train/infer-mismatch gauge — a climb means the rollout engine's distribution
+        # is drifting from the trainer (stale weights / dtype skew / kernel divergence). We deliberately
+        # do NOT fake a GRPOTrainer loss patch here: trl 0.12.2 has no GRPOTrainer to patch, so the
+        # icepop_mask multipliers are consumed on the GPU box later.
+        if getattr(cfg, "icepop", False):
+            from forgeloop.training import icepop
+            config_kwargs.update(icepop.icepop_grpo_kwargs(cfg))
     args = GRPOConfig(**_supported(GRPOConfig.__init__, config_kwargs))
     trainer = GRPOTrainer(**_supported(GRPOTrainer.__init__, dict(
         model=model, reward_funcs=[verifier_reward], args=args, train_dataset=ds,
@@ -304,5 +500,18 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> s
         tok.save_pretrained(out_dir)
     finally:
         reward.close()
+        # Batch-10 GRESO: reduce the run's per-group collapse verdicts (collected in _shape) to
+        # ONE epoch-level record — this run's task-epoch was zero-variance iff EVERY group
+        # collapsed (greso.epoch_verdict; one informative group is real signal and resets the
+        # streak) — then persist ATOMICALLY. Only when the gate is on; failures to persist must
+        # never mask a training error.
+        if _greso_history is not None:
+            if _greso_group_verdicts:
+                from forgeloop.training import greso as _greso_mod
+                _z = _greso_history.record_epoch(
+                    task.task_id, _greso_mod.epoch_verdict(_greso_group_verdicts))
+                log(f"  [GRPO] greso: recorded 1 epoch over {len(_greso_group_verdicts)} groups "
+                    f"-> z={_z}")
+            _greso_persist(cfg, _greso_history, log)
     log(f"  [GRPO] saved adapter to {out_dir}")
     return out_dir

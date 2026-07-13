@@ -54,6 +54,64 @@ class RewardWeights:
     # a graded check, and far below all_pass. A pure tie-breaker among not-all-pass attempts. No model. ---
     stage_credit: bool = False    # when True + NOT all-pass, add bounded credit for setup stages that ran GREEN
     stage_credit_cap: float = 1.8  # max stage contribution; forced < per_check (2.0) by combine_stage (0.9*per_check)
+    # --- Batch-10: test-difficulty-TIERED dense reward (MiMo arXiv:2505.07608; OFF by default;
+    # ADDITIVE). Weights each check by EMPIRICAL difficulty — the per-(task, check) pass-rate REDUCED
+    # over MANY logged attempts (reward_testdiff.build_tiers: SOFT tier split, never STRICT; flaky
+    # checks excluded via the Batch-4 detector's exclude set; a cold-start task with < min_attempts
+    # logged rows yields {} -> exactly 0.0 credit, i.e. today's flat per-check term stands alone).
+    # Tiers are recomputed by the CALLER on a SCHEDULE (per epoch / every K steps), never per-step,
+    # and arrive via score_completion's testdiff_tiers argument (None = off). testdiff_cap mirrors
+    # dense_cap: 1.8 == 0.9*per_check, STRICTLY below all_pass (10.0) — and combine_testdiff
+    # re-clamps below the anchor regardless of caller input, so a partially-passing patch can never
+    # rival an end-to-end pass. reward = reality: the only inputs are executed per_check verdicts
+    # aggregated over executed history — no model estimates difficulty. ---
+    testdiff: bool = False        # when True + testdiff_tiers given + NOT all-pass, add bounded tiered credit
+    testdiff_cap: float = 1.8     # max testdiff contribution; mirrors dense_cap (0.9*per_check) << all_pass (10.0)
+
+
+def _validate_shaping_anchor(w: "RewardWeights") -> None:
+    """Batch-10 review fix: JOINT anchor guard over the not-all-pass shaping terms.
+
+    Each shaping term (dense / stage_credit / testdiff) individually clamps its OWN contribution
+    below an anchor (reward_dense.combine, reward_step.combine_stage, combine_testdiff), but those
+    clamps are PER-TERM: individually-legal caps can SUM past the all_pass anchor. Concretely, a
+    coverage-gate-withheld patch (per_check all green, passed forced False) collects full per_check
+    credit PLUS every enabled shaping term — with e.g. testdiff_cap=9.0 (per-term legal: it sits at
+    combine_testdiff's own 0.9*all_pass clamp) + dense 1.8 + stage 1.8 = 12.6 total shaping, it
+    would outrank an honestly all-pass patch that missed the minimal_diff bonus (whose margin over
+    the same per_check base is exactly all_pass = 10.0). So: when shaping terms are ENABLED, their
+    EFFECTIVE caps
+    (i.e. after each combiner's own defensive clamp — mirrored exactly here) must sum STRICTLY
+    below all_pass. Raise loudly otherwise (same fail-fast style as train_grpo's
+    _validate_loss_recipe). Shipped defaults (1.8 + 1.8 + 1.8 = 5.4 < 10.0) pass silently; the
+    efficiency term is excluded because it only ever pays ALL-PASS patches (correctness-gated), so
+    it can never help a failing patch outrank a correct one. Terms that are OFF contribute nothing
+    — with no shaping enabled this is a no-op and behavior is byte-identical."""
+    anchor = float(w.all_pass)
+    terms: list = []
+    if getattr(w, "dense", False):
+        cap = float(w.dense_cap)
+        eff = cap if 0.0 <= cap < anchor else (anchor * 0.9 if anchor > 0 else 0.0)
+        terms.append(("dense_cap", max(eff, 0.0)))  # mirrors reward_dense.combine's safe_cap
+    if getattr(w, "stage_credit", False):
+        per = float(w.per_check) if w.per_check > 0 else 0.0
+        cap = float(w.stage_credit_cap)
+        eff = cap if 0.0 <= cap < per else per * 0.9
+        terms.append(("stage_credit_cap", max(eff, 0.0)))  # mirrors reward_step.combine_stage
+    if getattr(w, "testdiff", False):
+        cap = max(float(getattr(w, "testdiff_cap", 1.8)), 0.0)
+        safe = anchor * 0.9 if anchor > 0 else 0.0
+        terms.append(("testdiff_cap", min(cap, safe)))  # mirrors combine_testdiff's safe_cap
+    if terms and anchor > 0:
+        total = sum(v for _, v in terms)
+        if total >= anchor:
+            detail = " + ".join(f"{name}~{v:g}" for name, v in terms)
+            raise ValueError(
+                "RewardWeights shaping caps jointly break the correctness anchor: the enabled "
+                f"not-all-pass terms' effective caps sum to {total:g} ({detail}) >= all_pass="
+                f"{anchor:g}. A failing (e.g. coverage-withheld fake-green) patch could then "
+                "outrank an honestly all-pass patch. Lower the caps so their SUM stays strictly "
+                "below all_pass (defaults: 1.8 each).")
 
 
 @dataclass
@@ -72,7 +130,8 @@ class RewardResult:
 def score_completion(task, completion_text: str, sandbox,
                      weights: Optional[RewardWeights] = None,
                      group_pass_rates: Optional[dict] = None,
-                     group_durations: Optional[list] = None) -> RewardResult:
+                     group_durations: Optional[list] = None,
+                     testdiff_tiers: Optional[dict] = None) -> RewardResult:
     """Parse a patch from `completion_text`, apply it in `sandbox`, run the verifier, return reward.
 
     The sandbox is reset to base first, so each completion is scored independently.
@@ -80,8 +139,19 @@ def score_completion(task, completion_text: str, sandbox,
     `group_durations` (Batch-6 Upgrade 1, used only when weights.efficiency is set) is the list of
     TOTAL real check-seconds for the ALL-PASS members of this GRPO group; an all-pass patch then earns
     a tiny group-relative speed bonus (anchored strictly below minimal_diff). When None or the patch
-    is not all-pass, no efficiency is added — default behavior is unchanged."""
+    is not all-pass, no efficiency is added — default behavior is unchanged.
+
+    `testdiff_tiers` (Batch-10, used only when weights.testdiff is set) is ONE task's
+    {check_name: tier_weight} map from reward_testdiff.build_tiers — computed by the caller on a
+    SCHEDULE over MANY logged attempts (never from this single trajectory). A not-all-pass patch
+    then earns bounded credit for the tiered checks it passed, anchored strictly below all_pass by
+    combine_testdiff. When None (the default) or the patch is all-pass, nothing is added — default
+    behavior is unchanged."""
     w = weights or RewardWeights()
+    # Batch-10 review fix: fail fast on shaping caps that JOINTLY break the correctness anchor
+    # (each combiner clamps only its own term). Pure arithmetic over the enabled flags — a no-op
+    # with the shipped defaults or with all shaping off.
+    _validate_shaping_anchor(w)
     comp: dict[str, float] = {}
 
     try:
@@ -233,6 +303,26 @@ def score_completion(task, completion_text: str, sandbox,
             cap=w.stage_credit_cap)
         comp["stage_credit"] = _stage_total - reward
         reward = _stage_total
+
+    # --- Batch-10: test-difficulty-TIERED dense credit (only when enabled AND tiers supplied AND NOT
+    # all-pass). Mirrors the Batch-2 dense fold above exactly: `testdiff_tiers` is ONE task's
+    # {check_name: weight} map from reward_testdiff.build_tiers — the EMPIRICAL per-(task, check)
+    # difficulty reduced over MANY logged attempts (SOFT tier split; flaky checks excluded upstream;
+    # a cold-start {} map yields exactly 0.0 credit), recomputed by the caller on a SCHEDULE, never
+    # per-step. The credit sums the tier weights of the checks that actually PASSED in THIS attempt's
+    # executed per_check vector, capped by w.testdiff_cap, and combine_testdiff re-clamps the
+    # contribution STRICTLY below the all_pass anchor (and is a no-op for an all-pass patch — the
+    # `not passed` guard here double-locks it), so a partially-passing patch can never rival an
+    # end-to-end pass. reward = reality: no model estimates difficulty; every input is an executed
+    # verdict. Byte-identical when the flag is off or no tiers are supplied.
+    if getattr(w, "testdiff", False) and testdiff_tiers is not None and not passed:
+        from forgeloop.training import reward_testdiff
+        _td_credit = reward_testdiff.testdiff_credit(per_check, testdiff_tiers,
+                                                     getattr(w, "testdiff_cap", 1.8))
+        _td_total = reward_testdiff.combine_testdiff(reward, _td_credit,
+                                                     all_pass_anchor=w.all_pass, all_pass=passed)
+        comp["testdiff"] = _td_total - reward
+        reward = _td_total
 
     return RewardResult(total=reward, passed=passed, checks_passed=n_pass,
                         checks_total=n_total, failure_type=failure_type,

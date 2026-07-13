@@ -78,6 +78,13 @@ class TrainConfig:
     grpo_scale_rewards: Optional[bool] = None             # GRPOConfig.scale_rewards
     grpo_beta: Optional[float] = None                     # GRPOConfig.beta (KL coef)
     grpo_mask_truncated_completions: Optional[bool] = None  # GRPOConfig.mask_truncated_completions
+    # --- Batch-10: GSPO sequence-level importance sampling (arXiv:2507.18071, Qwen) -> GRPOConfig.
+    # importance_sampling_level — a SEPARATE GRPOConfig axis from loss_type (requires trl>=0.20;
+    # _supported drops it on anything older, including this box's 0.12.2 -> no behavior change).
+    # MUST pair with loss_type='grpo': per-token-summing loss types (dr_grpo/cispo/dapo/bnpo)
+    # mis-weight sequences under sequence-level IS (trl issue #3823) — train_grpo warns on a bad
+    # pairing. GSPO paper hyperparams: grpo_beta 0.0, epsilon 3e-4, epsilon_high 4e-4.
+    grpo_importance_sampling_level: Optional[str] = None  # GRPOConfig.importance_sampling_level ('sequence')
     # --- Batch-6 Upgrade 1: correctness-gated EFFICIENCY reward (OFF by default; ADDITIVE). When on,
     # an ALL-PASS patch earns a tiny group-relative speed bonus from measured duration_s, anchored
     # strictly below minimal_diff. See forgeloop/training/reward_efficiency.py + train_grpo.py. ---
@@ -120,6 +127,28 @@ class TrainConfig:
     # no behavior change). DAPO's asymmetric clip-higher; set only on the trl>=0.14 GPU box.
     dapo_epsilon_low: Optional[float] = None              # GRPOConfig.epsilon (PPO low clip)
     dapo_epsilon_high: Optional[float] = None             # GRPOConfig.epsilon_high (DAPO clip-higher)
+    # --- Batch-10: GRESO pre-rollout task skipping (arXiv:2506.02177, NeurIPS'25; OFF by default;
+    # ADDITIVE). When `greso`, train_grpo consults forgeloop/training/greso.py BEFORE rollout: a task
+    # whose GRPO group was zero-variance (dapo.is_degenerate_group — the ONE collapse definition) for
+    # z consecutive epochs is skipped with p_skip = 1 - greso_pe**z; the exploration floor (greso_pe
+    # STRICTLY > 0) means no task is ever permanently abandoned. Post-rollout, each group's REAL
+    # reward vector is recorded back into the rolling history (optionally persisted). reward =
+    # reality: selection only reallocates rollout compute — it never scores or reshapes any reward.
+    # Distinct from curriculum.py (static offline) and resample.py (post-rollout re-draw). ---
+    greso: bool = False                                   # master toggle: GRESO pre-rollout zero-variance skip
+    greso_pe: float = 0.9                                 # per-epoch keep base (exploration floor); MUST be in (0,1]; 1.0 = never skip
+    greso_state_path: Optional[str] = None                # optional json file persisting the per-task z streaks across runs
+    # --- Batch-10: IcePop train/infer-mismatch knobs (GLM-5 arXiv:2602.15763 Sec 3.2; origin Ring-1T
+    # arXiv:2510.18855; OFF by default). pop(rho, lo, hi) is a two-sided HARD MASK — an out-of-band
+    # train/infer probability-ratio token contributes ZERO gradient — NOT a PPO clip (which merely
+    # saturates). The knobs are INERT passthroughs today: no released GRPOConfig defines icepop_*
+    # kwargs, so _supported always drops them; they name the config surface for the future GPU-side
+    # GRPOTrainer loss patch and gate the CPU-side monitor (icepop.icepop_report), whose
+    # masked_fraction climbing means the vLLM rollout distribution is drifting from the trainer. ---
+    icepop: bool = False                                  # master toggle: forward icepop_* knobs (inert today) + the report hook
+    icepop_beta: Optional[float] = 2.0                    # symmetric ratio band [1/beta, beta] (GLM-5 uses beta=2); only read when icepop
+    icepop_lo: Optional[float] = None                     # explicit lower ratio bound (Ring-1T used 0.5); set BOTH lo and hi or neither
+    icepop_hi: Optional[float] = None                     # explicit upper ratio bound (Ring-1T used 5.0)
     # --- Batch-6 Upgrade 3: RLEP prioritized experience replay (OFF by default). Read only by the
     # `forgeloop replay` dry-run / replay.build_replay_buffer; alters NO existing training path. ---
     replay_file: str = "dataset/"                         # harvested dir (or a file inside it) the replay buffer reads

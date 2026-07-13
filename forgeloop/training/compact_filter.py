@@ -166,6 +166,12 @@ _GRPO_PASSTHROUGH: Tuple[Tuple[str, str], ...] = (
     ("grpo_scale_rewards", "scale_rewards"),
     ("grpo_beta", "beta"),
     ("grpo_mask_truncated_completions", "mask_truncated_completions"),
+    # Batch-10: GSPO (arXiv:2507.18071, Qwen) — sequence-level importance sampling. A SEPARATE
+    # GRPOConfig axis from loss_type; requires trl>=0.20 (silently dropped by _supported on anything
+    # older, the pinned 0.12.2 included). Pair ONLY with loss_type='grpo': per-token-summing loss
+    # types mis-weight sequences under sequence-level IS (trl issue #3823) — train_grpo warns on a
+    # bad pairing via _validate_loss_recipe.
+    ("grpo_importance_sampling_level", "importance_sampling_level"),
 )
 
 

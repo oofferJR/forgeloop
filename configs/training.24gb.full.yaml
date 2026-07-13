@@ -57,11 +57,68 @@ training:
   # difficulty_advantage: true     # Batch 9: scale a group's mean-centered spread by its measured
   # difficulty_alpha: 1.0          #   all-pass rate — rank-PRESERVING (never reorders correct patches)
 
-  # --- DeepSWE / DAPO passthrough -> GRPOConfig (trl>=0.14 only; dropped by _supported on older trl) ---
-  # grpo_loss_type: dr_grpo        # Batch 3: DeepSWE GRPO++ loss variant
-  # grpo_scale_rewards: false      # Batch 3
+  # ==========================================================================================
+  # LOSS RECIPE (Batch 10) — Dr.GRPO / GSPO / CISPO are COMPETING GRPO loss recipes: A/B them
+  # against each other, NEVER stack them (enable AT MOST ONE of the three blocks below). Every
+  # knob here is a GRPOConfig passthrough: a trl too old for a knob silently drops it via
+  # _supported (no behavior change; GSPO needs trl>=0.20, the rest trl>=0.14-ish).
+  # SINGLE-OWNER RULE: GRPOConfig.scale_rewards is owned by grpo_scale_rewards OR
+  # difficulty_scale_rewards — setting BOTH makes train_grpo raise instead of letting the
+  # difficulty knob silently win (it is merged last).
+  # ==========================================================================================
+  # [ON — RECOMMENDED] Dr.GRPO (arXiv:2503.20783). TWO knobs, BOTH required for the full fix:
+  grpo_loss_type: dr_grpo          # constant length-normalization — removes the "be verbose when
+                                    #   wrong" bias (unbiased token-level aggregation)
+  grpo_scale_rewards: false        # drop the /std advantage scaling — stops over-weighting
+                                    #   low-variance groups. NOTE: with std-removal on, ALSO enabling
+                                    #   difficulty_advantage double-counts group difficulty
+                                    #   (train_grpo warns loudly on that pairing).
+  #
+  # [OFF] GSPO (arXiv:2507.18071, Qwen) — SEQUENCE-level importance sampling; trl>=0.20 ONLY.
+  # MUST pair with loss_type 'grpo': per-token-summing loss types (dr_grpo/cispo/dapo/bnpo)
+  # mis-weight sequences under sequence-level IS (trl issue #3823; train_grpo warns). To enable,
+  # comment out the Dr.GRPO block above, then uncomment (paper hyperparams shown):
+  # grpo_importance_sampling_level: sequence
+  # grpo_loss_type: grpo           #   REQUIRED pairing (see above)
+  # grpo_beta: 0.0                 #   GSPO paper: no KL term
+  # dapo_epsilon_low: 0.0003       #   -> GRPOConfig.epsilon (paper 3e-4)
+  # dapo_epsilon_high: 0.0004      #   -> GRPOConfig.epsilon_high (paper 4e-4)
+  #
+  # [OFF] CISPO (arXiv:2506.13585, MiniMax) — clipped-IS-weight REINFORCE (loss_type 'cispo' is
+  # first-class in recent trl). REQUIRES a WIDE epsilon_high ~ 5.0: it bounds the IS WEIGHT, not
+  # a PPO clip — do NOT reuse the DAPO 0.28. To enable, comment out the Dr.GRPO block above,
+  # then uncomment:
+  # grpo_loss_type: cispo
+  # grpo_epsilon_high: 5.0
+  #
+  # DAPO clip-higher (Batch 6) — composes with the default 'grpo'/'dr_grpo' losses; do NOT mix
+  # with the GSPO/CISPO epsilon settings above (they own the same GRPOConfig fields):
   # dapo_epsilon_low: 0.2          # Batch 6 (DAPO): asymmetric clip
   # dapo_epsilon_high: 0.28        # Batch 6 (DAPO): higher upper clip ("clip-higher")
+
+  # --- GRESO pre-rollout skip (Batch 10, arXiv:2506.02177 NeurIPS'25; OFF by default) — skip a
+  # task whose GRPO group has been zero-variance for z consecutive epochs with probability
+  # p_skip = 1 - greso_pe**z. The exploration floor (greso_pe STRICTLY > 0) means no task is ever
+  # permanently abandoned. Selection only saves rollout compute — it never touches a reward. ---
+  # greso: true
+  # greso_pe: 0.9                  # per-epoch keep base, MUST be in (0, 1]; 1.0 = never skip
+  # greso_state_path: runs/greso_state.json   # persist per-task streaks across runs
+
+  # --- IcePop (Batch 10; GLM-5 arXiv:2602.15763 / Ring-1T arXiv:2510.18855; OFF by default) — a
+  # two-sided HARD MASK on per-token train/infer probability ratios: an out-of-band token's
+  # gradient is ZEROED (a mask, NOT a PPO clip, which merely saturates). The knobs are INERT
+  # passthroughs today (no released GRPOConfig defines icepop_*; _supported drops them) and gate
+  # the masked_fraction monitor: masked_fraction climbing = the vLLM rollout distribution is
+  # drifting from the trainer (stale weights / dtype skew / kernel divergence). ---
+  # icepop: true
+  # icepop_beta: 2.0               # symmetric band [1/beta, beta] = [0.5, 2.0] (GLM-5)
+  # icepop_lo: 0.5                 # OR the explicit asymmetric Ring-1T band [0.5, 5.0]
+  # icepop_hi: 5.0                 #   (set BOTH lo and hi, or neither — beta is ignored then)
+
+  # (Batch 10, reward-side: RewardWeights.testdiff — the MiMo arXiv:2505.07608 test-difficulty-
+  #  tiered dense credit — is OFF by default in reward.py and needs a tiers map built from MANY
+  #  logged attempts via reward_testdiff.build_tiers, passed per-task into score_completion by the
+  #  training driver on a schedule. No TrainConfig knob yet; see forgeloop/training/reward_testdiff.py.)
 
   # --- CIPO correction-RL (Batch 3) — used by `train --cipo` (repair.jsonl -> sampled fix) ---
   correction_file: dataset/repair.jsonl
@@ -84,3 +141,17 @@ verifier:
   lora_r: 32
   lora_alpha: 64
   lora_dropout: 0.05
+
+# --- Verifier-gated on-policy distillation (Batch 10; Thinking Machines blog, Oct 2025 — a blog,
+# cited honestly, not arxiv). Used by `forgeloop train --distill` (DRY-RUN by default; add
+# --execute --rl-task <task>.yaml on the GPU box to actually run). THESIS GATE: only whole
+# trajectories whose patch PASSES the real verifier (reward.score_completion) and survives the
+# drop-hacks screen are ever distilled; the per-token reverse-KL is a SEPARATE imitation loss in
+# train_distill.py and never appears in reward.py or the GRPO advantage path. ---
+# distill:
+#   student_model: Qwen/Qwen2.5-Coder-0.5B-Instruct
+#   teacher_model: Qwen/Qwen2.5-Coder-7B-Instruct
+#   trajectories_file: dataset/train/distill_trajectories.jsonl
+#   out_dir: models/forgeloop-distill-lora
+#   kl_temperature: 1.0
+#   kl_top_k: 0                    # >0 truncates the reverse KL to the student's top-k (memory saver)
