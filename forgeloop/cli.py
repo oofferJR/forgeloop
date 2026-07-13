@@ -918,6 +918,75 @@ def _cmd_generate_tests(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_tools_module(path: str):
+    """Load a user tool module (a ``.py`` exposing ``build_tools()`` and ``SEEDS``) by file path."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_forgeloop_tools_module", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"could not load a Python module from {path!r}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _cmd_generate_tools(args: argparse.Namespace) -> int:
+    """Mint EXECUTION-VERIFIED function-call data in Cactus Needle's {query, tools, answers} JSONL.
+
+    The judge is real execution: a seed's gold call must name a real tool, satisfy its schema, run, and
+    (when pinned) return the expected value — else it is DROPPED. Certified hard negatives are optional."""
+    from forgeloop.generators.toolgen import (generate_toolcall_rows, make_hard_negatives,
+                                              toolgen_dry_run)
+    from forgeloop.training.format_needle import build_from_toolgen, build_negatives_jsonl
+
+    _log = lambda m: print(m, file=sys.stderr)
+    print(f"forgeloop {__version__}  |  generate-tools from: {args.tools}", file=sys.stderr)
+    try:
+        mod = _load_tools_module(args.tools)
+        tools = mod.build_tools()
+        seeds = list(getattr(mod, "SEEDS", []))
+    except Exception as exc:  # noqa: BLE001 - surface any module error to the operator
+        print(f"error: could not load tools module {args.tools!r}: {exc}", file=sys.stderr)
+        return 2
+    if not seeds:
+        print("error: tools module exposes no SEEDS to verify", file=sys.stderr)
+        return 2
+
+    if args.dry_run:
+        plan = toolgen_dry_run(tools, seeds, with_negatives=not args.no_negatives, log=_log)
+        print(json.dumps(plan, indent=2))
+        return 0 if plan.get("would_emit") else 1
+
+    if not args.out:
+        print("error: --out is required (unless --dry-run)", file=sys.stderr)
+        return 2
+
+    result = generate_toolcall_rows(tools, seeds, log=_log)
+    if not result.rows:
+        print("error: no seed verified (every gold call failed real execution)", file=sys.stderr)
+        return 1
+    path, n, cov = build_from_toolgen(result, args.out, log=_log)
+
+    n_neg = 0
+    if not args.no_negatives and args.negatives:
+        negs = []
+        for row in result.rows:
+            negs.extend(make_hard_negatives(tools, row, log=_log))
+        _npath, n_neg = build_negatives_jsonl(negs, args.negatives, log=_log)
+
+    print(json.dumps({
+        "needle_jsonl": str(path),
+        "n_rows": n,
+        "n_dropped": result.n_dropped,
+        "per_tool_counts": cov["per_tool"],
+        "tools_below_threshold": cov["below_threshold"],
+        "threshold_per_tool": cov["threshold"],
+        "negatives_jsonl": str(args.negatives) if (args.negatives and not args.no_negatives) else None,
+        "n_certified_negatives": n_neg,
+    }, indent=2))
+    return 0
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     from forgeloop import ui
 
@@ -1223,6 +1292,22 @@ def build_parser() -> argparse.ArgumentParser:
     gt.add_argument("--dry-run", action="store_true",
                     help="plan only: report how many real mutants a suite would need to kill (no emit)")
     gt.set_defaults(func=_cmd_generate_tests)
+
+    gto = sub.add_parser("generate-tools",
+                         help="mint EXECUTION-VERIFIED function-call data in Needle's {query,tools,"
+                              "answers} JSONL (the tool-call data factory; no model judges anything)")
+    gto.add_argument("--tools", required=True, metavar="MODULE.py",
+                     help="path to a Python tool module exposing build_tools() -> [ToolSpec] and SEEDS "
+                          "(see examples/tools/home_tools.py)")
+    gto.add_argument("--out", default=None,
+                     help="output Needle JSONL for the verified positive rows (required unless --dry-run)")
+    gto.add_argument("--negatives", default=None, metavar="FILE.jsonl",
+                     help="also write CERTIFIED hard negatives to this preference/eval file (not SFT)")
+    gto.add_argument("--no-negatives", action="store_true",
+                     help="skip hard-negative generation entirely")
+    gto.add_argument("--dry-run", action="store_true",
+                     help="plan only: report kept/dropped seeds + certifiable negatives (no emit)")
+    gto.set_defaults(func=_cmd_generate_tools)
 
     ing = sub.add_parser("ingest", help="build tasks from SWE-bench instances or a GitHub issue")
     ing.add_argument("--swebench", default=None,
