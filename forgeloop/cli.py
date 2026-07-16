@@ -429,6 +429,34 @@ def _cmd_process(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_semalign(args: argparse.Namespace) -> int:
+    """Build CodeRL+ execution-semantics-alignment rows from FAILED rollouts and print the plan.
+
+    Batch-11: reads {task_id, code, passed} records, keeps the test-FAILING ones, executes each
+    program instrumented to print its final variable values (python -I, temp cwd, timeout), and
+    emits chat rows whose answer key is the EXECUTED values — the CodeRL+ failed-rollout reuse
+    (arXiv:2510.18471). Report-only by default: rows are written only with --write (to --out or the
+    config's semalign_out). NOTE: the build itself executes the candidate programs locally at
+    LocalSandbox trust level — point it only at your own pipeline's rollouts."""
+    from forgeloop.training.semalign import semalign_dry_run
+    from forgeloop.training.train_lora import TrainConfig
+
+    cfg = TrainConfig.from_yaml(args.config) if args.config else TrainConfig()
+    if args.timeout is not None:
+        cfg.semalign_timeout_s = args.timeout
+    if args.max_rows is not None:
+        cfg.semalign_max_rows = args.max_rows
+    # An explicit --out states intent to write — silently dropping it would leave the user pointing
+    # a later training run at a file that was never (re)written. --write alone uses the config path.
+    out_path = None
+    if args.out:
+        out_path = args.out
+    elif getattr(args, "write", False):
+        out_path = cfg.semalign_out
+    print(json.dumps(semalign_dry_run(cfg, in_path=args.records, out_path=out_path), indent=2))
+    return 0
+
+
 def _cmd_loop(args: argparse.Namespace) -> int:
     from forgeloop.continuous import continuous_loop
 
@@ -1178,6 +1206,24 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--no-dataset", action="store_true", dest="no_dataset",
                     help="do not read dataset/repair.jsonl (runs/ trajectories only)")
     pr.set_defaults(func=_cmd_process)
+
+    sa = sub.add_parser("semalign-data",
+                        help="build CodeRL+ execution-semantics rows from FAILED rollouts and print "
+                             "the plan (writes only with --write; executes the candidate programs)")
+    sa.add_argument("--config", default=None,
+                    help="path to training.yaml (reads the semalign_* keys)")
+    sa.add_argument("--records", default=None,
+                    help="failed-rollout records JSONL {task_id, code, passed} "
+                         "(default: config semalign_file)")
+    sa.add_argument("--out", default=None,
+                    help="output chat-rows JSONL; giving --out writes (no --write needed)")
+    sa.add_argument("--write", action="store_true",
+                    help="write the rows to the config's semalign_out (default: report-only)")
+    sa.add_argument("--timeout", type=float, default=None,
+                    help="hard per-program execution timeout in seconds. Overrides config")
+    sa.add_argument("--max-rows", type=int, default=None, dest="max_rows",
+                    help="cap on emitted rows. Overrides config")
+    sa.set_defaults(func=_cmd_semalign)
 
     lp = sub.add_parser("loop",
                         help="continuous self-improvement: generate -> solve -> export [-> train]")

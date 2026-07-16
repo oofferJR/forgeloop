@@ -67,6 +67,17 @@ class RewardWeights:
     # aggregated over executed history — no model estimates difficulty. ---
     testdiff: bool = False        # when True + testdiff_tiers given + NOT all-pass, add bounded tiered credit
     testdiff_cap: float = 1.8     # max testdiff contribution; mirrors dense_cap (0.9*per_check) << all_pass (10.0)
+    # --- Batch-11: VeRPO density CALIBRATION of the dense term's per-check weights (arXiv:2601.03525;
+    # inert by default). "difficulty" keeps the Batch-2 exp(-alpha*rho) weighting byte-identical;
+    # "verpo" divides each check's weight by a Gaussian-KDE estimate of how CROWDED its pass-rate
+    # neighborhood is (w' = exp(-alpha*rho)/(N_hat(rho)+delta)), so a lone frontier check is no longer
+    # out-massed by a crowd of interchangeable easy checks (VeRPO's "cardinality bias"; the naive
+    # uncalibrated form is exactly the pass-rate shaping arXiv:2605.02944 shows fails). ONLY consulted
+    # inside the dense block — with dense=False both modes are unreachable, and the calibrated weights
+    # feed the SAME anchored dense_partial_credit -> combine path (dense_cap << all_pass unchanged). ---
+    dense_calibration: str = "difficulty"  # per-check weighting mode: "difficulty" (Batch-2) | "verpo" (density-calibrated)
+    verpo_bandwidth: float = 0.1  # Gaussian-KDE bandwidth over pass-rates in [0,1]; only read when dense_calibration="verpo"
+    verpo_delta: float = 0.25     # density damping floor (bounds the sparse-region boost); only read when dense_calibration="verpo"
 
 
 def _validate_shaping_anchor(w: "RewardWeights") -> None:
@@ -93,6 +104,13 @@ def _validate_shaping_anchor(w: "RewardWeights") -> None:
         cap = float(w.dense_cap)
         eff = cap if 0.0 <= cap < anchor else (anchor * 0.9 if anchor > 0 else 0.0)
         terms.append(("dense_cap", max(eff, 0.0)))  # mirrors reward_dense.combine's safe_cap
+        # Batch-11: validate the weighting mode + bandwidth HERE (runs on every score_completion)
+        # rather than only inside the dense block, which is skipped for all-pass patches — a typo'd
+        # mode or a degenerate KDE bandwidth must fail on the first scored completion, not on the
+        # first FAILING one. verpo.validate_calibration is the single owner of what's legal.
+        from forgeloop.training import verpo as _verpo
+        _verpo.validate_calibration(getattr(w, "dense_calibration", "difficulty"),
+                                    getattr(w, "verpo_bandwidth", None))
     if getattr(w, "stage_credit", False):
         per = float(w.per_check) if w.per_check > 0 else 0.0
         cap = float(w.stage_credit_cap)
@@ -260,8 +278,15 @@ def score_completion(task, completion_text: str, sandbox,
 
     # --- Batch-2 P: bounded, anchored dense partial credit (only when enabled + data + not all-pass) ---
     if w.dense and group_pass_rates is not None and not passed:
-        from forgeloop.training import reward_dense
-        dweights = reward_dense.difficulty_weights(group_pass_rates, w.alpha)
+        from forgeloop.training import reward_dense, verpo
+        # Batch-11: one weighting-mode switch (verpo.resolve_weights). "difficulty" returns
+        # reward_dense.difficulty_weights(group_pass_rates, w.alpha) — byte-identical to the
+        # pre-Batch-11 call; "verpo" returns the density-calibrated weights. Unknown modes raise
+        # (fail fast — a silent fallback would corrupt an A/B between the two).
+        dweights = verpo.resolve_weights(
+            group_pass_rates, getattr(w, "dense_calibration", "difficulty"), w.alpha,
+            bandwidth=getattr(w, "verpo_bandwidth", None),
+            delta=getattr(w, "verpo_delta", None))
         dense_term = reward_dense.dense_partial_credit(per_check, dweights)
         dense_term += reward_dense.failure_tier_bonus(failure_type)  # EGCA graded tier credit
         new_total = reward_dense.combine(reward, dense_term, all_pass=passed,

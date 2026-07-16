@@ -39,6 +39,19 @@ OFF by default: gated behind `RewardWeights.testdiff = False` (integrator wiring
 reward.py behavior is byte-identical. The total contribution is bounded by `testdiff_cap`
 (default mirrors dense_cap = 1.8 << all_pass 10.0).
 
+Batch-11 AUDIT (arXiv:2605.02944 — raw pass-rate partial credit does NOT reliably beat binary
+rewards in critic-free RL; the mechanism is group-level gradient CANCELLATION: two partial-pass
+completions with CROSSED pass patterns earning equal reward pull conflicting gradient directions
+with equal force). Where this module stands against that finding: (1) the all_pass anchor is
+preserved — combine_testdiff keeps every partial contribution strictly below it, so the dominant
+gradient toward FULL correctness survives (the binary-anchor property the paper finds robust);
+(2) tiered UNEQUAL weights mean crossed patterns rarely tie exactly, unlike flat pass-count credit
+— but two same-tier crossed checks DO still tie, so the exposure is reduced, not eliminated;
+(3) the measurable signature is countable per group via cancel_audit.cancellation_report (gated
+behind cfg.shaping_audit) — a persistently high cancel_suspect_fraction on a run using this term
+is the empirical cue to fall back to the binary-anchored default or the VeRPO-calibrated dense
+mode (verpo.py), whose density calibration is the correction 2605.02944's failure mode calls for.
+
 PURE stdlib (only `math`). Loads + tests with zero ML deps (no torch/numpy at import).
 """
 from __future__ import annotations

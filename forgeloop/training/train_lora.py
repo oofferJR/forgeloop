@@ -149,6 +149,43 @@ class TrainConfig:
     icepop_beta: Optional[float] = 2.0                    # symmetric ratio band [1/beta, beta] (GLM-5 uses beta=2); only read when icepop
     icepop_lo: Optional[float] = None                     # explicit lower ratio bound (Ring-1T used 0.5); set BOTH lo and hi or neither
     icepop_hi: Optional[float] = None                     # explicit upper ratio bound (Ring-1T used 5.0)
+    # --- Batch-11: VeRPO density CALIBRATION of the dense term's per-check weights (arXiv:2601.03525;
+    # inert unless dense_reward). "difficulty" = the Batch-2 exp(-alpha*rho) weighting, byte-identical;
+    # "verpo" divides each weight by a Gaussian-KDE estimate of its pass-rate neighborhood's crowding
+    # (w' = exp(-alpha*rho)/(N_hat(rho)+delta)) so a lone frontier check is not out-massed by a crowd of
+    # easy checks (VeRPO's cardinality bias — the flaw that makes NAIVE pass-rate shaping fail per
+    # arXiv:2605.02944). Same anchored dense path (dense_cap << all_pass); see training/verpo.py. ---
+    dense_calibration: str = "difficulty"                 # dense per-check weighting: "difficulty" (Batch-2) | "verpo" (density-calibrated)
+    verpo_bandwidth: float = 0.1                          # Gaussian-KDE bandwidth over pass-rates; only read when dense_calibration="verpo"
+    verpo_delta: float = 0.25                             # KDE damping floor (bounds the sparse-region boost); only read when dense_calibration="verpo"
+    # --- Batch-11: QAE quantile-baseline advantage (arXiv:2509.22611, ICLR'26; OFF by default).
+    # Swaps GRPO's group-MEAN advantage baseline for the group K-QUANTILE: on hard prompts only rare
+    # successes get positive advantage, on easy prompts only remaining failures get negative — the
+    # entropy-stabilizing two-regime gate. A baseline swap CANNOT be emulated by reward shaping (trl
+    # re-centers on the mean downstream), so on this box cfg.qae gates a REPORT-ONLY per-group monitor
+    # (qae.qae_report: how many members QAE would zero / sign-flip vs the mean baseline) and the inert
+    # qae_* GRPOConfig passthrough for the future GPU-side trainer patch. Math-only published evidence
+    # — treat as an A/B hypothesis on code, not a proven upgrade. See training/qae.py. ---
+    qae: bool = False                                     # master toggle: log the QAE re-baselining report per group + forward qae_* knobs (inert today)
+    qae_k: Optional[float] = 0.75                         # quantile level K in (0,1]; only read when qae
+    # --- Batch-11: group-level gradient-CANCELLATION audit (arXiv:2605.02944; OFF by default;
+    # report-only). Counts, per GRPO group, pairs of completions with CONFLICTING partial solutions
+    # (A passes check x / fails y, B the reverse) and flags the pairs whose rewards TIE — equal
+    # mean-centered advantage pulling in conflicting directions is the paper's cancellation signature.
+    # Never mutates the reward vector; a persistently high cancel_suspect_fraction is the cue to prefer
+    # the binary anchor / calibrated dense mode over flat partial credit. See training/cancel_audit.py. ---
+    shaping_audit: bool = False                           # master toggle: log the per-group cancellation report (report-only)
+    # --- Batch-11: CodeRL+ semantic-alignment data factory (arXiv:2510.18471, ACL'26; additive data
+    # path only — alters NO training path, mirroring the replay_*/process_* knobs). Repurposes FAILED
+    # rollouts (test-failing but still-running standalone programs) into execution-VERIFIED chat rows:
+    # predict the program's final variable values, answer key = what the interpreter actually produced
+    # (training/semalign.py; `forgeloop semalign-data`). Biggest published gains at small-model scale.
+    # SECURITY: building rows EXECUTES the candidate programs locally (python -I, temp cwd, timeout —
+    # LocalSandbox trust level); point it only at your own pipeline's rollouts. ---
+    semalign_file: str = "dataset/semalign_src.jsonl"     # failed-rollout records {task_id, code, passed} the factory reads
+    semalign_out: str = "dataset/train/semalign_chat.jsonl"  # where `forgeloop semalign-data --write` puts the chat rows
+    semalign_timeout_s: float = 10.0                      # hard per-program execution timeout (seconds)
+    semalign_max_rows: int = 500                          # cap on emitted rows (the report counts what the cap dropped)
     # --- Batch-6 Upgrade 3: RLEP prioritized experience replay (OFF by default). Read only by the
     # `forgeloop replay` dry-run / replay.build_replay_buffer; alters NO existing training path. ---
     replay_file: str = "dataset/"                         # harvested dir (or a file inside it) the replay buffer reads

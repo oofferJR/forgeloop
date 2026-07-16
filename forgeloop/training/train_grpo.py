@@ -55,6 +55,31 @@ def _validate_loss_recipe(cfg: TrainConfig) -> None:
             f"{cfg.grpo_loss_type!r}: per-token-summing loss types mis-weight sequences under "
             "sequence-level importance sampling (trl issue #3823). GSPO must pair with "
             "loss_type='grpo'.", stacklevel=2)
+    # (4) Batch-11 QAE x difficulty_advantage (warn): both re-apportion within-group credit — QAE
+    #     re-baselines it (zeroing the majority side of the quantile), difficulty_advantage rescales
+    #     the whole spread by group hardness. Stacked, a hard group's rare success is boosted TWICE
+    #     on two unstudied-together axes; the QAE paper evaluates the swap against the PLAIN mean
+    #     baseline. A/B them separately.
+    if getattr(cfg, "qae", False) and getattr(cfg, "difficulty_advantage", False):
+        warnings.warn(
+            "QAE (qae=true) is combined with difficulty_advantage: both re-apportion within-group "
+            "credit (quantile re-baselining x hardness rescale) and the combination is unstudied. "
+            "Prefer enabling one at a time and A/B-ing.", stacklevel=2)
+    # (5) Batch-11 dense_calibration + verpo_bandwidth (raise): validate at config time so a typo'd
+    #     mode or a degenerate KDE bandwidth fails in dry-run, before any rollout — not mid-training
+    #     on the first FAILING completion. verpo.validate_calibration is the single owner of what's
+    #     legal (reward._validate_shaping_anchor consults the same helper at scoring time).
+    from forgeloop.training import verpo as _verpo
+    _verpo.validate_calibration(getattr(cfg, "dense_calibration", "difficulty"),
+                                getattr(cfg, "verpo_bandwidth", None))
+    # (6) Batch-11 qae_k (raise): same config-time discipline — qae_report would raise the identical
+    #     error, but only from inside the trainer's reward function, AFTER the first group's
+    #     rollouts and sandboxed verifier runs. None is legal (the report falls back to K_DEFAULT).
+    if getattr(cfg, "qae", False):
+        from forgeloop.training import qae as _qae
+        _k = getattr(cfg, "qae_k", None)
+        if _k is not None:
+            _qae.validate_k(_k)
 
 
 def greso_select(cfg: TrainConfig, task_ids, history=None, seed=None):
@@ -160,6 +185,11 @@ def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
     if getattr(cfg, "icepop", False):
         from forgeloop.training import icepop
         _icepop_kwargs = icepop.icepop_grpo_kwargs(cfg)
+    # Batch-11: QAE passthrough knobs — same gating + honesty as icepop (inert on every current trl).
+    _qae_kwargs = {}
+    if getattr(cfg, "qae", False):
+        from forgeloop.training import qae
+        _qae_kwargs = qae.qae_grpo_kwargs(cfg)
     return {
         "mode": "grpo-dry-run",
         "base_model": cfg.base_model,
@@ -186,6 +216,11 @@ def grpo_dry_run(cfg: TrainConfig, task_file) -> dict:
         "greso_pe": float(getattr(cfg, "greso_pe", 0.9)),
         "icepop": bool(getattr(cfg, "icepop", False)),
         "icepop_grpo_kwargs": _icepop_kwargs,
+        # Batch-11 flags — all OFF/default, so the plan is unchanged unless enabled.
+        "dense_calibration": str(getattr(cfg, "dense_calibration", "difficulty")),
+        "qae": bool(getattr(cfg, "qae", False)),
+        "qae_grpo_kwargs": _qae_kwargs,
+        "shaping_audit": bool(getattr(cfg, "shaping_audit", False)),
         "deepswe_grpo_kwargs": compact_filter.deepswe_grpo_kwargs(cfg),
         "dapo_grpo_kwargs": dapo.dapo_grpo_kwargs(cfg),
         "dapo_dynamic_sampling_kwargs": resample.dapo_dynamic_sampling_kwargs(cfg),
@@ -226,7 +261,8 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> "
     from forgeloop.agents.context import build_context
     from forgeloop.agents.prompts import CODER_SYSTEM, build_coder_user
     from forgeloop.schemas.task import Task
-    from forgeloop.training import advantage, compact_filter, dapo, resample, reward_efficiency
+    from forgeloop.training import (advantage, cancel_audit, compact_filter, dapo, qae, resample,
+                                    reward_efficiency)
     from forgeloop.training.reward import TaskReward, score_completion
 
     task = Task.from_yaml(task_file)
@@ -277,6 +313,12 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> "
     # Build the task prompt and a verifier-grounded reward over a prepared sandbox.
     reward = TaskReward(task, Path(cfg.grpo_out_dir) / "_work")
     reward.weights.dense = cfg.dense_reward
+    # Batch-11: VeRPO density calibration of the dense weights (inert unless dense_reward — the
+    # mode is only consulted inside score_completion's dense block). Default "difficulty" keeps the
+    # Batch-2 weighting byte-identical.
+    reward.weights.dense_calibration = getattr(cfg, "dense_calibration", "difficulty")
+    reward.weights.verpo_bandwidth = getattr(cfg, "verpo_bandwidth", 0.1)
+    reward.weights.verpo_delta = getattr(cfg, "verpo_delta", 0.25)
     # Batch-6 Upgrade 1: correctness-gated efficiency reward (OFF unless cfg.efficiency_reward).
     reward.weights.efficiency = getattr(cfg, "efficiency_reward", False)
     reward.weights.efficiency_cap = getattr(cfg, "efficiency_cap", 1.5)
@@ -314,6 +356,11 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> "
         correctness — they only mask/penalize on executed failure_type + length, the reports are
         log-only, and the difficulty rescale is an ORDER-PRESERVING magnitude scale keyed on the group's
         MEASURED all-pass rate (it can never reorder a fully-correct patch below an incorrect one)."""
+        # Batch-11 review fix: the cancellation audit must read the RAW verifier rewards, captured
+        # BEFORE any shaping. compact_filter replaces every masked member's reward with the
+        # identical unmasked mean — post-mask, two masked crossed completions always "tie", which
+        # would systematically inflate cancel_suspect_fraction with pairs that carry ~0 gradient.
+        _audit_totals = list(totals) if getattr(cfg, "shaping_audit", False) else None
         if cfg.compact_filter:
             totals = _compact_apply(texts, results, totals)
         # DAPO soft-overlong: subtract a bounded graded penalty as a completion APPROACHES the token
@@ -367,6 +414,36 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> "
                                if results else None)
             totals = advantage.difficulty_normalized(
                 totals, group_pass_rate, alpha=getattr(cfg, "difficulty_alpha", 1.0))
+        # Batch-11 QAE: REPORT-ONLY on CPU (a baseline swap is invisible to reward shaping — trl
+        # re-centers on the mean downstream, and adding a per-group constant changes nothing). Log
+        # how differently the quantile baseline would credit THIS group: members zeroed (gradient
+        # the mean baseline sprays that QAE gates off), members sign-flipped, and the regime. The
+        # actual swap is the future GPU-side trainer patch behind the inert qae_* passthrough.
+        # Never mutates `totals`; byte-identical off.
+        if getattr(cfg, "qae", False) and totals:
+            # `is None` (not `or`): a configured qae_k of 0.0 must reach validate_k's fail-fast
+            # ValueError (config bug), never be silently rewritten to the default — especially
+            # since qae_grpo_kwargs would still forward the raw 0.0 to the GPU passthrough, making
+            # the logged report and the configured trainer describe two different quantiles.
+            _k = getattr(cfg, "qae_k", None)
+            _q = qae.qae_report(totals, k=qae.K_DEFAULT if _k is None else _k)
+            log(f"  [GRPO] qae: regime={_q['regime']} baseline={_q['baseline']:.4g} "
+                f"zeroed={_q['n_zeroed']}/{_q['n_members']} sign_flips={_q['n_sign_flips']} "
+                f"(k={_q['k']}) — baseline swap applies on the GPU box")
+        # Batch-11 gradient-cancellation audit (arXiv:2605.02944): REPORT-ONLY count of this group's
+        # conflicting-partial-solution pairs (A passes x/fails y, B the reverse) and how many sit at
+        # a reward TIE — equal mean-centered advantage in conflicting directions is the paper's
+        # cancellation signature. Runs on _audit_totals, the PRE-shaping snapshot (see above) — the
+        # signature lives in the raw verifier rewards, not in mask/penalty artifacts. A persistently
+        # high suspect fraction is the cue to lean on the binary anchor / calibrated dense mode.
+        # Never mutates `totals`; byte-identical off.
+        if _audit_totals is not None and results:
+            _pcs = [getattr(r, "per_check", []) for r in results]
+            _c = cancel_audit.cancellation_report(_pcs, _audit_totals)
+            if _c["n_crossed"]:
+                log(f"  [GRPO] shaping-audit: crossed pairs {_c['n_crossed']}/{_c['n_pairs']} "
+                    f"({_c['crossed_fraction']:.0%}), cancellation-suspect ties "
+                    f"{_c['n_cancel_suspect']} ({_c['cancel_suspect_fraction']:.0%})")
         # Batch-10 GRESO: POST-rollout, COLLECT this group's collapse verdict (the verdict source
         # is dapo.is_degenerate_group — the same single owner the dynamic-sampling report above
         # uses). _shape fires once per training batch, i.e. MANY times per run for this one task,
@@ -489,6 +566,12 @@ def train_grpo(cfg: TrainConfig, task_file, smoke: bool = False, log=print) -> "
         if getattr(cfg, "icepop", False):
             from forgeloop.training import icepop
             config_kwargs.update(icepop.icepop_grpo_kwargs(cfg))
+        # Batch-11 QAE: forward the qae_* knobs ONLY when the master gate is on. Same inert-by-
+        # construction contract as icepop above — no released GRPOConfig defines qae_*, so
+        # _supported always drops them; they name the config surface for the future GPU-side
+        # baseline-swap patch (the CPU-side report already runs in _shape when cfg.qae).
+        if getattr(cfg, "qae", False):
+            config_kwargs.update(qae.qae_grpo_kwargs(cfg))
     args = GRPOConfig(**_supported(GRPOConfig.__init__, config_kwargs))
     trainer = GRPOTrainer(**_supported(GRPOTrainer.__init__, dict(
         model=model, reward_funcs=[verifier_reward], args=args, train_dataset=ds,

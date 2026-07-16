@@ -120,6 +120,43 @@ training:
   #  logged attempts via reward_testdiff.build_tiers, passed per-task into score_completion by the
   #  training driver on a schedule. No TrainConfig knob yet; see forgeloop/training/reward_testdiff.py.)
 
+  # --- VeRPO density calibration (Batch 11, arXiv:2601.03525; only read when dense_reward) — divide
+  # each check's difficulty weight by a Gaussian-KDE estimate of how CROWDED its pass-rate
+  # neighborhood is, so one frontier check is not out-massed by a crowd of easy checks ("cardinality
+  # bias" — the flaw behind the arXiv:2605.02944 negative result on naive pass-rate rewards). Same
+  # anchored dense path; "difficulty" (default) is the Batch-2 weighting, byte-identical. A/B the two
+  # on your own reward curve. ---
+  # dense_calibration: verpo       # "difficulty" (default) | "verpo"
+  # verpo_bandwidth: 0.1           # KDE bandwidth over pass-rates in [0,1]
+  # verpo_delta: 0.25              # density damping floor (bounds the sparse-region boost)
+
+  # --- QAE quantile-baseline advantage (Batch 11, arXiv:2509.22611 ICLR'26; OFF by default) — swap
+  # GRPO's group-MEAN baseline for the group K-QUANTILE: hard prompts credit only rare successes,
+  # easy prompts penalize only remaining failures (entropy-stabilizing two-regime gate). CPU box:
+  # REPORT-ONLY (a baseline swap is invisible to reward shaping; qae_report logs the would-be
+  # re-crediting per group). GPU box: qae_k is an INERT GRPOConfig passthrough until the trainer
+  # patch lands. Published evidence is MATH-only — A/B on code before trusting. Avoid stacking with
+  # difficulty_advantage (train_grpo warns: both re-apportion within-group credit). ---
+  # qae: true
+  # qae_k: 0.75                    # quantile level K in (0,1]
+
+  # --- Gradient-cancellation audit (Batch 11, arXiv:2605.02944; OFF by default; report-only) —
+  # per-group count of CONFLICTING partial solutions (A passes x/fails y, B the reverse) at a reward
+  # TIE: equal mean-centered advantage in conflicting directions is the paper's cancellation
+  # signature. A persistently high suspect fraction = lean on the binary anchor / verpo calibration
+  # instead of flat partial credit. Never touches the reward vector. ---
+  # shaping_audit: true
+
+  # --- CodeRL+ semantic-alignment data factory (Batch 11, arXiv:2510.18471 ACL'26; additive data
+  # path — used by `forgeloop semalign-data`, alters no training path). Repurposes FAILED rollouts
+  # into execution-VERIFIED "predict the final variable values" chat rows; biggest published gains
+  # at small-model scale. NOTE: building rows EXECUTES the candidate programs locally (python -I,
+  # temp cwd, timeout) — feed it only your own pipeline's rollouts. ---
+  # semalign_file: dataset/semalign_src.jsonl
+  # semalign_out: dataset/train/semalign_chat.jsonl
+  # semalign_timeout_s: 10.0
+  # semalign_max_rows: 500
+
   # --- CIPO correction-RL (Batch 3) — used by `train --cipo` (repair.jsonl -> sampled fix) ---
   correction_file: dataset/repair.jsonl
   cipo_out_dir: models/forgeloop-cipo-lora-7b
