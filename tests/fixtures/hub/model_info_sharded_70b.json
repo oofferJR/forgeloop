@@ -1,0 +1,108 @@
+{
+  "_id": "000000000000000000000002",
+  "id": "unsloth/Llama-3.3-70B-Instruct-GGUF",
+  "modelId": "unsloth/Llama-3.3-70B-Instruct-GGUF",
+  "author": "unsloth",
+  "sha": "2222222222222222222222222222222222222222",
+  "lastModified": "2026-03-18T22:41:07.000Z",
+  "private": false,
+  "disabled": false,
+  "gated": false,
+  "downloads": 88412,
+  "likes": 219,
+  "library_name": "llama.cpp",
+  "pipeline_tag": "text-generation",
+  "tags": ["gguf", "llama", "text-generation", "base_model:meta-llama/Llama-3.3-70B-Instruct"],
+  "siblings": [
+    {
+      "rfilename": "README.md",
+      "size": 8821,
+      "blobId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "rfilename": "config.json",
+      "size": 1042,
+      "blobId": "cccccccccccccccccccccccccccccccccccccccc"
+    },
+    {
+      "rfilename": "Llama-3.3-70B-Instruct-Q4_K_M-00001-of-00002.gguf",
+      "size": 24999845632,
+      "blobId": "0000000000000000000000000000000000000011",
+      "lfs": {
+        "oid": "aa000001a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 24999845632,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Llama-3.3-70B-Instruct-Q4_K_M-00002-of-00002.gguf",
+      "size": 17509345280,
+      "blobId": "0000000000000000000000000000000000000012",
+      "lfs": {
+        "oid": "aa000002a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 17509345280,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Llama-3.3-70B-Instruct-Q8_0-00001-of-00003.gguf",
+      "size": 26843545600,
+      "blobId": "0000000000000000000000000000000000000013",
+      "lfs": {
+        "oid": "bb000001a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 26843545600,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Llama-3.3-70B-Instruct-Q8_0-00002-of-00003.gguf",
+      "size": 26843545600,
+      "blobId": "0000000000000000000000000000000000000014",
+      "lfs": {
+        "oid": "bb000002a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 26843545600,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Llama-3.3-70B-Instruct-Q8_0-00003-of-00003.gguf",
+      "size": 21290848256,
+      "blobId": "0000000000000000000000000000000000000015",
+      "lfs": {
+        "oid": "bb000003a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 21290848256,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Q2_K/Llama-3.3-70B-Instruct-00001-of-00002.gguf",
+      "size": 16106127360,
+      "blobId": "0000000000000000000000000000000000000016",
+      "lfs": {
+        "oid": "cc000001a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 16106127360,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Q2_K/Llama-3.3-70B-Instruct-00002-of-00002.gguf",
+      "size": 13421772800,
+      "blobId": "0000000000000000000000000000000000000017",
+      "lfs": {
+        "oid": "cc000002a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 13421772800,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Llama-3.3-70B-Instruct-IQ2_XXS.gguf",
+      "size": 18179950592,
+      "blobId": "0000000000000000000000000000000000000018",
+      "lfs": {
+        "oid": "dd000001a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 18179950592,
+        "pointerSize": 135
+      }
+    }
+  ]
+}

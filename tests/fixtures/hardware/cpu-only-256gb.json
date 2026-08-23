@@ -1,0 +1,68 @@
+{
+  "cpu": {
+    "vendor": "GenuineIntel",
+    "model": "Intel(R) Xeon(R) Gold 6438Y+",
+    "arch": "x86_64",
+    "physical_cores": 64,
+    "logical_cores": 128,
+    "base_mhz": 2000.0,
+    "max_mhz": 4000.0,
+    "l2_bytes": 134217728,
+    "l3_bytes": 125829120,
+    "flags": [
+      "amx_bf16",
+      "amx_int8",
+      "amx_tile",
+      "avx",
+      "avx2",
+      "avx512_bf16",
+      "avx512bw",
+      "avx512dq",
+      "avx512f",
+      "avx512vl",
+      "avx512vnni",
+      "bmi1",
+      "bmi2",
+      "f16c",
+      "fma",
+      "sse",
+      "sse2",
+      "sse3",
+      "sse4_1",
+      "sse4_2",
+      "ssse3"
+    ],
+    "numa_nodes": 2
+  },
+  "memory": {
+    "total_bytes": 274877906944,
+    "available_bytes": 258771779584,
+    "kind": "ddr5",
+    "speed_mhz": 4800,
+    "channels": 8,
+    "measured_read_gbps": 0.34,
+    "measured_copy_gbps": 2.9,
+    "latency_ns": null,
+    "notes": "RAM bandwidth measured with pure-Python block copies (memcpy + memchr scan): a FLOOR far below real bandwidth — the read leg can even come out below the copy leg, which is physically impossible and shows the primitive is the limit, not the bus. Relative comparison only; never an absolute figure or a tokens/second denominator."
+  },
+  "gpus": [],
+  "storage": [
+    {
+      "path": "/srv/forgeloop/.forgeloop/fleet",
+      "kind": "nvme",
+      "filesystem": "xfs",
+      "free_bytes": 7301444403200,
+      "total_bytes": 8246337208320,
+      "measured_seq_read_gbps": 3.1,
+      "measured_rand_read_gbps": 0.22
+    }
+  ],
+  "interconnect": {
+    "h2d_gbps": null,
+    "d2h_gbps": null,
+    "p2p_gbps": null
+  },
+  "os_name": "Linux",
+  "os_version": "5.15.0-119-generic",
+  "detected_at": "2026-08-21T09:18:00Z"
+}

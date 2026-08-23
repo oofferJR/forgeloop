@@ -6,6 +6,8 @@
     forgeloop ingest --swebench <file.json|jsonl> [--out <dir>]
     forgeloop ingest --github <owner/repo> --issue <n> [--language <lang>]
                      [--checks "<cmd>" ...] [--out <file>]
+    forgeloop setup
+    forgeloop fleet <scan|search|model|plan|serve|recommend|optimize|bench|cache|install|setup> ...
 """
 from __future__ import annotations
 
@@ -1064,6 +1066,129 @@ def _cmd_generate_tools(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_fleet(args: argparse.Namespace) -> int:
+    """`forgeloop fleet <subcommand> ...` — the local fleet provisioner.
+
+    Everything after `fleet` is handed to forgeloop.fleet.cli verbatim (including `--help`), so
+    the fleet owns its own parser tree and this file stays one entry long.
+
+    The import is LAZY on purpose: forgeloop.fleet pulls in the hardware detector, the planner and
+    the runtime adapters, and `forgeloop --help` (or any other subcommand) must not pay for that.
+    """
+    from forgeloop.fleet import cli as fleet_cli
+
+    return fleet_cli.main(list(getattr(args, "args", []) or []))
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    """`forgeloop setup` — the guided conversation, promoted to the top level.
+
+    Exactly the same handler as `forgeloop fleet setup`; only the spelling differs. It is promoted
+    because of who it is for: somebody who has just installed ForgeLoop and wants a local model has
+    no reason to guess that the way in is a subcommand of a subcommand. `fleet setup` stays, so
+    nothing that learned the longer form breaks.
+
+    Everything after `setup` is forwarded verbatim, the same way `fleet` forwards, so the fleet's
+    parser owns the flags and `forgeloop setup --help` reaches the real help instead of a copy of it
+    that can drift.
+    """
+    from forgeloop.fleet import cli as fleet_cli
+
+    return fleet_cli.main(["setup"] + list(getattr(args, "args", []) or []))
+
+
+# Pass/warn/fail marks for the fleet sections of `doctor`. Two spellings of each state so the
+# section degrades exactly like the checks above it: an ASCII tag for the plain path, a colour for
+# the rich path (forgeloop/ui.py's _state_dot is boolean-only, and the fleet has a middle state —
+# "this works, but something you will want is missing").
+_FLEET_MARKS: dict[str, tuple[str, str]] = {
+    "pass": ("ok", "green"),
+    "warn": (" !", "yellow"),
+    "fail": ("XX", "red"),
+}
+
+
+def _render_fleet_doctor(force_plain: bool) -> None:
+    """Append the fleet's diagnostics to `forgeloop doctor`.
+
+    Reuses forgeloop.ui's console + glyph helpers so this section renders identically to the checks
+    printed above it. Deliberately does NOT change doctor's exit code: doctor returns 0 when the
+    CORE offline path is usable, and the fleet — like torch, trl and e2b — is an optional capability
+    whose absence is information, not breakage.
+
+    Batch 13: a `warn` line that a diagnostic can FIX gets the fix printed under it. Doctor used to
+    end at "llama-server not found", which is a true statement the reader can do nothing with;
+    `forgeloop fleet install` is now the one command that resolves it, and the note says so only
+    when it is actually the outstanding problem.
+    """
+    from forgeloop import ui
+    from forgeloop.fleet import cli as fleet_cli
+
+    try:
+        checks = fleet_cli.doctor_checks()
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must never be the thing that crashes
+        checks = [fleet_cli.Check("warn", f"local fleet: could not be probed ({exc})")]
+
+    # Matched on the label's PREFIX, which `doctor_checks` writes for both the pass and the warn
+    # arm of the runtime probe, rather than on position — a check inserted above it would break a
+    # positional match, and a reworded label breaks this one visibly (the fix line stops appearing)
+    # instead of attaching the note to the wrong check. Belt and braces was the comment that used to
+    # be here and it described a positional check this function never performed.
+    missing_runtime = any(c.state == "warn" and c.label.startswith("local model server:")
+                          for c in checks)
+    fix = ("  fix: `forgeloop fleet install` downloads the right build for this machine, "
+           "or `forgeloop setup` walks you through the whole thing.")
+
+    con = ui._console(force_plain)
+    if con is None:
+        print("\nlocal fleet (forgeloop fleet)\n")
+        for check in checks:
+            print(f"  [{_FLEET_MARKS[check.state][0]}] {check.label}")
+        if missing_runtime:
+            print(f"\n{fix}")
+        print("\n  note: `forgeloop fleet scan` prints the full machine profile.")
+        return
+
+    from rich.panel import Panel
+    from rich.table import Table
+
+    mark = "*" if not ui._supports_unicode() else "●"
+    tbl = Table.grid(padding=(0, 1))
+    tbl.add_column()
+    worst = "red" if any(c.state == "fail" for c in checks) else ui.ACCENT
+    for check in checks:
+        color = _FLEET_MARKS[check.state][1]
+        tbl.add_row(f"[{color}]{mark}[/{color}] " + check.label)
+    con.print(Panel(tbl, title="[b]local fleet[/b]", title_align="left",
+                    border_style=worst, padding=(1, 2)))
+    if missing_runtime:
+        con.print(f"[{ui.ACCENT}]{fix}[/{ui.ACCENT}]")
+    con.print(f"[{ui.DIM}]  note: `forgeloop fleet scan` prints the full machine profile."
+              f"[/{ui.DIM}]")
+
+
+def _render_fleet_status(force_plain: bool) -> None:
+    """One line about the fleet for `forgeloop status`: what is cached, and whether it was tuned
+    HERE.
+
+    Cheap by construction (see forgeloop.fleet.cli.status_summary — it profiles the machine only
+    when there is a tuned config to attribute), and wrapped, because a status panel that raises is
+    worse than one that is silent about an optional subsystem.
+    """
+    from forgeloop import ui
+    from forgeloop.fleet import cli as fleet_cli
+
+    try:
+        line = fleet_cli.status_summary()
+    except Exception:  # noqa: BLE001
+        return
+    con = ui._console(force_plain)
+    if con is None:
+        print(f"  {line}")
+    else:
+        con.print(f"[{ui.DIM}]  {line}[/{ui.DIM}]")
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     from forgeloop import ui
 
@@ -1073,14 +1198,19 @@ def _cmd_ui(args: argparse.Namespace) -> int:
 def _cmd_status(args: argparse.Namespace) -> int:
     from forgeloop import ui
 
-    ui.render_status(force_plain=getattr(args, "plain", False))
+    plain = getattr(args, "plain", False)
+    ui.render_status(force_plain=plain)
+    _render_fleet_status(plain)
     return 0
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
     from forgeloop import ui
 
-    return ui.render_doctor(force_plain=getattr(args, "plain", False))
+    plain = getattr(args, "plain", False)
+    rc = ui.render_doctor(force_plain=plain)
+    _render_fleet_doctor(plain)
+    return rc
 
 
 def _cmd_home(args: argparse.Namespace) -> int:
@@ -1438,6 +1568,24 @@ def build_parser() -> argparse.ArgumentParser:
                      help="field-normalization profile for --swegym/--hf-dataset (default: swegym)")
     ing.set_defaults(func=_cmd_ingest)
 
+    # --- local fleet (additive): one entry; the whole tree lives in forgeloop/fleet/cli.py. ---
+    # add_help=False + REMAINDER so `forgeloop fleet --help` reaches the fleet's own parser rather
+    # than being intercepted here.
+    fl = sub.add_parser("fleet", add_help=False,
+                        help="run models locally — profile this machine, pick a model, serve it")
+    fl.add_argument("args", nargs=argparse.REMAINDER,
+                    help="fleet subcommand and its flags (try `forgeloop fleet --help`)")
+    fl.set_defaults(func=_cmd_fleet)
+
+    # `setup` is `fleet setup` under a shorter name, forwarded the same way and for the same reason
+    # (the fleet parser owns the flags). It is top-level because it is the first thing a new user
+    # should be able to type.
+    st = sub.add_parser("setup", add_help=False,
+                        help="talk to ForgeLoop and get a model running on this machine")
+    st.add_argument("args", nargs=argparse.REMAINDER,
+                    help="setup flags (try `forgeloop setup --help`)")
+    st.set_defaults(func=_cmd_setup)
+
     # --- friendly front-end (additive): home / ui / status / doctor. See forgeloop/ui.py. ---
     home = sub.add_parser("home", help="the branded home screen (also shown when you run `forgeloop`)")
     home.add_argument("--plain", action="store_true", help="disable colours / rich formatting")
@@ -1463,6 +1611,16 @@ def main(argv: list[str] | None = None) -> int:
     effective = sys.argv[1:] if argv is None else argv
     if not effective:
         return _cmd_home(argparse.Namespace(plain=False))
+    # `fleet` owns everything after its own name, INCLUDING leading flags (`forgeloop fleet
+    # --help`). argparse's REMAINDER positional cannot express that — it refuses to start on a
+    # `-`-prefixed token — so the split happens here and the subparser below exists for the help
+    # listing and for the `fleet <subcommand> ...` form.
+    if effective[0] == "fleet":
+        return _cmd_fleet(argparse.Namespace(args=list(effective[1:])))
+    # Same split, same reason: `forgeloop setup --no-llm` must reach the fleet's parser, and
+    # argparse's REMAINDER positional refuses to start on a `-`-prefixed token.
+    if effective[0] == "setup":
+        return _cmd_setup(argparse.Namespace(args=list(effective[1:])))
     args = build_parser().parse_args(argv)
     return args.func(args)
 

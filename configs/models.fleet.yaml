@@ -1,0 +1,108 @@
+# Wire ForgeLoop's agent roles to a model running on THIS machine.
+#
+# Same shape as configs/models.yaml: model *keys* on the left, a provider spec on the right, and a
+# task's `agents:` block names the keys. The only new thing here is `provider: fleet`, which means
+# "ForgeLoop, work out how to run this model on this box and then serve it to me".
+#
+# Use it with:   forgeloop run <task.yaml> --models configs/models.fleet.yaml
+#
+# WHAT `provider: fleet` DOES, in order, the first time a role is resolved:
+#   1. profiles this machine (processor, memory, graphics card, free disk);
+#   2. resolves `model:` to concrete files on the Hugging Face hub (or finds them already on disk);
+#   3. works out which version fits and how much of it can live on the graphics card;
+#   4. downloads it if it is not here yet;
+#   5. starts a local server and waits until it actually answers;
+#   6. hands the role an OpenAI-compatible endpoint pointing at it.
+#
+# You can watch every one of those steps before committing to any of them:
+#   forgeloop fleet scan                     what this machine is
+#   forgeloop fleet recommend --use-case code  what it could run well
+#   forgeloop fleet plan <model>             exactly what would happen, downloads nothing
+#   forgeloop fleet serve <model>            do it, in the foreground, with a confirmation
+#
+# ONE SERVER, NOT FOUR. All four roles below point at the SAME model, and that is deliberate:
+# ForgeLoop starts one server and shares it across every role that resolves to the same
+# (model, profile, context). Pointing two roles at two different large models would try to hold
+# both sets of weights at once, which on a single graphics card means one of them fails to load.
+# If you do want a second local model for one role, give it its own key AND make sure both fit —
+# `forgeloop fleet plan` for each will tell you.
+
+models:
+
+  # ---------------------------------------------------------------------------------------------
+  # The one local worker every role shares.
+  # ---------------------------------------------------------------------------------------------
+  local_worker:
+    provider: fleet
+
+    # A Hugging Face repository. ForgeLoop picks the file (the version/format) itself, based on
+    # what actually fits here. You can pin one by appending it: "Qwen/Qwen3-8B-GGUF:Q4_K_M".
+    # A path to a file you already have works too: "D:/models/Qwen3-8B-Q4_K_M.gguf".
+    model: Qwen/Qwen3-8B-GGUF
+
+    # What to optimize for. One of:
+    #   balanced     the default trade-off between answer quality and speed
+    #   quality      the best model that still runs at a usable speed
+    #   speed        prefer throughput; accept a smaller model
+    #   efficient    keep the footprint small so the rest of the machine still has room
+    #   make_it_run  feasibility over everything — the escape hatch for a modest machine
+    profile: balanced
+
+    # How many tokens the model keeps in view. Bigger costs memory, and on a tight machine
+    # ForgeLoop will shrink it rather than fail to start. Omit it to let ForgeLoop choose.
+    context: 16384
+
+    # true (the default) = start the server when the first role needs it, and stop it when the
+    # process exits. Set it to false and ForgeLoop will refuse to launch anything, which is what
+    # you want when you start the server yourself (see `base_url` below).
+    autostart: true
+
+    # If you already have a server running — `forgeloop fleet serve` in another terminal, an
+    # existing llama.cpp/vLLM/Ollama, a box on your network — set base_url and ForgeLoop connects
+    # instead of launching. This SKIPS planning, downloading and starting entirely. The URL must
+    # end in /v1 (`forgeloop fleet serve` prints exactly the right one when it starts).
+    # base_url: http://127.0.0.1:8080/v1
+
+    # Optional, same meaning as in models.yaml.
+    # max_tokens: 4096
+    # temperature: 0.0
+    # timeout: 300          # a local model on a modest box is slower than a hosted API
+    # served_model: fleet   # the `model` field sent to the server; local servers ignore it
+
+  # ---------------------------------------------------------------------------------------------
+  # The four roles. Each is an alias for the same local worker — see "ONE SERVER, NOT FOUR" above.
+  # Keeping them as separate keys means you can promote any one of them to a different model later
+  # (a hosted one, say) by editing four lines instead of restructuring the file.
+  # ---------------------------------------------------------------------------------------------
+  coder:
+    provider: fleet
+    model: Qwen/Qwen3-8B-GGUF
+    profile: balanced
+    context: 16384
+
+  planner:
+    provider: fleet
+    model: Qwen/Qwen3-8B-GGUF
+    profile: balanced
+    context: 16384
+
+  reviewer:
+    provider: fleet
+    model: Qwen/Qwen3-8B-GGUF
+    profile: balanced
+    context: 16384
+
+  debugger:
+    provider: fleet
+    model: Qwen/Qwen3-8B-GGUF
+    profile: balanced
+    context: 16384
+
+  # ---------------------------------------------------------------------------------------------
+  # A mixed setup, for when you want the local model doing the volume work and a hosted model
+  # doing the thinking. Uncomment, and point your task's `agents.planner` at `hosted_planner`.
+  # ---------------------------------------------------------------------------------------------
+  # hosted_planner:
+  #   provider: anthropic
+  #   model: claude-sonnet-4-6
+  #   max_tokens: 4096

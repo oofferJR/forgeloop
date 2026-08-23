@@ -37,7 +37,7 @@ clean plain text otherwise (add `--plain` to force it); it never changes what an
 audit the judge → GRPO/CIPO with the anchored reward shaping → gate), the recommended
 `configs/training.24gb.full.yaml`, and a turnkey `scripts/gpu_rl_pipeline.py` (dry-run by default).
 
-## Status — all four batches DONE (proven end-to-end on real hardware)
+## Status — Batches 1–4 DONE (proven end-to-end on real hardware), + Batch 12 (local fleet), + Batch 13 (runtime installer + setup assistant)
 
 What works **today**, fully offline (no Docker, no API key, no network):
 
@@ -75,6 +75,25 @@ What works **today**, fully offline (no Docker, no API key, no network):
 - **HF-local provider** (`provider: hf`) — load a trained adapter back in as a worker, closing the loop
 - **Model registry + A/B eval gate** (`forgeloop eval`) — promote a challenger only if it beats the incumbent on held-out tasks
 - **Continuous loop** (`forgeloop loop`) — generate → solve → harvest → (train → eval → promote) → repeat
+
+**Batch 12 — the local fleet provisioner** (`forgeloop/fleet/`, all offline-verified; a real launch needs llama.cpp installed)
+
+- **`forgeloop fleet`** — `scan` / `search` / `model` / `plan` / `serve` / `recommend` / `optimize` / `bench` / `cache`
+- **Deterministic planner** — reference → hardware → runtime capabilities → files → candidates → fit → rank → one launchable config; failures are values, not exceptions
+- **Memory model** — exact KV arithmetic (grouped-query attention, K and V sized independently), explicit compute-buffer terms, per-backend runtime overhead, named safety margins that are never spent
+- **`provider: fleet`** (`configs/models.fleet.yaml`) — a role backed by an auto-provisioned local server, sessions shared per `(model, profile, context)`
+- **Measured, not asserted** — `optimize` autotunes within a wall-clock budget and caches the winner per machine; every pre-benchmark number is labelled `estimated`
+- Full guide: **[docs/LOCAL_FLEET.md](./docs/LOCAL_FLEET.md)**
+
+**Batch 13 — the runtime installer and the setup assistant** (`forgeloop/fleet/install.py`, `forgeloop/fleet/assistant/`, all offline-verified)
+
+- **`forgeloop fleet install`** — ForgeLoop fetches, verifies and installs its own llama.cpp, choosing CUDA 12 / CUDA 11 / Vulkan / HIP / SYCL / Metal / four CPU ISA tiers from NVIDIA's real driver-compatibility rules and this machine's profile. Consent is a function argument with no env-var override; extraction is a real containment boundary (no absolute paths, no `..`, no link members, bomb caps); every failure path ends in the exact by-hand instructions, never a traceback
+- **A real fallback ladder** — `install_with_fallback` walks it only when a build installs and will not *run*, diagnosing the cause (`missing_cuda_runtime`, `glibc_too_old`, `illegal_instruction`, …); the install is verified by running the binary, which is the one measured step
+- **`forgeloop setup`** — a guided conversation that drives the fleet through a **closed set of eleven tools**. No shell, no file-read, no arbitrary-path write, no HTTP. The model's own `confirm` flag is stripped before validation, so a human `y/N` is a property of the code, not a request in a prompt
+- **Progress is derived, never claimed** — a six-stage `Goal` machine advanced only by the envelope of a successful tool call; an assistant that says "your model is running" without calling `start_model` gets ForgeLoop's own correction appended
+- **A ladder that always lands** — your configured model → your free-tier `MISTRAL_API_KEY` → `ANTHROPIC_API_KEY` → a small model already on disk → a scripted wizard needing no key, no network and no model. **Setup is never gated behind a credential or a download**
+- **`forgeloop/providers/mistral.py`** — key from the environment only, never stored, never logged, redacted out of every error, sent nowhere but Mistral
+- Full guide: **[docs/SETUP_ASSISTANT.md](./docs/SETUP_ASSISTANT.md)**
 
 > **LocalSandbox is NOT a security boundary.** It runs commands on the host (no fs/network
 > isolation). Fine for trusted, self-generated tasks. Untrusted repos need `DockerSandbox`
@@ -237,6 +256,95 @@ models:
     price_in: 0.0                 # optional $/million-token for cost tracking
     price_out: 0.0
 ```
+
+## Local fleet — ForgeLoop provisions its own workers
+
+That `base_url` above is the problem. Wiring up a local worker used to mean knowing GGUF,
+quantization recipes, VRAM budgets, KV-cache sizing, GPU-layer counts and context math — then
+hand-launching a server and pasting its URL. **`forgeloop fleet` deletes that requirement.** You name
+a goal or a model; ForgeLoop profiles the machine, resolves the reference to real files, computes
+what physically fits, ranks the candidate configurations, benchmarks the survivors, launches the
+winner, and hands the loop a working endpoint.
+
+**From a machine with nothing installed — no llama.cpp, no model, no API key — three steps:**
+
+```bash
+git clone <this repo> && cd forgeloop && pip install -e .   # 1. ForgeLoop itself
+forgeloop fleet install                                     # 2. the program that runs models
+forgeloop setup                                             # 3. talk your way to a running model
+```
+
+ForgeLoop is not on PyPI, so step 1 is a clone and an editable install — the same one the
+[Quickstart](#quickstart) uses. Step 2 needs the network (it fetches a llama.cpp release from
+GitHub); step 3 needs it only if you have not got a model yet. Neither needs an API key.
+
+`fleet install` fetches, verifies and installs its own llama.cpp, choosing between CUDA 12, CUDA 11,
+Vulkan, HIP/ROCm, SYCL, Metal and four CPU tiers from the real driver-compatibility rules — the
+choice you were previously sent away to make. `setup` is a conversation: it drives the fleet through
+a closed set of eleven tools with **no shell, no file access and no arbitrary paths**, and nothing
+that costs you bandwidth, disk or your GPU happens without a `y/N` a language model structurally
+cannot forge. It works with no key and no network at all (`--no-llm`), with your own free-tier
+Mistral key, with an Anthropic key, or driven by a small model already on your disk.
+
+If you already know what you want, the direct commands are still there:
+
+```bash
+forgeloop fleet scan                        # what this machine is, and what it may actually spend
+forgeloop fleet recommend --use-case coding # what it could run well, and why
+forgeloop fleet serve Qwen/Qwen3-8B-GGUF    # plan -> ask -> download -> launch -> hold the endpoint
+```
+
+`plan` shows the whole decision and downloads nothing; `serve` prints it, asks, and only then spends
+your bandwidth and your GPU (`--yes` skips the question; a non-TTY answers *no*).
+
+```
+$ forgeloop fleet plan bartowski/Qwen2.5-Coder-7B-Instruct-GGUF
+ForgeLoop will run Qwen2.5 Coder 7B Instruct on this machine.
+
+  Where it runs     mostly on NVIDIA GeForce RTX 2060 (57% of it), the rest on the processor
+  How fast          about 10 tokens a second once it starts answering (estimated, not yet measured)
+  How much it       8,192 tokens of conversation at a time
+    keeps in view
+  Memory it needs   2.9 GB of 6.0 GB on the graphics card, 2.9 GB of 31.8 GB of system memory (estimated)
+  First-time setup  4.4 GB to download, once
+
+Why this one:
+  - as much of the model as will fit is on the graphics card; the rest runs on the processor
+  - it leaves 1.1 GB spare, so other programs still have room
+```
+
+**Estimated is never printed as measured.** Every speed above says "estimated, not yet measured"
+because it came from arithmetic; `forgeloop fleet optimize` is what replaces it with a stopwatch, and
+`--advanced` prints the full memory arithmetic term by term, the predictor's assumption list, and
+every configuration the feasibility gate rejected *with the number it was short by*.
+
+Then wire the loop to it with `provider: fleet` — same role registry, no URL:
+
+```yaml
+# configs/models.fleet.yaml  ->  forgeloop run <task>.yaml --models configs/models.fleet.yaml
+models:
+  coder:
+    provider: fleet
+    model: Qwen/Qwen3-8B-GGUF     # or "…-GGUF:Q4_K_M", or a local .gguf path
+    profile: balanced             # balanced | quality | speed | efficient | make_it_run
+    context: 16384                # omit to let ForgeLoop choose
+```
+
+On first use that role gets an `OpenAICompatibleProvider` pointed at an auto-provisioned local
+server. Sessions are cached per `(model, profile, context)`, so four roles sharing one model share
+one server rather than trying to hold four copies of the weights. Keep `planner` (and probably
+`reviewer`) on a boss model — `coder`/`debugger` are the high-volume, execution-checked roles where a
+local worker earns its keep.
+
+> `forgeloop fleet serve` binds `127.0.0.1` and llama-server has no auth. The launched process runs
+> as you with your filesystem and network: the stripped environment and the repo scan are
+> defense-in-depth, **not** an isolation boundary. DockerSandbox is.
+
+Full guide — the pipeline, the real memory formulas, the five execution modes, the estimated-vs-measured
+ledger, the recovery ladder and the roadmap: **[docs/LOCAL_FLEET.md](./docs/LOCAL_FLEET.md)**.
+The runtime installer and the setup conversation — the backend decision table, the tool surface, the
+confirmation gate, the progress state machine and the honest "what breaks with a small model"
+section: **[docs/SETUP_ASSISTANT.md](./docs/SETUP_ASSISTANT.md)**.
 
 ## Generate — synthetic bug-injection tasks
 
@@ -512,18 +620,35 @@ forgeloop/
 ├── pyproject.toml
 ├── configs/
 │   ├── models.yaml            # role -> provider/model registry (live)
+│   ├── models.fleet.yaml      # provider: fleet — roles served by an auto-provisioned local model
 │   └── models.test.yaml       # offline registry config (mock providers)
+├── data/
+│   └── fleet/                 # models.json — curated model catalog (hand-set priors, see its README)
 ├── docker/                    # verifier images for DockerSandbox
 │   ├── python.Dockerfile
 │   ├── rust.Dockerfile
 │   └── README.md
 ├── examples/tasks/            # runnable example + generated/ingested tasks
 ├── forgeloop/
-│   ├── cli.py                 # run | train | format-data | loop | eval | generate | ingest
+│   ├── cli.py                 # run | train | format-data | loop | eval | generate | ingest | fleet
 │   ├── loop.py                # run_task — the core fail→pass repair loop (+ optional router)
 │   ├── orchestrator.py        # run_task_stateful — PLAN→…→REVIEW state machine
 │   ├── router.py              # model router (specialist ↔ boss escalation)
 │   ├── continuous.py          # the continuous self-improvement loop
+│   ├── fleet/                 # local fleet provisioner — `forgeloop fleet`, provider: fleet
+│   │   ├── plan.py            #   the deterministic spine: reference -> one launchable config
+│   │   ├── hardware.py        #   profile this machine (+ bandwidth.py micro-benchmarks)
+│   │   ├── hub.py             #   reference parsing + model resolution (+ gguf.py, inspect.py)
+│   │   ├── candidates.py      #   <=64 launchable configs out of ~11,520 (+ quant.py)
+│   │   ├── memory.py          #   the arithmetic: weights / KV (GQA) / compute / runtime overhead
+│   │   ├── feasibility.py     #   margins, the fit verdict, and the pre-launch recovery ladder
+│   │   ├── predict.py         #   analytic tok/s (basis="analytic"), + the learned seam
+│   │   ├── rank.py            #   six normalized terms -> one score, with reasons
+│   │   ├── catalog.py         #   data/fleet/models.json + recommend.py (the "find me a model" path)
+│   │   ├── bench.py           #   measure the running server (+ autotune.py, cache.py)
+│   │   ├── download.py        #   resumable, sha256-verified (+ security.py, recovery.py)
+│   │   ├── session.py         #   reference in, live endpoint out (+ cli.py, types.py, util.py)
+│   │   └── runtimes/          #   llamacpp.py (real) + mlx/vllm/ollama/exllama stubs
 │   ├── schemas/               # task.py, trajectory.py (Pydantic)
 │   ├── runtime/               # sandbox, docker_sandbox, git_ops, command_runner, patch_apply
 │   ├── providers/             # base, mock, anthropic, openai_compatible, hf_local, registry, retry
@@ -535,6 +660,6 @@ forgeloop/
 │   ├── training/              # format, train_lora, model_registry, eval_gate
 │   └── storage/               # store.py (trajectory + dataset export)
 ├── scripts/                   # forgeloop_ml.py (torch-first shim), setup_gpu_training.ps1
-├── docs/                      # TRAIN_ON_GPU.md
+├── docs/                      # GPU_RUNBOOK.md, LOCAL_FLEET.md, TRAIN_ON_GPU.md, TRAIN_DEFERRED.md
 └── tests/                     # standalone: python tests/test_*.py  (12 files)
 ```

@@ -1,0 +1,114 @@
+{
+  "_id": "000000000000000000000001",
+  "id": "bartowski/Qwen_Qwen3-8B-GGUF",
+  "modelId": "bartowski/Qwen_Qwen3-8B-GGUF",
+  "author": "bartowski",
+  "sha": "1111111111111111111111111111111111111111",
+  "lastModified": "2026-05-04T09:12:33.000Z",
+  "private": false,
+  "disabled": false,
+  "gated": false,
+  "downloads": 481203,
+  "likes": 131,
+  "library_name": "llama.cpp",
+  "pipeline_tag": "text-generation",
+  "tags": ["gguf", "text-generation", "imatrix", "base_model:Qwen/Qwen3-8B"],
+  "siblings": [
+    {
+      "rfilename": ".gitattributes",
+      "size": 1519,
+      "blobId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "rfilename": "README.md",
+      "size": 5304,
+      "blobId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "rfilename": "Qwen_Qwen3-8B.imatrix",
+      "size": 135,
+      "blobId": "cccccccccccccccccccccccccccccccccccccccc",
+      "lfs": {
+        "oid": "11111111a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 4988186,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Qwen_Qwen3-8B-Q8_0.gguf",
+      "size": 8709518080,
+      "blobId": "0000000000000000000000000000000000000001",
+      "lfs": {
+        "oid": "22222222a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 8709518080,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Qwen_Qwen3-8B-Q6_K.gguf",
+      "size": 135,
+      "blobId": "0000000000000000000000000000000000000002",
+      "lfs": {
+        "oid": "33333333a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 6725062400,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Qwen_Qwen3-8B-Q5_K_M.gguf",
+      "size": 5851423232,
+      "blobId": "0000000000000000000000000000000000000003",
+      "lfs": {
+        "oid": "44444444a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 5851423232,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Qwen_Qwen3-8B-Q4_K_M.gguf",
+      "size": 5027782400,
+      "blobId": "0000000000000000000000000000000000000004",
+      "lfs": {
+        "sha256": "55555555A1B2C3D4A1B2C3D4A1B2C3D4A1B2C3D4A1B2C3D4A1B2C3D4A1B2C3D4",
+        "oid": "55555555a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 5027782400,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Qwen_Qwen3-8B-Q4_K_S.gguf",
+      "size": 4801221632,
+      "blobId": "0000000000000000000000000000000000000005",
+      "lfs": {
+        "oid": "66666666a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 4801221632,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Qwen_Qwen3-8B-IQ4_XS.gguf",
+      "size": 4560731648,
+      "blobId": "0000000000000000000000000000000000000006",
+      "lfs": {
+        "oid": "77777777a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 4560731648,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Qwen_Qwen3-8B-Q3_K_M.gguf",
+      "size": 4124512768,
+      "blobId": "0000000000000000000000000000000000000007",
+      "lfs": {
+        "oid": "88888888a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 4124512768,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "Qwen_Qwen3-8B-Q2_K.gguf",
+      "size": 3281283072,
+      "blobId": "dddddddddddddddddddddddddddddddddddddddd"
+    }
+  ]
+}

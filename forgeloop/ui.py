@@ -213,6 +213,30 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
         ("replay", "Prioritized experience-replay buffer from the harvest (verified value first)",
          "forgeloop replay --alpha 1.0"),
     ]),
+    # `setup` leads this group deliberately: it is the only entry that assumes you know nothing, and
+    # it drives every other entry below it. Somebody who reads only the first line of this panel
+    # still gets to a running model.
+    ("Local fleet — run models on this machine", [
+        ("fleet setup", "Talk to ForgeLoop and be walked to a running local model — start here "
+                        "(the short spelling is `forgeloop setup`)",
+         "forgeloop fleet setup"),
+        ("fleet install", "Install the program that runs models — ForgeLoop picks the right build",
+         "forgeloop fleet install"),
+        ("fleet scan", "Profile this machine: processor, memory, graphics card, local server",
+         "forgeloop fleet scan"),
+        ("fleet recommend", "Which local models this machine can actually run well",
+         "forgeloop fleet recommend --use-case code --top 3"),
+        ("fleet search <query>", "Search the model hub, most trustworthy publisher first",
+         "forgeloop fleet search \"qwen3 coder\""),
+        ("fleet model <model>", "Which versions a model ships, how big each is, which ones fit",
+         "forgeloop fleet model Qwen/Qwen3-8B-GGUF"),
+        ("fleet plan <model>", "Exactly how ForgeLoop would run a model here — before downloading",
+         "forgeloop fleet plan Qwen/Qwen3-8B-GGUF --version v2"),
+        ("fleet serve <model>", "Download if needed, launch it, hand ForgeLoop a local endpoint",
+         "forgeloop fleet serve Qwen/Qwen3-8B-GGUF --yes"),
+        ("fleet optimize <model>", "Measure several settings and keep the fastest for this box",
+         "forgeloop fleet optimize Qwen/Qwen3-8B-GGUF --budget 180"),
+    ]),
     ("Train a specialist (needs a GPU box)", [
         ("train --dry-run", "Validate the training plan with NO torch (works anywhere)",
          "forgeloop train --dry-run"),
@@ -279,7 +303,12 @@ def render_home(root: Path | None = None, force_plain: bool = False) -> None:
     cmds = Table.grid(padding=(0, 2))
     cmds.add_column(justify="right", style=f"bold {ACCENT}", no_wrap=True)
     cmds.add_column(style=DIM)
+    # `forgeloop setup` is FIRST, and that ordering is the point of this list rather than an
+    # accident of it. Everything else here assumes you already have a model to run tasks against;
+    # setup is the one line that gets a person from "I just installed this" to a model running on
+    # their own machine, and it is the only entry that needs no prior knowledge to type.
     for cmd, desc in (
+        ("forgeloop setup", f"get a model running on this computer {_dash()} guided, start here"),
         ("forgeloop run <task>", f"solve a task {_dash()} the real verifier judges it"),
         ("forgeloop generate", "mint verified bug-fix tasks from a passing repo"),
         ("forgeloop bench", "pass@1 / pass@k scoreboard"),
@@ -299,7 +328,8 @@ def render_home(root: Path | None = None, force_plain: bool = False) -> None:
     # --- footer status bar (full width): left hint, right live status ---
     d = st["deps"]
     rows = st["sft_rows"] + st["dpo_rows"] + st["repair_rows"]
-    left = Text.assemble(("  forgeloop <command> --help", ACCENT), ("  for any command", DIM))
+    left = Text.assemble(("  forgeloop setup", ACCENT),
+                         ("  to run a model on this machine", DIM))
     right = Text(
         f"{len(st['example_tasks'])} tasks{_mid()}{st['runs']} runs{_mid()}{rows} rows"
         f"{_mid()}train {'ready' if d['torch'] else 'GPU-gated'}  ",
@@ -322,6 +352,7 @@ def _render_home_plain(st: dict) -> None:
           f"repair={st['repair_rows']}")
     print(f"  training: {'torch ready' if st['deps']['torch'] else 'torch not installed (GPU-gated)'}")
     print("\nquick start")
+    print("  forgeloop setup            get a model running on this computer (start here)")
     print("  forgeloop ui               browse every command by goal")
     print("  forgeloop run <task.yaml>  solve a task (real verifier judges it)")
     print("  forgeloop bench --tasks <t>  score pass@1 / pass@k")

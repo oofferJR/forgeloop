@@ -1,0 +1,62 @@
+{
+  "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/100005100",
+  "html_url": "https://github.com/ggml-org/llama.cpp/releases/tag/b5100",
+  "id": 100005100,
+  "tag_name": "b5100",
+  "target_commitish": "master",
+  "name": "b5100",
+  "draft": false,
+  "prerelease": false,
+  "created_at": "2025-04-19T02:40:00Z",
+  "published_at": "2025-04-19T03:22:11Z",
+  "tarball_url": "https://api.github.com/repos/ggml-org/llama.cpp/tarball/b5100",
+  "zipball_url": "https://api.github.com/repos/ggml-org/llama.cpp/zipball/b5100",
+  "body": "HAND-AUTHORED FIXTURE — a DELIBERATELY INCOMPLETE release: the Windows and Linux jobs are missing, as happens when CI is red for a platform. See tests/fixtures/releases/README.md.",
+  "assets": [
+    {
+      "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/5100001",
+      "id": 5100001,
+      "node_id": "RA_fixture5100001",
+      "name": "llama-b5100-bin-macos-arm64.zip",
+      "label": null,
+      "content_type": "application/zip",
+      "state": "uploaded",
+      "size": 13893632,
+      "digest": "sha256:5100000000000000111111112222222233333333444444445555555566666666",
+      "download_count": 3311,
+      "created_at": "2025-04-19T03:10:00Z",
+      "updated_at": "2025-04-19T03:10:44Z",
+      "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b5100/llama-b5100-bin-macos-arm64.zip"
+    },
+    {
+      "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/5100002",
+      "id": 5100002,
+      "node_id": "RA_fixture5100002",
+      "name": "llama-b5100-bin-macos-x64.zip",
+      "label": null,
+      "content_type": "application/zip",
+      "state": "uploaded",
+      "size": 13107200,
+      "digest": "sha256:5100111111111111222222223333333344444444555555556666666677777777",
+      "download_count": 402,
+      "created_at": "2025-04-19T03:10:01Z",
+      "updated_at": "2025-04-19T03:10:49Z",
+      "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b5100/llama-b5100-bin-macos-x64.zip"
+    },
+    {
+      "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/5100003",
+      "id": 5100003,
+      "node_id": "RA_fixture5100003",
+      "name": "llama-b5100-xcframework.zip",
+      "label": null,
+      "content_type": "application/zip",
+      "state": "uploaded",
+      "size": 41943040,
+      "digest": "sha256:5100222222222222333333334444444455555555666666667777777788888888",
+      "download_count": 118,
+      "created_at": "2025-04-19T03:10:02Z",
+      "updated_at": "2025-04-19T03:11:20Z",
+      "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b5100/llama-b5100-xcframework.zip"
+    }
+  ]
+}

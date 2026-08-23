@@ -1,0 +1,90 @@
+{
+  "cpu": {
+    "vendor": "AuthenticAMD",
+    "model": "AMD Ryzen Threadripper 3960X 24-Core Processor",
+    "arch": "x86_64",
+    "physical_cores": 24,
+    "logical_cores": 48,
+    "base_mhz": 3800.0,
+    "max_mhz": 4500.0,
+    "l2_bytes": 12582912,
+    "l3_bytes": 134217728,
+    "flags": [
+      "avx",
+      "avx2",
+      "bmi1",
+      "bmi2",
+      "f16c",
+      "fma",
+      "sse",
+      "sse2",
+      "sse3",
+      "sse4_1",
+      "sse4_2",
+      "ssse3"
+    ],
+    "numa_nodes": 1
+  },
+  "memory": {
+    "total_bytes": 137438953472,
+    "available_bytes": 120259084288,
+    "kind": "ddr4",
+    "speed_mhz": 3200,
+    "channels": 4,
+    "measured_read_gbps": null,
+    "measured_copy_gbps": null,
+    "latency_ns": null,
+    "notes": ""
+  },
+  "gpus": [
+    {
+      "index": 0,
+      "vendor": "NVIDIA",
+      "name": "NVIDIA GeForce RTX 3090",
+      "backend": "cuda",
+      "vram_total_bytes": 25769803776,
+      "vram_available_bytes": 25367150592,
+      "bandwidth_gbps": 936.0,
+      "compute_capability": "8.6",
+      "driver_version": "550.54.14",
+      "pcie_gen": 4,
+      "pcie_width": 16,
+      "unified_memory": false,
+      "notes": ""
+    },
+    {
+      "index": 1,
+      "vendor": "NVIDIA",
+      "name": "NVIDIA GeForce RTX 3090",
+      "backend": "cuda",
+      "vram_total_bytes": 25769803776,
+      "vram_available_bytes": 25635586048,
+      "bandwidth_gbps": 936.0,
+      "compute_capability": "8.6",
+      "driver_version": "550.54.14",
+      "pcie_gen": 4,
+      "pcie_width": 8,
+      "unified_memory": false,
+      "notes": ""
+    }
+  ],
+  "storage": [
+    {
+      "path": "/data/forgeloop/.forgeloop/fleet",
+      "kind": "nvme",
+      "filesystem": "ext4",
+      "free_bytes": 1932735283200,
+      "total_bytes": 2199023255552,
+      "measured_seq_read_gbps": null,
+      "measured_rand_read_gbps": null
+    }
+  ],
+  "interconnect": {
+    "h2d_gbps": null,
+    "d2h_gbps": null,
+    "p2p_gbps": 56.25
+  },
+  "os_name": "Linux",
+  "os_version": "6.5.0-41-generic",
+  "detected_at": "2026-08-21T09:19:00Z"
+}

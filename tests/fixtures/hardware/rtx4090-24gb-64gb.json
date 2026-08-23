@@ -1,0 +1,80 @@
+{
+  "cpu": {
+    "vendor": "AuthenticAMD",
+    "model": "AMD Ryzen 9 7950X 16-Core Processor",
+    "arch": "x86_64",
+    "physical_cores": 16,
+    "logical_cores": 32,
+    "base_mhz": 4500.0,
+    "max_mhz": 5881.0,
+    "l2_bytes": 16777216,
+    "l3_bytes": 67108864,
+    "flags": [
+      "avx",
+      "avx2",
+      "avx512bw",
+      "avx512dq",
+      "avx512f",
+      "avx512vl",
+      "avx512vnni",
+      "bmi1",
+      "bmi2",
+      "f16c",
+      "fma",
+      "sse",
+      "sse2",
+      "sse3",
+      "sse4_1",
+      "sse4_2",
+      "ssse3"
+    ],
+    "numa_nodes": 1
+  },
+  "memory": {
+    "total_bytes": 68719476736,
+    "available_bytes": 60129542144,
+    "kind": "ddr5",
+    "speed_mhz": 6000,
+    "channels": 2,
+    "measured_read_gbps": 11.4,
+    "measured_copy_gbps": 9.8,
+    "latency_ns": null,
+    "notes": "RAM bandwidth measured with single-threaded numpy copies/reductions: a FLOOR, observed ~10x below rated peak on the reference machine. Comparable only to other numpy-backend measurements; never an absolute figure."
+  },
+  "gpus": [
+    {
+      "index": 0,
+      "vendor": "NVIDIA",
+      "name": "NVIDIA GeForce RTX 4090",
+      "backend": "cuda",
+      "vram_total_bytes": 25769803776,
+      "vram_available_bytes": 25232932864,
+      "bandwidth_gbps": 1008.0,
+      "compute_capability": "8.9",
+      "driver_version": "550.54.14",
+      "pcie_gen": 4,
+      "pcie_width": 16,
+      "unified_memory": false,
+      "notes": ""
+    }
+  ],
+  "storage": [
+    {
+      "path": "/home/dev/.forgeloop/fleet",
+      "kind": "nvme",
+      "filesystem": "ext4",
+      "free_bytes": 3435973836800,
+      "total_bytes": 4398046511104,
+      "measured_seq_read_gbps": 4.9,
+      "measured_rand_read_gbps": 0.31
+    }
+  ],
+  "interconnect": {
+    "h2d_gbps": null,
+    "d2h_gbps": null,
+    "p2p_gbps": null
+  },
+  "os_name": "Linux",
+  "os_version": "6.8.0-45-generic",
+  "detected_at": "2026-08-21T09:15:00Z"
+}

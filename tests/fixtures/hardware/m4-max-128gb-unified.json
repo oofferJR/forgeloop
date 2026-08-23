@@ -1,0 +1,71 @@
+{
+  "cpu": {
+    "vendor": "Apple",
+    "model": "Apple M4 Max",
+    "arch": "arm64",
+    "physical_cores": 16,
+    "logical_cores": 16,
+    "base_mhz": 0.0,
+    "max_mhz": 0.0,
+    "l2_bytes": 16777216,
+    "l3_bytes": 0,
+    "flags": [
+      "asimd",
+      "bf16",
+      "crc32",
+      "dotprod",
+      "fp16",
+      "i8mm",
+      "neon",
+      "sha3"
+    ],
+    "numa_nodes": 1
+  },
+  "memory": {
+    "total_bytes": 137438953472,
+    "available_bytes": 103079215104,
+    "kind": "unified",
+    "speed_mhz": 0,
+    "channels": 0,
+    "measured_read_gbps": null,
+    "measured_copy_gbps": null,
+    "latency_ns": null,
+    "notes": ""
+  },
+  "gpus": [
+    {
+      "index": 0,
+      "vendor": "Apple",
+      "name": "Apple M4 Max",
+      "backend": "metal",
+      "vram_total_bytes": 96207267430,
+      "vram_available_bytes": 0,
+      "bandwidth_gbps": 546.0,
+      "compute_capability": "",
+      "driver_version": "",
+      "pcie_gen": 0,
+      "pcie_width": 0,
+      "unified_memory": true,
+      "notes": "unified memory: vram_total_bytes is an ESTIMATE = 0.70 x system RAM (macOS reports no VRAM for Apple Silicon; the real ceiling is the Metal wired limit, tunable via iogpu.wired_limit_mb). Not measured; do not add to system RAM."
+    }
+  ],
+  "storage": [
+    {
+      "path": "/Users/dev/.forgeloop/fleet",
+      "kind": "nvme",
+      "filesystem": "apfs",
+      "free_bytes": 1503238553600,
+      "total_bytes": 2199023255552,
+      "measured_seq_read_gbps": null,
+      "measured_rand_read_gbps": null
+    }
+  ],
+  "interconnect": {
+    "h2d_gbps": null,
+    "d2h_gbps": null,
+    "p2p_gbps": null
+  },
+  "os_name": "Darwin",
+  "os_version": "24.6.0",
+  "detected_at": "2026-08-21T09:17:00Z"
+}

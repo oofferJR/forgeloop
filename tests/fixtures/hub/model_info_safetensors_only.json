@@ -1,0 +1,103 @@
+{
+  "_id": "000000000000000000000003",
+  "id": "Qwen/Qwen3-8B",
+  "modelId": "Qwen/Qwen3-8B",
+  "author": "Qwen",
+  "sha": "3333333333333333333333333333333333333333",
+  "lastModified": "2026-01-28T06:02:44.000Z",
+  "private": false,
+  "disabled": false,
+  "gated": false,
+  "downloads": 2044918,
+  "likes": 1877,
+  "library_name": "transformers",
+  "pipeline_tag": "text-generation",
+  "tags": ["safetensors", "qwen3", "text-generation", "transformers"],
+  "siblings": [
+    {
+      "rfilename": ".gitattributes",
+      "size": 1519,
+      "blobId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "rfilename": "README.md",
+      "size": 11204,
+      "blobId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "rfilename": "config.json",
+      "size": 726,
+      "blobId": "cccccccccccccccccccccccccccccccccccccccc"
+    },
+    {
+      "rfilename": "generation_config.json",
+      "size": 239,
+      "blobId": "dddddddddddddddddddddddddddddddddddddddd"
+    },
+    {
+      "rfilename": "tokenizer.json",
+      "size": 11422654,
+      "blobId": "0000000000000000000000000000000000000021",
+      "lfs": {
+        "oid": "ee000001a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 11422654,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "model-00001-of-00005.safetensors",
+      "size": 3927348736,
+      "blobId": "0000000000000000000000000000000000000022",
+      "lfs": {
+        "oid": "ff000001a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 3927348736,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "model-00002-of-00005.safetensors",
+      "size": 3927348736,
+      "blobId": "0000000000000000000000000000000000000023",
+      "lfs": {
+        "oid": "ff000002a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 3927348736,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "model-00003-of-00005.safetensors",
+      "size": 3927348736,
+      "blobId": "0000000000000000000000000000000000000024",
+      "lfs": {
+        "oid": "ff000003a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 3927348736,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "model-00004-of-00005.safetensors",
+      "size": 3927348736,
+      "blobId": "0000000000000000000000000000000000000025",
+      "lfs": {
+        "oid": "ff000004a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 3927348736,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "model-00005-of-00005.safetensors",
+      "size": 1667366912,
+      "blobId": "0000000000000000000000000000000000000026",
+      "lfs": {
+        "oid": "ff000005a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4",
+        "size": 1667366912,
+        "pointerSize": 135
+      }
+    },
+    {
+      "rfilename": "model.safetensors.index.json",
+      "size": 34212,
+      "blobId": "0000000000000000000000000000000000000027"
+    }
+  ]
+}

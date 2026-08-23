@@ -1,0 +1,1051 @@
+{
+  "schema_version": 1,
+  "kind": "forgeloop-fleet-model-catalog",
+  "disclaimer": "SEED PRIOR, NOT MEASUREMENT. Every number under 'capability' is a coarse hand-set prior expressing relative reputation, not a benchmark result, and no eval was run to produce any of them. 'confidence' says how well characterised a row is believed to be, and the recommender folds it in so a poorly-characterised row cannot win a tie. See data/fleet/README.md for the schema, the honesty rules, and the aggregated-eval pipeline that is meant to replace these numbers.",
+  "capability_axes": [
+    "reasoning",
+    "coding",
+    "math",
+    "knowledge",
+    "writing",
+    "instruction_following",
+    "tool_use",
+    "vision",
+    "long_context",
+    "speed_efficiency"
+  ],
+  "models": [
+    {
+      "id": "qwen2.5-0.5b-instruct",
+      "display_name": "Qwen2.5-0.5B-Instruct",
+      "hf_repo": "Qwen/Qwen2.5-0.5B-Instruct",
+      "gguf_repos": [
+        "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+        "bartowski/Qwen2.5-0.5B-Instruct-GGUF"
+      ],
+      "params_total": 494000000,
+      "params_active": 494000000,
+      "kind": "dense",
+      "context_native": 32768,
+      "license": "apache-2.0",
+      "released": "2024-09",
+      "family": "qwen2.5",
+      "tags": [
+        "tiny",
+        "draft"
+      ],
+      "capability": {
+        "reasoning": 0.12,
+        "coding": 0.12,
+        "math": 0.12,
+        "knowledge": 0.1,
+        "writing": 0.18,
+        "instruction_following": 0.25,
+        "tool_use": 0.1,
+        "vision": 0.0,
+        "long_context": 0.3,
+        "speed_efficiency": 0.99
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. Scored as a floor row: it follows short instructions and little else, and it is here so that a machine with almost no memory still receives an answer rather than an empty list. No evaluation was run to produce these numbers: they encode relative reputation within the qwen2.5 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.45
+    },
+    {
+      "id": "llama-3.2-1b-instruct",
+      "display_name": "Llama-3.2-1B-Instruct",
+      "hf_repo": "meta-llama/Llama-3.2-1B-Instruct",
+      "gguf_repos": [
+        "bartowski/Llama-3.2-1B-Instruct-GGUF",
+        "unsloth/Llama-3.2-1B-Instruct-GGUF"
+      ],
+      "params_total": 1236000000,
+      "params_active": 1236000000,
+      "kind": "dense",
+      "context_native": 131072,
+      "license": "llama3.2",
+      "released": "2024-09",
+      "family": "llama-3.2",
+      "tags": [
+        "tiny",
+        "draft"
+      ],
+      "capability": {
+        "reasoning": 0.18,
+        "coding": 0.15,
+        "math": 0.16,
+        "knowledge": 0.16,
+        "writing": 0.3,
+        "instruction_following": 0.38,
+        "tool_use": 0.2,
+        "vision": 0.0,
+        "long_context": 0.45,
+        "speed_efficiency": 0.96
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. Placed above the 0.5B row on chat fluency and instruction following, and well below every 3B+ row on anything requiring multi-step work. No evaluation was run to produce these numbers: they encode relative reputation within the llama-3.2 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.5
+    },
+    {
+      "id": "smollm2-1.7b-instruct",
+      "display_name": "SmolLM2-1.7B-Instruct",
+      "hf_repo": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+      "gguf_repos": [
+        "bartowski/SmolLM2-1.7B-Instruct-GGUF"
+      ],
+      "params_total": 1711000000,
+      "params_active": 1711000000,
+      "kind": "dense",
+      "context_native": 8192,
+      "license": "apache-2.0",
+      "released": "2024-11",
+      "family": "smollm2",
+      "tags": [
+        "tiny"
+      ],
+      "capability": {
+        "reasoning": 0.2,
+        "coding": 0.18,
+        "math": 0.2,
+        "knowledge": 0.18,
+        "writing": 0.32,
+        "instruction_following": 0.4,
+        "tool_use": 0.18,
+        "vision": 0.0,
+        "long_context": 0.12,
+        "speed_efficiency": 0.95
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. Rated slightly ahead of the 1B rows on instruction following and clearly behind them on long context, because its native window is only 8K. No evaluation was run to produce these numbers: they encode relative reputation within the smollm2 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.4
+    },
+    {
+      "id": "qwen2.5-coder-1.5b-instruct",
+      "display_name": "Qwen2.5-Coder-1.5B-Instruct",
+      "hf_repo": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+      "gguf_repos": [
+        "Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF",
+        "bartowski/Qwen2.5-Coder-1.5B-Instruct-GGUF"
+      ],
+      "params_total": 1540000000,
+      "params_active": 1540000000,
+      "kind": "dense",
+      "context_native": 32768,
+      "license": "apache-2.0",
+      "released": "2024-11",
+      "family": "qwen2.5-coder",
+      "tags": [
+        "tiny",
+        "coder",
+        "fim"
+      ],
+      "capability": {
+        "reasoning": 0.22,
+        "coding": 0.42,
+        "math": 0.25,
+        "knowledge": 0.16,
+        "writing": 0.2,
+        "instruction_following": 0.38,
+        "tool_use": 0.25,
+        "vision": 0.0,
+        "long_context": 0.3,
+        "speed_efficiency": 0.95
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. Coding is set far above its general-purpose siblings of the same size and everything else slightly below them, which is the shape a code-specialised fine-tune is expected to have. No evaluation was run to produce these numbers: they encode relative reputation within the qwen2.5-coder family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.45
+    },
+    {
+      "id": "llama-3.2-3b-instruct",
+      "display_name": "Llama-3.2-3B-Instruct",
+      "hf_repo": "meta-llama/Llama-3.2-3B-Instruct",
+      "gguf_repos": [
+        "bartowski/Llama-3.2-3B-Instruct-GGUF",
+        "unsloth/Llama-3.2-3B-Instruct-GGUF"
+      ],
+      "params_total": 3213000000,
+      "params_active": 3213000000,
+      "kind": "dense",
+      "context_native": 131072,
+      "license": "llama3.2",
+      "released": "2024-09",
+      "family": "llama-3.2",
+      "tags": [
+        "small"
+      ],
+      "capability": {
+        "reasoning": 0.3,
+        "coding": 0.26,
+        "math": 0.28,
+        "knowledge": 0.28,
+        "writing": 0.42,
+        "instruction_following": 0.5,
+        "tool_use": 0.32,
+        "vision": 0.0,
+        "long_context": 0.5,
+        "speed_efficiency": 0.9
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. The general-purpose baseline for the 3-4B tier: competent conversational writing, weak specialist skills. No evaluation was run to produce these numbers: they encode relative reputation within the llama-3.2 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.5
+    },
+    {
+      "id": "phi-4-mini-instruct",
+      "display_name": "Phi-4-mini-instruct",
+      "hf_repo": "microsoft/Phi-4-mini-instruct",
+      "gguf_repos": [
+        "bartowski/Phi-4-mini-instruct-GGUF"
+      ],
+      "params_total": 3840000000,
+      "params_active": 3840000000,
+      "kind": "dense",
+      "context_native": 131072,
+      "license": "mit",
+      "released": "2025-02",
+      "family": "phi",
+      "tags": [
+        "small",
+        "reasoning"
+      ],
+      "capability": {
+        "reasoning": 0.44,
+        "coding": 0.38,
+        "math": 0.48,
+        "knowledge": 0.28,
+        "writing": 0.4,
+        "instruction_following": 0.52,
+        "tool_use": 0.35,
+        "vision": 0.0,
+        "long_context": 0.45,
+        "speed_efficiency": 0.89
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. The Phi line's reputation is reasoning and maths above its weight class and world knowledge below it, so those two axes are pushed in opposite directions relative to same-size peers. No evaluation was run to produce these numbers: they encode relative reputation within the phi family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.4
+    },
+    {
+      "id": "qwen3-4b",
+      "display_name": "Qwen3-4B",
+      "hf_repo": "Qwen/Qwen3-4B",
+      "gguf_repos": [
+        "Qwen/Qwen3-4B-GGUF",
+        "bartowski/Qwen3-4B-GGUF",
+        "unsloth/Qwen3-4B-GGUF"
+      ],
+      "params_total": 4022000000,
+      "params_active": 4022000000,
+      "kind": "dense",
+      "context_native": 32768,
+      "license": "apache-2.0",
+      "released": "2025-04",
+      "family": "qwen3",
+      "tags": [
+        "small",
+        "hybrid-thinking"
+      ],
+      "capability": {
+        "reasoning": 0.52,
+        "coding": 0.45,
+        "math": 0.55,
+        "knowledge": 0.32,
+        "writing": 0.44,
+        "instruction_following": 0.58,
+        "tool_use": 0.48,
+        "vision": 0.0,
+        "long_context": 0.4,
+        "speed_efficiency": 0.88
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. Rated the strongest sub-5B row in the catalog on reasoning, maths and tool use; knowledge is held low because parameter count still bounds what a 4B model can have memorised. No evaluation was run to produce these numbers: they encode relative reputation within the qwen3 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.4
+    },
+    {
+      "id": "gemma-3-4b-it",
+      "display_name": "Gemma-3-4B-IT",
+      "hf_repo": "google/gemma-3-4b-it",
+      "gguf_repos": [
+        "bartowski/gemma-3-4b-it-GGUF",
+        "unsloth/gemma-3-4b-it-GGUF"
+      ],
+      "params_total": 4300000000,
+      "params_active": 4300000000,
+      "kind": "dense",
+      "context_native": 131072,
+      "license": "gemma",
+      "released": "2025-03",
+      "family": "gemma-3",
+      "tags": [
+        "small",
+        "vision"
+      ],
+      "capability": {
+        "reasoning": 0.34,
+        "coding": 0.28,
+        "math": 0.32,
+        "knowledge": 0.32,
+        "writing": 0.48,
+        "instruction_following": 0.5,
+        "tool_use": 0.28,
+        "vision": 0.55,
+        "long_context": 0.48,
+        "speed_efficiency": 0.86
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. The smallest row with a real vision tower, so it is the only sensible answer for an image task on a small machine; text axes are set near the other 3-4B rows. No evaluation was run to produce these numbers: they encode relative reputation within the gemma-3 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.4
+    },
+    {
+      "id": "mistral-7b-instruct-v0.3",
+      "display_name": "Mistral-7B-Instruct-v0.3",
+      "hf_repo": "mistralai/Mistral-7B-Instruct-v0.3",
+      "gguf_repos": [
+        "bartowski/Mistral-7B-Instruct-v0.3-GGUF",
+        "MaziyarPanahi/Mistral-7B-Instruct-v0.3-GGUF"
+      ],
+      "params_total": 7248000000,
+      "params_active": 7248000000,
+      "kind": "dense",
+      "context_native": 32768,
+      "license": "apache-2.0",
+      "released": "2024-05",
+      "family": "mistral",
+      "tags": [
+        "mid"
+      ],
+      "capability": {
+        "reasoning": 0.34,
+        "coding": 0.3,
+        "math": 0.28,
+        "knowledge": 0.4,
+        "writing": 0.52,
+        "instruction_following": 0.48,
+        "tool_use": 0.35,
+        "vision": 0.0,
+        "long_context": 0.35,
+        "speed_efficiency": 0.75
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. An older 7B kept in the catalog as a well-understood prose baseline: writing near the top of its tier, technical axes below the 2024-late and 2025 rows of the same size. No evaluation was run to produce these numbers: they encode relative reputation within the mistral family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.55
+    },
+    {
+      "id": "qwen2.5-coder-7b-instruct",
+      "display_name": "Qwen2.5-Coder-7B-Instruct",
+      "hf_repo": "Qwen/Qwen2.5-Coder-7B-Instruct",
+      "gguf_repos": [
+        "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
+        "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF"
+      ],
+      "params_total": 7616000000,
+      "params_active": 7616000000,
+      "kind": "dense",
+      "context_native": 32768,
+      "license": "apache-2.0",
+      "released": "2024-11",
+      "family": "qwen2.5-coder",
+      "tags": [
+        "mid",
+        "coder",
+        "fim"
+      ],
+      "capability": {
+        "reasoning": 0.4,
+        "coding": 0.62,
+        "math": 0.45,
+        "knowledge": 0.34,
+        "writing": 0.35,
+        "instruction_following": 0.52,
+        "tool_use": 0.45,
+        "vision": 0.0,
+        "long_context": 0.35,
+        "speed_efficiency": 0.74
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. Coding is set above every other 7-8B row and above some rows twice its size, which is the whole reason a code-specialised family is worth carrying for ForgeLoop's own use case. No evaluation was run to produce these numbers: they encode relative reputation within the qwen2.5-coder family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.55
+    },
+    {
+      "id": "llama-3.1-8b-instruct",
+      "display_name": "Llama-3.1-8B-Instruct",
+      "hf_repo": "meta-llama/Llama-3.1-8B-Instruct",
+      "gguf_repos": [
+        "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+        "unsloth/Meta-Llama-3.1-8B-Instruct-GGUF"
+      ],
+      "params_total": 8030000000,
+      "params_active": 8030000000,
+      "kind": "dense",
+      "context_native": 131072,
+      "license": "llama3.1",
+      "released": "2024-07",
+      "family": "llama-3.1",
+      "tags": [
+        "mid"
+      ],
+      "capability": {
+        "reasoning": 0.42,
+        "coding": 0.38,
+        "math": 0.38,
+        "knowledge": 0.46,
+        "writing": 0.55,
+        "instruction_following": 0.58,
+        "tool_use": 0.45,
+        "vision": 0.0,
+        "long_context": 0.55,
+        "speed_efficiency": 0.72
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. The most widely deployed row in the catalog and therefore the anchor other 7-9B rows were placed relative to: broad knowledge and prose, unremarkable specialist skills. No evaluation was run to produce these numbers: they encode relative reputation within the llama-3.1 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.6
+    },
+    {
+      "id": "qwen3-8b",
+      "display_name": "Qwen3-8B",
+      "hf_repo": "Qwen/Qwen3-8B",
+      "gguf_repos": [
+        "Qwen/Qwen3-8B-GGUF",
+        "bartowski/Qwen3-8B-GGUF",
+        "unsloth/Qwen3-8B-GGUF"
+      ],
+      "params_total": 8191000000,
+      "params_active": 8191000000,
+      "kind": "dense",
+      "context_native": 32768,
+      "license": "apache-2.0",
+      "released": "2025-04",
+      "family": "qwen3",
+      "tags": [
+        "mid",
+        "hybrid-thinking"
+      ],
+      "capability": {
+        "reasoning": 0.62,
+        "coding": 0.55,
+        "math": 0.64,
+        "knowledge": 0.42,
+        "writing": 0.5,
+        "instruction_following": 0.62,
+        "tool_use": 0.58,
+        "vision": 0.0,
+        "long_context": 0.42,
+        "speed_efficiency": 0.7
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. Placed above the 2024 8B rows on reasoning, maths and tool use and below them on world knowledge and long-context reach. No evaluation was run to produce these numbers: they encode relative reputation within the qwen3 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.45
+    },
+    {
+      "id": "deepseek-coder-v2-lite-instruct",
+      "display_name": "DeepSeek-Coder-V2-Lite-Instruct",
+      "hf_repo": "deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct",
+      "gguf_repos": [
+        "bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF",
+        "lmstudio-community/DeepSeek-Coder-V2-Lite-Instruct-GGUF"
+      ],
+      "params_total": 15706000000,
+      "params_active": 2400000000,
+      "kind": "moe",
+      "context_native": 131072,
+      "license": "deepseek-license",
+      "released": "2024-06",
+      "family": "deepseek-coder-v2",
+      "tags": [
+        "mid",
+        "coder",
+        "moe",
+        "fim"
+      ],
+      "capability": {
+        "reasoning": 0.42,
+        "coding": 0.6,
+        "math": 0.48,
+        "knowledge": 0.34,
+        "writing": 0.32,
+        "instruction_following": 0.45,
+        "tool_use": 0.38,
+        "vision": 0.0,
+        "long_context": 0.5,
+        "speed_efficiency": 0.8
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. A 16B mixture-of-experts that only activates about 2.4B parameters per token, so it is scored with the coding strength of a mid-size specialist and the speed disposition of a small model. No evaluation was run to produce these numbers: they encode relative reputation within the deepseek-coder-v2 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.5
+    },
+    {
+      "id": "phi-4",
+      "display_name": "Phi-4 (14B)",
+      "hf_repo": "microsoft/phi-4",
+      "gguf_repos": [
+        "bartowski/phi-4-GGUF",
+        "unsloth/phi-4-GGUF"
+      ],
+      "params_total": 14700000000,
+      "params_active": 14700000000,
+      "kind": "dense",
+      "context_native": 16384,
+      "license": "mit",
+      "released": "2024-12",
+      "family": "phi",
+      "tags": [
+        "mid",
+        "reasoning"
+      ],
+      "capability": {
+        "reasoning": 0.58,
+        "coding": 0.48,
+        "math": 0.62,
+        "knowledge": 0.42,
+        "writing": 0.46,
+        "instruction_following": 0.55,
+        "tool_use": 0.35,
+        "vision": 0.0,
+        "long_context": 0.2,
+        "speed_efficiency": 0.6
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. Maths and reasoning are set high for its size and long_context is set very low, because a 16K native window is the shortest in the mid tier. No evaluation was run to produce these numbers: they encode relative reputation within the phi family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.5
+    },
+    {
+      "id": "gemma-3-12b-it",
+      "display_name": "Gemma-3-12B-IT",
+      "hf_repo": "google/gemma-3-12b-it",
+      "gguf_repos": [
+        "bartowski/gemma-3-12b-it-GGUF",
+        "unsloth/gemma-3-12b-it-GGUF"
+      ],
+      "params_total": 12200000000,
+      "params_active": 12200000000,
+      "kind": "dense",
+      "context_native": 131072,
+      "license": "gemma",
+      "released": "2025-03",
+      "family": "gemma-3",
+      "tags": [
+        "mid",
+        "vision"
+      ],
+      "capability": {
+        "reasoning": 0.48,
+        "coding": 0.4,
+        "math": 0.44,
+        "knowledge": 0.48,
+        "writing": 0.62,
+        "instruction_following": 0.58,
+        "tool_use": 0.38,
+        "vision": 0.68,
+        "long_context": 0.6,
+        "speed_efficiency": 0.62
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. The mid-tier vision row; prose is rated above its text-only neighbours and tool use below them. No evaluation was run to produce these numbers: they encode relative reputation within the gemma-3 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.45
+    },
+    {
+      "id": "qwen2.5-coder-14b-instruct",
+      "display_name": "Qwen2.5-Coder-14B-Instruct",
+      "hf_repo": "Qwen/Qwen2.5-Coder-14B-Instruct",
+      "gguf_repos": [
+        "Qwen/Qwen2.5-Coder-14B-Instruct-GGUF",
+        "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF"
+      ],
+      "params_total": 14770000000,
+      "params_active": 14770000000,
+      "kind": "dense",
+      "context_native": 32768,
+      "license": "apache-2.0",
+      "released": "2024-11",
+      "family": "qwen2.5-coder",
+      "tags": [
+        "mid",
+        "coder",
+        "fim"
+      ],
+      "capability": {
+        "reasoning": 0.48,
+        "coding": 0.72,
+        "math": 0.52,
+        "knowledge": 0.4,
+        "writing": 0.38,
+        "instruction_following": 0.55,
+        "tool_use": 0.52,
+        "vision": 0.0,
+        "long_context": 0.38,
+        "speed_efficiency": 0.58
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. The sweet-spot coding row for a 16-24 GB card: coding above every general-purpose model in the mid and large tiers, general axes deliberately unremarkable. No evaluation was run to produce these numbers: they encode relative reputation within the qwen2.5-coder family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.55
+    },
+    {
+      "id": "qwen3-14b",
+      "display_name": "Qwen3-14B",
+      "hf_repo": "Qwen/Qwen3-14B",
+      "gguf_repos": [
+        "Qwen/Qwen3-14B-GGUF",
+        "bartowski/Qwen3-14B-GGUF",
+        "unsloth/Qwen3-14B-GGUF"
+      ],
+      "params_total": 14800000000,
+      "params_active": 14800000000,
+      "kind": "dense",
+      "context_native": 32768,
+      "license": "apache-2.0",
+      "released": "2025-04",
+      "family": "qwen3",
+      "tags": [
+        "mid",
+        "hybrid-thinking"
+      ],
+      "capability": {
+        "reasoning": 0.7,
+        "coding": 0.62,
+        "math": 0.72,
+        "knowledge": 0.5,
+        "writing": 0.55,
+        "instruction_following": 0.66,
+        "tool_use": 0.64,
+        "vision": 0.0,
+        "long_context": 0.45,
+        "speed_efficiency": 0.56
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. Scored as the strongest all-round dense row that still fits comfortably on a 16 GB card at a 4-bit quantization. No evaluation was run to produce these numbers: they encode relative reputation within the qwen3 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.45
+    },
+    {
+      "id": "gpt-oss-20b",
+      "display_name": "gpt-oss-20b",
+      "hf_repo": "openai/gpt-oss-20b",
+      "gguf_repos": [
+        "ggml-org/gpt-oss-20b-GGUF",
+        "unsloth/gpt-oss-20b-GGUF"
+      ],
+      "params_total": 20900000000,
+      "params_active": 3600000000,
+      "kind": "moe",
+      "context_native": 131072,
+      "license": "apache-2.0",
+      "released": "2025-08",
+      "family": "gpt-oss",
+      "tags": [
+        "mid",
+        "moe",
+        "reasoning",
+        "agentic"
+      ],
+      "capability": {
+        "reasoning": 0.66,
+        "coding": 0.58,
+        "math": 0.68,
+        "knowledge": 0.42,
+        "writing": 0.48,
+        "instruction_following": 0.64,
+        "tool_use": 0.68,
+        "vision": 0.0,
+        "long_context": 0.55,
+        "speed_efficiency": 0.78
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. A ~21B mixture-of-experts activating roughly 3.6B parameters per token; rated high on tool use and reasoning and low on world knowledge. This is the least-settled row in the catalog because it is also the newest, and its confidence is set accordingly. No evaluation was run to produce these numbers: they encode relative reputation within the gpt-oss family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.35
+    },
+    {
+      "id": "codestral-22b-v0.1",
+      "display_name": "Codestral-22B-v0.1",
+      "hf_repo": "mistralai/Codestral-22B-v0.1",
+      "gguf_repos": [
+        "bartowski/Codestral-22B-v0.1-GGUF",
+        "LoneStriker/Codestral-22B-v0.1-GGUF"
+      ],
+      "params_total": 22200000000,
+      "params_active": 22200000000,
+      "kind": "dense",
+      "context_native": 32768,
+      "license": "mnpl-0.1 (non-commercial)",
+      "released": "2024-05",
+      "family": "codestral",
+      "tags": [
+        "large",
+        "coder",
+        "fim",
+        "non-commercial"
+      ],
+      "capability": {
+        "reasoning": 0.42,
+        "coding": 0.64,
+        "math": 0.38,
+        "knowledge": 0.38,
+        "writing": 0.35,
+        "instruction_following": 0.45,
+        "tool_use": 0.35,
+        "vision": 0.0,
+        "long_context": 0.38,
+        "speed_efficiency": 0.5
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. A fill-in-the-middle specialist from mid-2024: coding well above its general axes, but rated below the late-2024 coder rows of similar size, and carrying a licence that forbids commercial use. No evaluation was run to produce these numbers: they encode relative reputation within the codestral family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.45
+    },
+    {
+      "id": "devstral-small-2505",
+      "display_name": "Devstral-Small-2505",
+      "hf_repo": "mistralai/Devstral-Small-2505",
+      "gguf_repos": [
+        "bartowski/Devstral-Small-2505-GGUF",
+        "unsloth/Devstral-Small-2505-GGUF"
+      ],
+      "params_total": 23600000000,
+      "params_active": 23600000000,
+      "kind": "dense",
+      "context_native": 131072,
+      "license": "apache-2.0",
+      "released": "2025-05",
+      "family": "devstral",
+      "tags": [
+        "large",
+        "coder",
+        "agentic"
+      ],
+      "capability": {
+        "reasoning": 0.55,
+        "coding": 0.76,
+        "math": 0.42,
+        "knowledge": 0.42,
+        "writing": 0.4,
+        "instruction_following": 0.68,
+        "tool_use": 0.8,
+        "vision": 0.0,
+        "long_context": 0.62,
+        "speed_efficiency": 0.48
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. The one row tuned specifically for agentic software engineering rather than code completion, so tool_use is the highest in the catalog outside the giant MoE rows while maths is held ordinary. No evaluation was run to produce these numbers: they encode relative reputation within the devstral family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.4
+    },
+    {
+      "id": "gemma-3-27b-it",
+      "display_name": "Gemma-3-27B-IT",
+      "hf_repo": "google/gemma-3-27b-it",
+      "gguf_repos": [
+        "bartowski/gemma-3-27b-it-GGUF",
+        "unsloth/gemma-3-27b-it-GGUF"
+      ],
+      "params_total": 27400000000,
+      "params_active": 27400000000,
+      "kind": "dense",
+      "context_native": 131072,
+      "license": "gemma",
+      "released": "2025-03",
+      "family": "gemma-3",
+      "tags": [
+        "large",
+        "vision",
+        "writing"
+      ],
+      "capability": {
+        "reasoning": 0.6,
+        "coding": 0.5,
+        "math": 0.52,
+        "knowledge": 0.62,
+        "writing": 0.74,
+        "instruction_following": 0.66,
+        "tool_use": 0.45,
+        "vision": 0.78,
+        "long_context": 0.65,
+        "speed_efficiency": 0.42
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. The catalog's strongest writing and vision row that still fits on one 24 GB card at 4 bits; coding and tool use are deliberately mid-pack. No evaluation was run to produce these numbers: they encode relative reputation within the gemma-3 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.5
+    },
+    {
+      "id": "qwq-32b",
+      "display_name": "QwQ-32B",
+      "hf_repo": "Qwen/QwQ-32B",
+      "gguf_repos": [
+        "Qwen/QwQ-32B-GGUF",
+        "bartowski/QwQ-32B-GGUF",
+        "unsloth/QwQ-32B-GGUF"
+      ],
+      "params_total": 32760000000,
+      "params_active": 32760000000,
+      "kind": "dense",
+      "context_native": 32768,
+      "license": "apache-2.0",
+      "released": "2025-03",
+      "family": "qwq",
+      "tags": [
+        "large",
+        "reasoning",
+        "verbose"
+      ],
+      "capability": {
+        "reasoning": 0.82,
+        "coding": 0.62,
+        "math": 0.84,
+        "knowledge": 0.48,
+        "writing": 0.48,
+        "instruction_following": 0.55,
+        "tool_use": 0.5,
+        "vision": 0.0,
+        "long_context": 0.42,
+        "speed_efficiency": 0.3
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. A long-chain-of-thought reasoning model: reasoning and maths at the top of the dense rows, and speed_efficiency pushed BELOW what its parameter count alone implies because it spends a large multiple of the output tokens on visible thinking before answering. No evaluation was run to produce these numbers: they encode relative reputation within the qwq family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.45
+    },
+    {
+      "id": "qwen2.5-coder-32b-instruct",
+      "display_name": "Qwen2.5-Coder-32B-Instruct",
+      "hf_repo": "Qwen/Qwen2.5-Coder-32B-Instruct",
+      "gguf_repos": [
+        "Qwen/Qwen2.5-Coder-32B-Instruct-GGUF",
+        "bartowski/Qwen2.5-Coder-32B-Instruct-GGUF"
+      ],
+      "params_total": 32760000000,
+      "params_active": 32760000000,
+      "kind": "dense",
+      "context_native": 32768,
+      "license": "apache-2.0",
+      "released": "2024-11",
+      "family": "qwen2.5-coder",
+      "tags": [
+        "large",
+        "coder",
+        "fim"
+      ],
+      "capability": {
+        "reasoning": 0.58,
+        "coding": 0.82,
+        "math": 0.58,
+        "knowledge": 0.48,
+        "writing": 0.44,
+        "instruction_following": 0.62,
+        "tool_use": 0.6,
+        "vision": 0.0,
+        "long_context": 0.4,
+        "speed_efficiency": 0.38
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. The highest coding prior in the catalog for a model that fits on a single 24 GB card, which is why it is the row ForgeLoop's own coding-agent use case is expected to land on most often. No evaluation was run to produce these numbers: they encode relative reputation within the qwen2.5-coder family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.55
+    },
+    {
+      "id": "qwen3-32b",
+      "display_name": "Qwen3-32B",
+      "hf_repo": "Qwen/Qwen3-32B",
+      "gguf_repos": [
+        "Qwen/Qwen3-32B-GGUF",
+        "bartowski/Qwen3-32B-GGUF",
+        "unsloth/Qwen3-32B-GGUF"
+      ],
+      "params_total": 32760000000,
+      "params_active": 32760000000,
+      "kind": "dense",
+      "context_native": 32768,
+      "license": "apache-2.0",
+      "released": "2025-04",
+      "family": "qwen3",
+      "tags": [
+        "large",
+        "hybrid-thinking"
+      ],
+      "capability": {
+        "reasoning": 0.76,
+        "coding": 0.7,
+        "math": 0.78,
+        "knowledge": 0.58,
+        "writing": 0.6,
+        "instruction_following": 0.7,
+        "tool_use": 0.7,
+        "vision": 0.0,
+        "long_context": 0.48,
+        "speed_efficiency": 0.36
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. Set as the better all-rounder of the two 32B Qwen rows and the weaker pure coder: it should win a reasoning or maths request and lose a plain coding request to the Coder row. No evaluation was run to produce these numbers: they encode relative reputation within the qwen3 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.45
+    },
+    {
+      "id": "qwen3-30b-a3b",
+      "display_name": "Qwen3-30B-A3B",
+      "hf_repo": "Qwen/Qwen3-30B-A3B",
+      "gguf_repos": [
+        "Qwen/Qwen3-30B-A3B-GGUF",
+        "bartowski/Qwen3-30B-A3B-GGUF",
+        "unsloth/Qwen3-30B-A3B-GGUF"
+      ],
+      "params_total": 30500000000,
+      "params_active": 3300000000,
+      "kind": "moe",
+      "context_native": 32768,
+      "license": "apache-2.0",
+      "released": "2025-04",
+      "family": "qwen3",
+      "tags": [
+        "large",
+        "moe"
+      ],
+      "capability": {
+        "reasoning": 0.68,
+        "coding": 0.62,
+        "math": 0.7,
+        "knowledge": 0.52,
+        "writing": 0.54,
+        "instruction_following": 0.66,
+        "tool_use": 0.64,
+        "vision": 0.0,
+        "long_context": 0.45,
+        "speed_efficiency": 0.74
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. Capability set just under the dense Qwen3-32B row while speed_efficiency is set far above it, because roughly 3.3B of its 30.5B parameters are active per token. This is the row that makes a large model viable on a machine with plenty of RAM and no GPU. No evaluation was run to produce these numbers: they encode relative reputation within the qwen3 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.45
+    },
+    {
+      "id": "mixtral-8x7b-instruct-v0.1",
+      "display_name": "Mixtral-8x7B-Instruct-v0.1",
+      "hf_repo": "mistralai/Mixtral-8x7B-Instruct-v0.1",
+      "gguf_repos": [
+        "TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF",
+        "bartowski/Mixtral-8x7B-Instruct-v0.1-GGUF"
+      ],
+      "params_total": 46700000000,
+      "params_active": 12900000000,
+      "kind": "moe",
+      "context_native": 32768,
+      "license": "apache-2.0",
+      "released": "2023-12",
+      "family": "mixtral",
+      "tags": [
+        "xl",
+        "moe"
+      ],
+      "capability": {
+        "reasoning": 0.4,
+        "coding": 0.34,
+        "math": 0.32,
+        "knowledge": 0.55,
+        "writing": 0.55,
+        "instruction_following": 0.46,
+        "tool_use": 0.3,
+        "vision": 0.0,
+        "long_context": 0.35,
+        "speed_efficiency": 0.4
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. The oldest row in the catalog, kept because it is the reference mixture-of-experts and still widely deployed: knowledge and prose hold up, everything technical has been overtaken by much smaller 2025 rows. No evaluation was run to produce these numbers: they encode relative reputation within the mixtral family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.55
+    },
+    {
+      "id": "llama-3.3-70b-instruct",
+      "display_name": "Llama-3.3-70B-Instruct",
+      "hf_repo": "meta-llama/Llama-3.3-70B-Instruct",
+      "gguf_repos": [
+        "bartowski/Llama-3.3-70B-Instruct-GGUF",
+        "unsloth/Llama-3.3-70B-Instruct-GGUF"
+      ],
+      "params_total": 70600000000,
+      "params_active": 70600000000,
+      "kind": "dense",
+      "context_native": 131072,
+      "license": "llama3.3",
+      "released": "2024-12",
+      "family": "llama-3.3",
+      "tags": [
+        "xl"
+      ],
+      "capability": {
+        "reasoning": 0.72,
+        "coding": 0.62,
+        "math": 0.62,
+        "knowledge": 0.78,
+        "writing": 0.76,
+        "instruction_following": 0.74,
+        "tool_use": 0.66,
+        "vision": 0.0,
+        "long_context": 0.7,
+        "speed_efficiency": 0.18
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. The knowledge and prose ceiling among dense rows, and the clearest example of a model whose capability prior is irrelevant on hardware that cannot feed it: on a GPU-less laptop it is expected to be ranked out by models a tenth its size. No evaluation was run to produce these numbers: they encode relative reputation within the llama-3.3 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.55
+    },
+    {
+      "id": "qwen2.5-72b-instruct",
+      "display_name": "Qwen2.5-72B-Instruct",
+      "hf_repo": "Qwen/Qwen2.5-72B-Instruct",
+      "gguf_repos": [
+        "Qwen/Qwen2.5-72B-Instruct-GGUF",
+        "bartowski/Qwen2.5-72B-Instruct-GGUF"
+      ],
+      "params_total": 72700000000,
+      "params_active": 72700000000,
+      "kind": "dense",
+      "context_native": 32768,
+      "license": "qwen-license",
+      "released": "2024-09",
+      "family": "qwen2.5",
+      "tags": [
+        "xl"
+      ],
+      "capability": {
+        "reasoning": 0.74,
+        "coding": 0.66,
+        "math": 0.7,
+        "knowledge": 0.78,
+        "writing": 0.7,
+        "instruction_following": 0.72,
+        "tool_use": 0.62,
+        "vision": 0.0,
+        "long_context": 0.45,
+        "speed_efficiency": 0.17
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. Placed level with the other 70B row on knowledge, slightly ahead on maths and coding, and behind it on long context because its native window is 32K. No evaluation was run to produce these numbers: they encode relative reputation within the qwen2.5 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.5
+    },
+    {
+      "id": "gpt-oss-120b",
+      "display_name": "gpt-oss-120b",
+      "hf_repo": "openai/gpt-oss-120b",
+      "gguf_repos": [
+        "ggml-org/gpt-oss-120b-GGUF",
+        "unsloth/gpt-oss-120b-GGUF"
+      ],
+      "params_total": 116800000000,
+      "params_active": 5100000000,
+      "kind": "moe",
+      "context_native": 131072,
+      "license": "apache-2.0",
+      "released": "2025-08",
+      "family": "gpt-oss",
+      "tags": [
+        "xl",
+        "moe",
+        "agentic"
+      ],
+      "capability": {
+        "reasoning": 0.8,
+        "coding": 0.7,
+        "math": 0.8,
+        "knowledge": 0.66,
+        "writing": 0.58,
+        "instruction_following": 0.74,
+        "tool_use": 0.78,
+        "vision": 0.0,
+        "long_context": 0.62,
+        "speed_efficiency": 0.52
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. A ~117B mixture-of-experts activating roughly 5.1B parameters per token, which is why its speed_efficiency is set near a mid-size dense model despite needing ~60 GB of memory at 4 bits. Newest-row uncertainty applies, so confidence is low. No evaluation was run to produce these numbers: they encode relative reputation within the gpt-oss family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.35
+    },
+    {
+      "id": "qwen3-235b-a22b",
+      "display_name": "Qwen3-235B-A22B",
+      "hf_repo": "Qwen/Qwen3-235B-A22B",
+      "gguf_repos": [
+        "Qwen/Qwen3-235B-A22B-GGUF",
+        "unsloth/Qwen3-235B-A22B-GGUF"
+      ],
+      "params_total": 235000000000,
+      "params_active": 22000000000,
+      "kind": "moe",
+      "context_native": 32768,
+      "license": "apache-2.0",
+      "released": "2025-04",
+      "family": "qwen3",
+      "tags": [
+        "xl",
+        "moe"
+      ],
+      "capability": {
+        "reasoning": 0.86,
+        "coding": 0.8,
+        "math": 0.86,
+        "knowledge": 0.8,
+        "writing": 0.7,
+        "instruction_following": 0.78,
+        "tool_use": 0.78,
+        "vision": 0.0,
+        "long_context": 0.52,
+        "speed_efficiency": 0.22
+      },
+      "evidence": "COARSE HAND-SET PRIOR, not a benchmark result. The top capability row in the catalog and the one most likely to be un-runnable: 22B active parameters per token is cheap for its class but still ~13 GB of weight reads per token at 4 bits, so on anything but a very large machine the usability curve should rank it out. No evaluation was run to produce these numbers: they encode relative reputation within the qwen3 family and against similarly-sized peers, and they are placeholders for the aggregated-eval pipeline described in data/fleet/README.md.",
+      "confidence": 0.35
+    }
+  ]
+}

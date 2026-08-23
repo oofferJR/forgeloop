@@ -1,0 +1,75 @@
+{
+  "cpu": {
+    "vendor": "GenuineIntel",
+    "model": "Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz",
+    "arch": "x86_64",
+    "physical_cores": 6,
+    "logical_cores": 12,
+    "base_mhz": 2600.0,
+    "max_mhz": 4500.0,
+    "l2_bytes": 1572864,
+    "l3_bytes": 12582912,
+    "flags": [
+      "avx",
+      "avx2",
+      "bmi1",
+      "bmi2",
+      "f16c",
+      "fma",
+      "sse",
+      "sse2",
+      "sse3",
+      "sse4_1",
+      "sse4_2",
+      "ssse3"
+    ],
+    "numa_nodes": 1
+  },
+  "memory": {
+    "total_bytes": 17179869184,
+    "available_bytes": 9663676416,
+    "kind": "ddr4",
+    "speed_mhz": 2666,
+    "channels": 2,
+    "measured_read_gbps": null,
+    "measured_copy_gbps": null,
+    "latency_ns": null,
+    "notes": ""
+  },
+  "gpus": [
+    {
+      "index": 0,
+      "vendor": "NVIDIA",
+      "name": "NVIDIA GeForce RTX 2080 Super with Max-Q Design",
+      "backend": "cuda",
+      "vram_total_bytes": 8589934592,
+      "vram_available_bytes": 7650410496,
+      "bandwidth_gbps": 448.0,
+      "compute_capability": "7.5",
+      "driver_version": "551.86",
+      "pcie_gen": 3,
+      "pcie_width": 16,
+      "unified_memory": false,
+      "notes": ""
+    }
+  ],
+  "storage": [
+    {
+      "path": "C:/Users/dev/.forgeloop/fleet",
+      "kind": "nvme",
+      "filesystem": "NTFS",
+      "free_bytes": 225485783040,
+      "total_bytes": 1099511627776,
+      "measured_seq_read_gbps": null,
+      "measured_rand_read_gbps": null
+    }
+  ],
+  "interconnect": {
+    "h2d_gbps": null,
+    "d2h_gbps": null,
+    "p2p_gbps": null
+  },
+  "os_name": "Windows",
+  "os_version": "10",
+  "detected_at": "2026-08-21T09:14:00Z"
+}

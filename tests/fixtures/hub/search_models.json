@@ -1,0 +1,62 @@
+[
+  {
+    "_id": "000000000000000000000010",
+    "id": "some-random-user/qwen3-8b-gguf-my-special-mix",
+    "modelId": "some-random-user/qwen3-8b-gguf-my-special-mix",
+    "author": "some-random-user",
+    "downloads": 9120004,
+    "likes": 41,
+    "gated": false,
+    "pipeline_tag": "text-generation",
+    "tags": ["gguf", "text-generation"],
+    "createdAt": "2026-01-09T04:15:00.000Z"
+  },
+  {
+    "_id": "000000000000000000000011",
+    "id": "bartowski/Qwen_Qwen3-8B-GGUF",
+    "modelId": "bartowski/Qwen_Qwen3-8B-GGUF",
+    "author": "bartowski",
+    "downloads": 481203,
+    "likes": 131,
+    "gated": false,
+    "pipeline_tag": "text-generation",
+    "tags": ["gguf", "imatrix", "text-generation", "base_model:Qwen/Qwen3-8B"],
+    "createdAt": "2026-02-02T11:00:00.000Z"
+  },
+  {
+    "_id": "000000000000000000000012",
+    "id": "Qwen/Qwen3-8B-GGUF",
+    "modelId": "Qwen/Qwen3-8B-GGUF",
+    "author": "Qwen",
+    "downloads": 120553,
+    "likes": 211,
+    "gated": false,
+    "pipeline_tag": "text-generation",
+    "tags": ["gguf", "text-generation", "qwen3"],
+    "createdAt": "2026-01-30T08:00:00.000Z"
+  },
+  {
+    "_id": "000000000000000000000013",
+    "id": "unsloth/Qwen3-8B-GGUF",
+    "modelId": "unsloth/Qwen3-8B-GGUF",
+    "author": "unsloth",
+    "downloads": 352901,
+    "likes": 96,
+    "gated": false,
+    "pipeline_tag": "text-generation",
+    "tags": ["gguf", "text-generation", "unsloth"],
+    "createdAt": "2026-01-31T19:30:00.000Z"
+  },
+  {
+    "_id": "000000000000000000000014",
+    "id": "walled-garden-labs/Qwen3-8B-GGUF-licensed",
+    "modelId": "walled-garden-labs/Qwen3-8B-GGUF-licensed",
+    "author": "walled-garden-labs",
+    "downloads": 5210,
+    "likes": 7,
+    "gated": "manual",
+    "pipeline_tag": "text-generation",
+    "tags": ["gguf", "text-generation"],
+    "createdAt": "2026-02-14T00:00:00.000Z"
+  }
+]
