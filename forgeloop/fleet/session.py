@@ -768,20 +768,31 @@ def _tune_in_place(
     report = autotune_mod.TuningReport()
 
     # The path the first launch actually used. The autotuner derives its candidates from `the_plan`,
-    # whose `chosen.config.model_path` is still the bare Hugging Face FILENAME — `ensure_local` runs
+    # whose `chosen.config.model_path` is still the bare Hugging Face FILENAME — `ensure_model` runs
     # on the way into the first launch and its result never travels back into the plan. So every
     # tuning candidate arrived carrying "Qwen3-4B-Q4_K_M.gguf" and llama-server answered "model file
     # does not exist", on a machine where the file was sitting in the fleet's own cache. Observed on
     # this box: `fleet optimize` failed both attempts while `fleet cache --list` listed the model.
     # Re-pointing here rather than rewriting the plan keeps ONE owner of "where does this model
-    # live" (ensure_local) and makes the tuner correct by construction: it varies gpu_layers,
+    # live" (ensure_model) and makes the tuner correct by construction: it varies gpu_layers,
     # threads and batch, never the model file, so the resolved path is invariant across candidates.
     resolved_path = str(session.config.model_path or "")
 
-    def factory(config: InferenceConfig) -> RuntimeHandle:
+    def repoint(config: InferenceConfig) -> InferenceConfig:
+        """The plan's bare filename -> the file that is really on this disk. Pure, idempotent.
+
+        Handed to the autotuner as its `resolve_config` so the rewrite happens ONCE, before the
+        configuration is evaluated, logged and — the part that used to be broken — persisted. The
+        first version of this fix rewrote the path inside the launch factory only, which started the
+        right file but recorded the wrong one: the winner written to the ConfigStore carried a bare
+        filename, so `fleet bench` could find the saved entry and then fail to launch it with "model
+        file does not exist"."""
         if resolved_path and str(config.model_path or "") != resolved_path:
-            config = replace(config, model_path=resolved_path)
-        handle, _, log = _launch_with_recovery(launch, config, the_plan,
+            return replace(config, model_path=resolved_path)
+        return config
+
+    def factory(config: InferenceConfig) -> RuntimeHandle:
+        handle, _, log = _launch_with_recovery(launch, repoint(config), the_plan,
                                                max_attempts=max_launch_attempts)
         session.recovery_log.extend(log)
         return handle
@@ -794,17 +805,15 @@ def _tune_in_place(
 
     winner, results = autotune_mod.autotune(
         factory, the_plan, budget_s=budget_s, benchmarker=benchmarker, store=store,
-        stopper=stopper, clock=clock, report=report,
+        stopper=stopper, resolve_config=repoint, clock=clock, report=report,
     )
     session.benchmarks.extend(results)
     session.tuning = report
 
-    # The winner comes back from the autotuner, which built it from `the_plan` — so it carries the
-    # plan's bare filename for the same reason every candidate did. Re-point it here too: the
-    # factory above is not on this path, and a tuned winner that cannot be relaunched would undo
-    # the whole measurement at the last step.
-    if resolved_path and str(winner.model_path or "") != resolved_path:
-        winner = replace(winner, model_path=resolved_path)
+    # Belt and braces on the last step: `autotune` resolves every config it evaluates, but its
+    # fallback winner when nothing could be measured is the plan's own configuration, and a tuned
+    # winner that cannot be relaunched would undo the whole measurement at the last step.
+    winner = repoint(winner)
 
     handle, attempts, log = _launch_with_recovery(launch, winner, the_plan,
                                                   max_attempts=max_launch_attempts)

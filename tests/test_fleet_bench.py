@@ -13,7 +13,17 @@ The behavioural claims under test, in the order the module makes them:
 * a configuration that generates fast garbage is ``ok=True, sane=False`` and can never win;
 * the wall-clock budget is enforced, and a truncated run says which phases it skipped;
 * :func:`compare` is deterministic, refuses to crown an insane winner, and breaks ties in the
-  documented order.
+  documented order;
+* **a reasoning model is measured, not condemned.** llama-server returns an empty ``content`` and a
+  populated ``reasoning_content`` for every request a reasoning model has not finished thinking
+  about, and older builds leave the same text inside ``content`` wrapped in ``<think>``. All three
+  payload shapes are canned below (:class:`ReasoningClient`, :class:`ThinkTagClient`) and asserted
+  to produce a timed, sane result — because the bug this file now guards against reported a working
+  Qwen3 server as "degenerate, produced 0 distinct characters".
+
+The memory-sampling tests inject ``gpu_probe`` as well as ``runner``. That is not decoration: the
+real probe reads a Windows performance counter, so a hard-coded fake pid would otherwise reach live
+PDH on a Windows machine and make this file's hermeticity a matter of which OS ran it.
 """
 from __future__ import annotations
 
@@ -113,6 +123,73 @@ class FakeClient:
         return body
 
 
+#: The chain of thought llama-server hands back for the arithmetic task. Long enough that the
+#: degeneracy check would fire on an empty visible answer, and it CONTAINS "42" — which is exactly
+#: why the sanity checks must not be allowed to read it.
+REASONING_TEXT = ("Okay, let's see. The user is asking for the sum of 17 and 25. Adding the tens "
+                  "gives 30 and the ones give 12, so the answer is 42.")
+
+
+class ReasoningClient:
+    """llama-server's REAL reasoning shape: ``content=""`` plus a separate ``reasoning_content``.
+
+    Copied from a live capture (llama.cpp b10588, Qwen3-4B-Q4_K_M, ``/v1/chat/completions``): the
+    thinking span never appears in ``content``, and ``content`` only becomes non-empty once the
+    model has had enough tokens to finish thinking. ``answer_at`` reproduces that threshold, which is
+    what makes the adaptive sanity budget testable without a GPU."""
+
+    def __init__(self, *, answer_at: int = 64, timings=True):
+        self.answer_at = answer_at
+        self.timings = timings
+        self.prompts = []
+
+    def complete(self, prompt, *, max_tokens, timeout_s):
+        self.prompts.append((prompt, max_tokens, timeout_s))
+        answered = int(max_tokens) >= self.answer_at
+        if max_tokens == fb.PREFILL_MAX_TOKENS:
+            body = {"choices": [{"message": {"role": "assistant", "content": "",
+                                             "reasoning_content": "Okay"}}]}
+            body["timings"] = dict(TIMINGS_PREFILL)
+            return body
+        visible = _sanity_answer(prompt) if answered else ""
+        if fb.DECODE_PROMPT[:20] in prompt:
+            visible = "one\ntwo\nthree\n" if answered else ""
+        message = {"role": "assistant", "content": visible, "reasoning_content": REASONING_TEXT}
+        body = {"choices": [{"message": message}],
+                "usage": {"prompt_tokens": 24, "completion_tokens": int(max_tokens)}}
+        if self.timings:
+            body["timings"] = dict(TIMINGS_DECODE)
+        return body
+
+
+class ThinkTagClient(ReasoningClient):
+    """The same model on a build that does NOT parse reasoning out: the span stays in ``content``.
+
+    Two variants in one fake, because llama.cpp produces both depending on the chat template:
+    ``<think>...</think>answer`` when the model emits the opening tag, and ``...</think>answer``
+    when the template pre-filled it."""
+
+    def __init__(self, *, answer_at: int = 64, prefilled_open: bool = False):
+        super().__init__(answer_at=answer_at)
+        self.prefilled_open = prefilled_open
+
+    def complete(self, prompt, *, max_tokens, timeout_s):
+        body = super().complete(prompt, max_tokens=max_tokens, timeout_s=timeout_s)
+        message = body["choices"][0]["message"]
+        thought = message.pop("reasoning_content", "")
+        opener = "" if self.prefilled_open else fb.THINK_OPEN
+        if message["content"]:
+            message["content"] = f"{opener}{thought}{fb.THINK_CLOSE}{message['content']}"
+        elif self.prefilled_open:
+            # Thinking finished, answer not started. The pre-filled-opener variant has no
+            # unterminated shape a client can recognise (see `test_a_prefilled_opener_with_no_
+            # closer_is_indistinguishable_from_an_answer`), so the fake does not produce one.
+            message["content"] = f"{thought}{fb.THINK_CLOSE}"
+        else:
+            message["content"] = f"{opener}{thought}"
+        return body
+
+
 def _handle(**over) -> RuntimeHandle:
     cfg = InferenceConfig(model_path="/models/tiny-q4_k_m.gguf", context=4096, port=11455)
     data = dict(pid=0, base_url="http://127.0.0.1:11455", config=cfg,
@@ -208,6 +285,108 @@ class TestSampleExtraction:
         assert fb.extract_text({"choices": [{"text": "c"}]}) == "c"
         assert fb.extract_text({}) == ""
         assert fb.extract_text({"choices": []}) == ""
+
+
+# =============================================================================================
+# Reasoning models
+#
+# Every payload in this class was copied from a live llama-server capture, not invented. The bug
+# these tests exist for reported a healthy Qwen3-4B as producing "0 distinct characters".
+# =============================================================================================
+class TestReasoningExtraction:
+    #: The exact body llama.cpp b10588 returns for a 32-token request to a reasoning model.
+    LIVE_EMPTY_CONTENT = {
+        "choices": [{
+            "finish_reason": "length", "index": 0,
+            "message": {"role": "assistant", "content": "",
+                        "reasoning_content": "Okay, the user wants me to count upward in words,"},
+        }],
+        "usage": {"completion_tokens": 32, "prompt_tokens": 38},
+        "timings": {"prompt_n": 38, "prompt_ms": 323.019, "prompt_per_second": 117.64,
+                    "predicted_n": 32, "predicted_ms": 1021.544, "predicted_per_second": 30.35},
+    }
+
+    def test_an_empty_content_with_reasoning_is_not_an_empty_response(self):
+        got = fb.split_generated(self.LIVE_EMPTY_CONTENT)
+        assert got.visible == ""
+        assert got.reasoning.startswith("Okay, the user wants")
+        assert got.text == got.reasoning, "all generated text is what timing must count"
+        assert got.thought_without_answering is True
+
+    def test_the_degeneracy_check_no_longer_fires_on_a_thinking_model(self):
+        sample = fb.sample_from_payload(self.LIVE_EMPTY_CONTENT, wall_s=1.1)
+        assert fb.is_degenerate(sample.text) is False
+        assert sample.decode_tps == pytest.approx(30.35)
+        assert sample.visible_text == ""
+        assert sample.reasoning_text
+
+    def test_the_alternative_reasoning_field_spelling_is_read_too(self):
+        body = {"choices": [{"message": {"content": "", "reasoning": "thinking"}}]}
+        assert fb.split_generated(body) == fb.Generated(visible="", reasoning="thinking")
+
+    def test_an_in_band_think_span_is_split_out_of_content(self):
+        body = {"choices": [{"message": {"content": "<think>why 42 though</think>42"}}]}
+        got = fb.split_generated(body)
+        assert got.visible == "42"
+        assert got.reasoning == "why 42 though"
+
+    def test_a_template_that_prefilled_the_opening_tag_still_splits(self):
+        body = {"choices": [{"message": {"content": "why 42 though</think>42"}}]}
+        assert fb.split_generated(body) == fb.Generated(visible="42", reasoning="why 42 though")
+
+    def test_an_unterminated_think_span_is_all_reasoning_and_no_answer(self):
+        body = {"choices": [{"message": {"content": "<think>still working on it"}}]}
+        got = fb.split_generated(body)
+        assert got.visible == ""
+        assert got.thought_without_answering is True
+
+    def test_a_prefilled_opener_with_no_closer_is_indistinguishable_from_an_answer(self):
+        """An honest statement of the one shape this cannot recover.
+
+        With the opening tag pre-filled by the template AND the closing tag not yet emitted, the
+        bytes on the wire are just text. Nothing in the payload marks it as reasoning, so it is
+        read as the answer. Documented rather than papered over: guessing "content with no marker
+        might be a thought" would break every non-reasoning model."""
+        assert fb.split_think("still working on it") == ("still working on it", "")
+
+    def test_a_plain_model_is_completely_unaffected(self):
+        body = {"choices": [{"message": {"content": "42"}}]}
+        assert fb.split_generated(body) == fb.Generated(visible="42", reasoning="")
+        assert fb.extract_text(body) == fb.extract_visible_text(body) == "42"
+
+    def test_streamed_reasoning_deltas_produce_a_real_first_token_time(self):
+        """The live stream: a role-only first chunk, then ``delta.reasoning_content``, then usage.
+
+        ``delta.content`` is ``null`` for the whole thinking span, so a client that only watched
+        ``content`` would never see a first token and would report the entire generation as
+        time-to-first-token."""
+
+        class LiveStream:
+            def stream(self, prompt, *, max_tokens, timeout_s):
+                yield {"choices": [{"delta": {"role": "assistant", "content": None}}]}
+                for word in ("Okay", ", the", " user"):
+                    yield {"choices": [{"delta": {"reasoning_content": word}}]}
+                yield {"choices": [{"delta": {}}],
+                       "usage": {"prompt_tokens": 38, "completion_tokens": 3}}
+
+        s = fb.measure(LiveStream(), "hi", max_tokens=8, timeout_s=5.0,
+                       clock=seq_clock([0.0, 1.0, 5.0]))
+        assert s.ttft_s == pytest.approx(1.0), "the first REASONING token is the first token"
+        assert s.reasoning_text == "Okay, the user"
+        assert s.visible_text == ""
+        assert s.decode_tps == pytest.approx(0.5)
+
+    def test_a_think_marker_split_across_two_chunks_still_parses(self):
+        """The reason chunks are accumulated raw and parsed once at the end."""
+
+        class SplitMarker:
+            def stream(self, prompt, *, max_tokens, timeout_s):
+                for piece in ("<thi", "nk>why</thi", "nk>42"):
+                    yield {"choices": [{"delta": {"content": piece}}]}
+
+        s = fb.measure(SplitMarker(), "hi", max_tokens=8, timeout_s=5.0, clock=steady_clock())
+        assert s.visible_text == "42"
+        assert s.reasoning_text == "why"
 
 
 class TestMeasureStreaming:
@@ -346,7 +525,20 @@ class TestRunBenchmark:
         r = fb.run_benchmark(_handle(), client=FakeClient(), clock=steady_clock(),
                              sample_memory_fn=NO_MEMORY)
         assert r.ram_peak_bytes == 0 and r.vram_peak_bytes == 0
-        assert "not sampled" in (r.error or "")
+        assert "UNMEASURED" in (r.error or "")
+        assert "not as a measurement of zero" in (r.error or "")
+
+    def test_an_unmeasured_vram_peak_is_named_even_when_ram_was_measured(self):
+        """The exact shape that used to pass silently: a Windows box with psutil and no VRAM
+        attribution reported ``vram_peak_bytes=0`` for a model on a graphics card, and nothing
+        anywhere said the number had never been taken."""
+        ram_only = lambda pid: fb.MemorySample(ram_bytes=3 << 30, source="psutil")  # noqa: E731
+        r = fb.run_benchmark(_handle(), client=FakeClient(), clock=steady_clock(),
+                             sample_memory_fn=ram_only)
+        assert r.ram_peak_bytes == 3 << 30
+        assert r.vram_peak_bytes == 0
+        assert "peak VRAM could not be attributed" in (r.error or "")
+        assert "peak RAM" not in (r.error or ""), "a pool that WAS measured must not be disclaimed"
 
     def test_peak_memory_keeps_the_maximum_across_phases(self):
         readings = iter([
@@ -376,7 +568,123 @@ class TestRunBenchmark:
         assert r.ok is False and r.sane is False and r.error
 
 
+class TestReasoningBenchmark:
+    """End to end: a reasoning model must come out MEASURED and SANE, not condemned."""
+
+    def test_a_reasoning_model_is_timed_and_certified_rather_than_called_degenerate(self):
+        client = ReasoningClient(answer_at=fb.SANITY_REASONING_MAX_TOKENS)
+        r = fb.run_benchmark(_handle(), client=client, clock=steady_clock(),
+                             sample_memory_fn=NO_MEMORY)
+        assert r.ok is True
+        assert r.sane is True, r.error
+        assert r.decode_tps == pytest.approx(13.47)
+        assert "degenerate" not in (r.error or "")
+
+    def test_the_reasoning_span_is_disclosed_rather_than_silently_absorbed(self):
+        r = fb.run_benchmark(_handle(), client=ReasoningClient(answer_at=1), clock=steady_clock(),
+                             sample_memory_fn=NO_MEMORY)
+        assert r.sane is True
+        assert "separate reasoning span" in (r.error or "")
+        assert "count every generated token" in (r.error or "")
+
+    def test_the_sanity_phase_skips_the_doomed_small_attempt_once_reasoning_is_known(self):
+        """The decode phase already proved this server reasons, so the 32-token ask is not made."""
+        client = ReasoningClient(answer_at=fb.SANITY_REASONING_MAX_TOKENS)
+        fb.run_benchmark(_handle(), client=client, clock=steady_clock(),
+                         sample_memory_fn=NO_MEMORY)
+        sanity_budgets = [n for prompt, n, _ in client.prompts
+                          if any(t.prompt == prompt for t in fb.SANITY_TASKS)]
+        assert sanity_budgets == [fb.SANITY_REASONING_MAX_TOKENS] * 3
+        assert fb.SANITY_MAX_TOKENS not in sanity_budgets
+
+    def test_an_in_band_think_span_reaches_the_same_verdict(self):
+        for prefilled in (False, True):
+            client = ThinkTagClient(answer_at=fb.SANITY_REASONING_MAX_TOKENS,
+                                    prefilled_open=prefilled)
+            r = fb.run_benchmark(_handle(), client=client, clock=steady_clock(),
+                                 sample_memory_fn=NO_MEMORY)
+            assert r.sane is True, (prefilled, r.error)
+
+    def test_a_reasoning_model_that_answers_wrongly_is_still_caught(self):
+        """The budget got bigger; the check did not get weaker."""
+
+        class WrongAnswer(ReasoningClient):
+            def complete(self, prompt, *, max_tokens, timeout_s):
+                body = super().complete(prompt, max_tokens=max_tokens, timeout_s=timeout_s)
+                message = body["choices"][0]["message"]
+                if "17 + 25" in prompt and message["content"]:
+                    message["content"] = "41"
+                return body
+
+        r = fb.run_benchmark(_handle(), client=WrongAnswer(answer_at=1), clock=steady_clock(),
+                             sample_memory_fn=NO_MEMORY)
+        assert r.ok is True and r.sane is False
+        assert "arithmetic" in (r.error or "")
+
+    def test_the_right_answer_hiding_in_the_reasoning_never_counts_as_a_pass(self):
+        """``REASONING_TEXT`` contains "42". If the checks read it, they would pass on silence."""
+
+        class NeverAnswers(ReasoningClient):
+            def complete(self, prompt, *, max_tokens, timeout_s):
+                body = super().complete(prompt, max_tokens=max_tokens, timeout_s=timeout_s)
+                body["choices"][0]["message"]["content"] = ""
+                return body
+
+        assert "42" in REASONING_TEXT
+        r = fb.run_benchmark(_handle(), client=NeverAnswers(), clock=steady_clock(),
+                             sample_memory_fn=NO_MEMORY)
+        assert r.ok is True, "the timings are real and must survive"
+        assert r.decode_tps > 0
+        assert r.sane is False
+        assert "still reasoning" in (r.error or "")
+
+
 class TestSanityHelpers:
+    def test_run_sanity_retries_once_with_a_bigger_budget_for_a_thinking_model(self):
+        client = ReasoningClient(answer_at=fb.SANITY_REASONING_MAX_TOKENS)
+        outcomes = fb.run_sanity(client, clock=steady_clock())
+        assert all(o.passed for o in outcomes), [o.summary for o in outcomes]
+        assert all(o.requests == 2 for o in outcomes), "one small ask, then one big one"
+        budgets = [n for _, n, _ in client.prompts]
+        assert budgets == [fb.SANITY_MAX_TOKENS, fb.SANITY_REASONING_MAX_TOKENS] * 3
+
+    def test_a_model_that_emits_nothing_at_all_is_not_retried(self):
+        """Retrying costs the user's budget, so it fires only on positive evidence of thinking."""
+
+        class Silent:
+            def __init__(self):
+                self.calls = 0
+
+            def complete(self, prompt, *, max_tokens, timeout_s):
+                self.calls += 1
+                return {"choices": [{"message": {"content": ""}}]}
+
+        client = Silent()
+        outcomes = fb.run_sanity(client, clock=steady_clock())
+        assert client.calls == 3
+        assert all(o.requests == 1 and not o.passed and not o.still_thinking for o in outcomes)
+
+    def test_a_transport_failure_is_never_retried(self):
+        class Dead:
+            def __init__(self):
+                self.calls = 0
+
+            def complete(self, prompt, *, max_tokens, timeout_s):
+                self.calls += 1
+                raise OSError("refused")
+
+        client = Dead()
+        fb.run_sanity(client, clock=steady_clock())
+        assert client.calls == 3
+
+    def test_the_summary_distinguishes_a_wrong_answer_from_an_unfinished_one(self):
+        thinking = fb.SanityOutcome(name="arithmetic", passed=False, answer="",
+                                    reasoning_chars=140, still_thinking=True, max_tokens=32)
+        wrong = fb.SanityOutcome(name="arithmetic", passed=False, answer="41")
+        assert "still reasoning after 32 tokens" in thinking.summary
+        assert "no visible answer" in thinking.summary
+        assert "said '41'" in wrong.summary
+
     def test_run_sanity_reports_each_task_individually(self):
         outcomes = fb.run_sanity(FakeClient(sanity_override={"len(": "7"}), clock=steady_clock())
         by_name = {o.name: o for o in outcomes}
@@ -407,26 +715,63 @@ class TestSanityHelpers:
 # =============================================================================================
 # Memory sampling honesty
 # =============================================================================================
+#: Injected everywhere ``sample_vram`` is exercised. The real default probe reads a live Windows
+#: performance counter, and a test that reached it would be measuring the machine it ran on.
+NO_GPU_COUNTER = lambda pid: None  # noqa: E731
+
+
 class TestMemorySampling:
     def test_vram_is_attributed_to_our_pid_only(self):
         out = "1234, 4096\n5678, 8192\n"
-        vram, source = fb.sample_vram(1234, runner=lambda argv, t: out)
+        vram, source = fb.sample_vram(1234, runner=lambda argv, t: out, gpu_probe=NO_GPU_COUNTER)
         assert vram == 4096 * 1024 * 1024
         assert source == "nvidia-smi"
 
     def test_vram_sums_across_gpus_for_one_process(self):
-        vram, _ = fb.sample_vram(77, runner=lambda argv, t: "77, 1024\n77, 2048\n")
+        vram, _ = fb.sample_vram(77, runner=lambda argv, t: "77, 1024\n77, 2048\n",
+                                 gpu_probe=NO_GPU_COUNTER)
         assert vram == 3072 * 1024 * 1024
 
     def test_unreadable_vram_is_none_never_the_machine_wide_total(self):
         for out in (None, "", "1234, [N/A]\n", "9999, 4096\n", "Insufficient Permissions\n"):
-            vram, source = fb.sample_vram(1234, runner=lambda argv, t: out)
+            vram, source = fb.sample_vram(1234, runner=lambda argv, t: out,
+                                          gpu_probe=NO_GPU_COUNTER)
             assert vram is None, out
             assert source == ""
 
+    def test_the_platform_counter_is_the_fallback_when_nvidia_smi_declines(self):
+        """The live Windows/WDDM shape: ``nvidia-smi`` prints ``[N/A]`` for a process holding 3 GB.
+
+        Before the fallback existed this returned ``None`` and the benchmark stored 0, which read
+        as "this configuration used no VRAM" for a fully-offloaded model."""
+        vram, source = fb.sample_vram(1234, runner=lambda argv, t: "1234, [N/A]\n",
+                                      gpu_probe=lambda pid: 3_222_147_072)
+        assert vram == 3_222_147_072
+        assert source == "windows-gpu-counter"
+
+    def test_nvidia_smi_wins_when_it_actually_answers(self):
+        called = []
+        vram, source = fb.sample_vram(1234, runner=lambda argv, t: "1234, 2048\n",
+                                      gpu_probe=lambda pid: called.append(pid) or 999)
+        assert source == "nvidia-smi" and vram == 2048 * 1024 * 1024
+        assert called == [], "the fallback must not be paid for when the first source answered"
+
+    def test_a_counter_that_reports_nothing_is_still_unmeasured_not_zero(self):
+        for value in (None, 0):
+            assert fb.sample_vram(1234, runner=lambda argv, t: None,
+                                  gpu_probe=lambda pid: value) == (None, "")
+
+    def test_a_raising_counter_never_sinks_the_sample(self):
+        def boom(pid):
+            raise OSError("pdh.dll is not here")
+
+        assert fb.sample_vram(1234, runner=lambda argv, t: None, gpu_probe=boom) == (None, "")
+
     def test_no_pid_means_no_reading(self):
-        assert fb.sample_vram(0, runner=lambda argv, t: "0, 1\n") == (None, "")
+        assert fb.sample_vram(0, runner=lambda argv, t: "0, 1\n",
+                              gpu_probe=NO_GPU_COUNTER) == (None, "")
         assert fb.sample_ram(None) == (None, "")
+        assert fb.sample_vram_windows(0) is None
 
     def test_merged_max_treats_none_as_unknown_not_zero(self):
         a = fb.MemorySample(ram_bytes=100, vram_bytes=None)

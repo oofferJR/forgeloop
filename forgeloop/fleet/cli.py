@@ -355,6 +355,12 @@ class Deps:
     adapter: Optional[Callable[[str], Any]] = None
     #: ``run_benchmark(handle, **kwargs) -> BenchmarkResult``
     benchmark: Optional[Callable[..., BenchmarkResult]] = None
+    #: ``ensure_model(config, plan, **kwargs) -> InferenceConfig`` — the config with its
+    #: ``model_path`` pointing at a file that exists here. Defaults to
+    #: :func:`forgeloop.fleet.session.ensure_model`, the one owner of "where does this model live".
+    #: ``serve`` and ``optimize`` get this for free by going through ``session.start``; ``bench``
+    #: launches an adapter directly from a cached configuration and so has to ask for it.
+    locate_model: Optional[Callable[..., InferenceConfig]] = None
     #: ``() -> ConfigStore``
     config_store: Optional[Callable[[], Any]] = None
     #: ``() -> BenchStore``
@@ -456,6 +462,20 @@ class Deps:
 
             fn = bench_mod.run_benchmark
         return fn(handle, **kwargs)
+
+    def locate(self, config: InferenceConfig, the_plan: Any, **kwargs: Any) -> InferenceConfig:
+        """``config`` with its model file resolved to a real path on this machine.
+
+        Raises :class:`~forgeloop.fleet.types.FleetError` when the file is not here, which is the
+        right outcome for the one caller: ``bench`` promises the user it will download nothing, so
+        "the weights are gone" must be a refusal with a next step and not a launch that dies thirty
+        seconds later inside llama-server."""
+        fn = self.locate_model
+        if fn is None:
+            from forgeloop.fleet import session as session_mod
+
+            fn = session_mod.ensure_model
+        return fn(config, the_plan, **kwargs)
 
     def configs(self) -> Any:
         fn = self.config_store
@@ -2174,9 +2194,26 @@ def _cmd_optimize(args: argparse.Namespace, out: Out, deps: Deps) -> int:
     measured configuration instead of an estimated one. Persistence is
     :class:`~forgeloop.fleet.autotune.TuningStores`' job, not this module's.
 
+    **Three things this view must never conflate**, all of which it used to:
+
+    * A configuration that was TIMED but failed its sanity check versus one that never ran. Both
+      leave ``improvement`` at ``None``; only the second justifies "ForgeLoop could not time the
+      starting point". :attr:`~forgeloop.fleet.autotune.TuningReport.improvement_reason` says which.
+    * A measured decode rate versus a predicted one. The rate printed here comes from a stopwatch,
+      and when the only rates available belong to results that failed the sanity check it is
+      printed WITH that caveat rather than withheld — the measurement is real even when the verdict
+      on the output is not.
+    * "Saved" versus "nothing was written". The old text claimed a save unconditionally, so a run in
+      which every candidate failed its sanity check told the user their settings were stored and the
+      very next ``fleet bench`` told them nothing had ever been measured. Now the claim is read back
+      off :attr:`~forgeloop.fleet.autotune.TuningReport.saved_entry`, which is the store's own
+      receipt.
+
     JSON keys: ``command``, ``ok``, ``reference``, ``budget_s``, ``winner``, ``improvement``,
-    ``stopped_because``, ``elapsed_s``, ``trials`` (config key, source, round, decode rate, sane),
-    ``measured`` (the winning benchmark, or ``null``).
+    ``improvement_reason``, ``stopped_because``, ``elapsed_s``, ``trials`` (config key, source,
+    round, decode rate, ok, sane, verdict), ``measured`` (the winning benchmark, or ``null``),
+    ``timed`` (the best benchmark that ran, sane or not), ``saved`` (bool) and ``saved_key`` /
+    ``not_saved_because``.
 
     It launches, so it asks first unless ``--yes``. Like ``serve``, a missing local server is an
     OFFER to install one rather than a dead end."""
@@ -2236,6 +2273,7 @@ def _cmd_optimize(args: argparse.Namespace, out: Out, deps: Deps) -> int:
     try:
         report = getattr(session, "tuning", None)
         measured = session.measured
+        timed = _best_timed(report)
         if out.json_mode:
             out.json_obj({
                 "command": "optimize",
@@ -2244,14 +2282,21 @@ def _cmd_optimize(args: argparse.Namespace, out: Out, deps: Deps) -> int:
                 "budget_s": budget,
                 "winner": session.config.to_dict(),
                 "improvement": (report.improvement if report is not None else None),
+                "improvement_reason": (report.improvement_reason if report is not None else ""),
                 "stopped_because": (report.stopped_because if report is not None else ""),
                 "elapsed_s": (report.elapsed_s if report is not None else 0.0),
                 "trials": [
                     {"config_key": t.config.key(), "source": t.source, "round": t.round,
-                     "decode_tps": t.result.decode_tps, "ok": t.result.ok, "sane": t.result.sane}
+                     "decode_tps": t.result.decode_tps, "ok": t.result.ok, "sane": t.result.sane,
+                     "verdict": t.verdict}
                     for t in (report.trials if report is not None else [])
                 ],
                 "measured": dc_to_dict(measured) if measured is not None else None,
+                "timed": dc_to_dict(timed) if timed is not None else None,
+                "saved": bool(report is not None and report.saved_entry is not None),
+                "saved_key": (report.saved_entry.key
+                              if report is not None and report.saved_entry is not None else None),
+                "not_saved_because": (report.not_saved_because if report is not None else ""),
             })
         elif out.advanced:
             from forgeloop.fleet.autotune import format_report
@@ -2263,16 +2308,63 @@ def _cmd_optimize(args: argparse.Namespace, out: Out, deps: Deps) -> int:
             if measured is not None:
                 out.line(f"  Measured speed   {_speed_phrase(measured.decode_tps)} "
                          f"(measured, not estimated)")
+            elif timed is not None:
+                # The stopwatch DID run. Saying "not measurable" here — which is what this used to
+                # do — throws away a real number and misdescribes what went wrong.
+                out.line(f"  Measured speed   {_speed_phrase(timed.decode_tps)} (measured, but "
+                         f"ForgeLoop is not keeping this setting — see below)")
             gain = report.improvement if report is not None else None
             if gain is not None:
                 out.line(f"  Improvement      {pct(gain)} faster than ForgeLoop's first guess")
             elif report is not None:
-                out.line("  Improvement      not measurable — ForgeLoop could not time the "
-                         "starting point")
-            out.line("  Saved            the next start of this model uses these settings")
+                out.line(f"  Improvement      not comparable — {report.improvement_reason}")
+            if report is not None and report.saved_entry is not None:
+                out.line("  Saved            the next start of this model uses these settings")
+            elif report is not None and report.not_saved_because:
+                out.line(f"  Not saved        {report.not_saved_because}")
+                out.line("                   the next start of this model uses ForgeLoop's "
+                         "estimate, as before")
+            _sanity_advice(out, report)
     finally:
         session.stop()
     return EXIT_OK
+
+
+def _best_timed(report: Any) -> Optional[BenchmarkResult]:
+    """The fastest trial whose STOPWATCH ran, sanity verdict aside, or ``None``.
+
+    Separate from :attr:`forgeloop.fleet.session.Session.measured` (which requires ``sane``) so the
+    view can print "we timed this at 26 tokens a second and are not keeping it" instead of implying
+    nothing was timed. Deliberately not used to choose or store anything — it exists only so the
+    report can be truthful about what happened."""
+    trials = list(getattr(report, "trials", None) or ())
+    ran = [t.result for t in trials if getattr(t, "timed", False)]
+    if not ran:
+        return None
+    return max(ran, key=lambda r: float(r.decode_tps))
+
+
+def _sanity_advice(out: Out, report: Any) -> None:
+    """Explain a run in which everything was timed and nothing was trusted.
+
+    This is the shape a user hits when a configuration is fast and its output is broken — and it is
+    also the shape a harness bug produces, so the text names the evidence (the benchmark's own
+    ``error``) rather than asserting a diagnosis the CLI cannot support."""
+    if report is None or report.saved_entry is not None:
+        return
+    _, insane, _ = report.counts()
+    if not insane:
+        return
+    detail = ""
+    for trial in report.trials:
+        if trial.verdict == "unsane" and trial.result.error:
+            detail = str(trial.result.error).replace("\n", " ")
+            break
+    out.line()
+    out.line("  Why: the settings ran and were timed, but their answers did not pass ForgeLoop's "
+             "check that the model still makes sense.")
+    if detail:
+        out.note(f"  {detail}")
 
 
 # =============================================================================================
@@ -2289,7 +2381,16 @@ def _cmd_bench(args: argparse.Namespace, out: Out, deps: Deps) -> int:
     :class:`~forgeloop.fleet.types.BenchmarkResult`), ``recorded`` (was it appended to the log).
 
     With nothing in the cache for this machine there is nothing to measure, and the command says so
-    and exits non-zero rather than tuning behind the user's back."""
+    and exits non-zero rather than tuning behind the user's back.
+
+    **The lookup key and ``optimize``'s save must agree.** The entry is fetched with
+    ``the_plan.config.model_path``, which for a hub reference is a bare filename; the writer
+    (:func:`forgeloop.fleet.autotune._persist_winner`) uses the same plan-derived identity for
+    exactly this reason. The stored CONFIG, by contrast, carries the resolved on-disk path, so it is
+    launchable as written — and it is still run through :meth:`Deps.locate` first, because an entry
+    saved before the weights moved (a cleared Hugging Face cache, a different drive) must produce a
+    refusal naming the missing file rather than a llama-server that exits with "model file does not
+    exist"."""
     the_plan = deps.make_plan(args.reference, pref=_preference(args),
                               offline=bool(getattr(args, "offline", False)))
     the_plan, stop = _plan_or_fail(the_plan, out, "bench")
@@ -2321,6 +2422,10 @@ def _cmd_bench(args: argparse.Namespace, out: Out, deps: Deps) -> int:
     adapter = deps.get_adapter(runtime.name or DEFAULT_RUNTIME)
     handle = None
     try:
+        # `bench` promised "nothing will be downloaded" one screen ago, so this resolves against
+        # what is already on the disk and refuses otherwise. It is the same function `serve` and
+        # `optimize` reach through `session.start`, so all three agree on where a model lives.
+        config = deps.locate(config, the_plan, offline=True, allow_download=False)
         handle = adapter.launch(config)
         result = deps.run_benchmark(handle)
     except FleetError as exc:

@@ -45,6 +45,29 @@ order is ``expand_around``'s documented order, ties break on ``config_key``. Giv
 the same benchmarker, the same configurations are evaluated in the same order and the same winner
 comes out. That is what makes an autotune reproducible and a regression bisectable.
 
+**"Nothing was measured" and "nothing was believable" are different sentences.** A trial has two
+independent verdicts on it — :attr:`~forgeloop.fleet.types.BenchmarkResult.ok` (the stopwatch ran)
+and ``sane`` (the output was not garbage) — and only the pair ``ok and sane`` may steer the search
+or be crowned. That policy is unchanged and deliberate: a configuration that streams degenerate
+whitespace at 300 tok/s is the exact sample a naive optimizer would chase.
+
+What changed is the REPORTING, because the two failures had become indistinguishable downstream. A
+run in which every timing succeeded and only the sanity verdict failed produced ``improvement=None``
+and ``winner_result=None`` — the same shape as a run where no process ever started — so the CLI said
+"ForgeLoop could not time the starting point" about a starting point it had timed to three decimal
+places. :attr:`TuningReport.improvement_reason`, :attr:`Trial.verdict` and
+:meth:`TuningReport.counts` exist so the caller can say which of the two happened, in words, without
+re-deriving it from the raw results. The measurement is still not tuned on. It is no longer silently
+erased.
+
+**What was saved, and whether anything was.** :attr:`TuningReport.saved_entry` is the
+:class:`~forgeloop.fleet.cache.ConfigEntry` this run wrote, or ``None`` with
+:attr:`TuningReport.not_saved_because` explaining why not. Before it existed, ``optimize`` printed
+"Saved — the next start of this model uses these settings" unconditionally, including for runs where
+:func:`_pick_winner` had returned no result and the config store had never been touched — and the
+next ``fleet bench`` of the same model then answered "ForgeLoop has not measured this model on this
+machine yet". Both messages were generated from the same run; one of them was false.
+
 **Honest limitations.**
 
 * Coordinate descent finds a LOCAL optimum. The axes it walks were chosen because they barely
@@ -69,7 +92,7 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 
 from forgeloop.fleet import bench as bench_mod
 from forgeloop.fleet import candidates as candidates_mod
-from forgeloop.fleet.cache import BenchStore, ConfigStore
+from forgeloop.fleet.cache import BenchStore, ConfigEntry, ConfigStore
 from forgeloop.fleet.plan import Plan
 from forgeloop.fleet.types import (
     BenchmarkResult,
@@ -85,6 +108,7 @@ __all__ = [
     "DEFAULT_MAX_ROUNDS",
     "DEFAULT_TOP_K",
     "MIN_RELATIVE_GAIN",
+    "ConfigResolver",
     "Proposer",
     "Trial",
     "TuningStores",
@@ -144,6 +168,31 @@ class Trial:
         ``ok=True, sane=False``, and it is exactly the sample that would win a naive search."""
         return bool(self.result.ok and self.result.sane and self.result.decode_tps > 0)
 
+    @property
+    def timed(self) -> bool:
+        """Did a stopwatch actually run on this configuration, whatever the sanity verdict said?
+
+        Strictly weaker than :attr:`usable`, and that is the whole reason it exists. ``timed and not
+        usable`` is "this configuration ran and produced a real decode rate, and then failed the
+        sanity check" — a sentence the caller must be able to say, because the alternative reading
+        ("nothing was measured") is what made the CLI report a launch that never happened."""
+        return bool(self.result.ok and self.result.decode_tps > 0)
+
+    @property
+    def verdict(self) -> str:
+        """One word for what happened here: ``measured`` / ``unsane`` / ``untimed`` / ``failed``.
+
+        * ``measured`` — timed and believable; the search may act on it.
+        * ``unsane`` — timed, and the numbers are real, but the output failed the sanity check. NOT
+          eligible to win, and NOT the same as unmeasured.
+        * ``untimed`` — the server answered but produced no usable decode rate.
+        * ``failed`` — the launch or the benchmark did not complete at all."""
+        if not self.result.ok:
+            return "failed"
+        if self.result.decode_tps <= 0:
+            return "untimed"
+        return "measured" if self.result.sane else "unsane"
+
 
 @dataclass
 class TuningStores:
@@ -176,13 +225,21 @@ class TuningReport:
     rounds: int = 0
     stopped_because: str = ""
     elapsed_s: float = 0.0
+    #: The :class:`~forgeloop.fleet.cache.ConfigEntry` this run wrote, or ``None`` when nothing was
+    #: persisted. A caller that wants to tell the user "saved" must read THIS and not assume.
+    saved_entry: Optional[ConfigEntry] = None
+    #: Why :attr:`saved_entry` is ``None``, in words. Empty when something was saved, and empty when
+    #: no config store was supplied at all (nothing was promised, so nothing is owed).
+    not_saved_because: str = ""
 
     @property
     def improvement(self) -> Optional[float]:
         """Relative decode gain of the winner over the plan's first choice, or ``None``.
 
-        ``None`` when either end is unmeasured — an autotune that could not measure the baseline
-        has no grounds to claim an improvement over it, and reporting 0% would be a claim."""
+        ``None`` when either end is unmeasured OR unbelievable — an autotune that could not measure
+        the baseline has no grounds to claim an improvement over it, and reporting 0% would be a
+        claim. ``None`` is deliberately ambiguous between several causes, which is why
+        :attr:`improvement_reason` exists to name the one that actually applied."""
         base, win = self.baseline_result, self.winner_result
         if base is None or win is None:
             return None
@@ -191,6 +248,45 @@ class TuningReport:
         if not (win.ok and win.sane and win.decode_tps > 0):
             return None
         return (win.decode_tps - base.decode_tps) / base.decode_tps
+
+    @property
+    def improvement_reason(self) -> str:
+        """Why :attr:`improvement` is ``None``, as a sentence. ``""`` when it is a number.
+
+        The four causes are genuinely different events and used to render as one string. In
+        particular the second one — the baseline TIMED and then failed the sanity check — used to
+        print as "ForgeLoop could not time the starting point", which was false on every run against
+        a reasoning model: every timing succeeded and only the verdict failed."""
+        if self.improvement is not None:
+            return ""
+        base = self.baseline_result
+        if base is None:
+            return ("the planned configuration was never benchmarked, so there is nothing to "
+                    "compare the winner against")
+        if not base.ok:
+            return ("the planned configuration did not run, so there is no starting point to "
+                    "compare against")
+        if base.decode_tps <= 0:
+            return ("the planned configuration ran but produced no usable decode rate, so there is "
+                    "no starting point to compare against")
+        if not base.sane:
+            # Spelled out rather than run through `fmt_tps`, because this sentence is printed
+            # verbatim by the DEFAULT `forgeloop fleet optimize` view, which is contractually free
+            # of the fleet's own vocabulary — and "tok/s" is in that vocabulary.
+            return (f"the planned configuration was timed at {base.decode_tps:.1f} tokens a second "
+                    f"but failed its sanity check, and ForgeLoop will not quote a speed-up over a "
+                    f"measurement it does not trust")
+        return ("no configuration produced a measurement ForgeLoop trusts, so there is no winner to "
+                "compare")
+
+    def counts(self) -> Tuple[int, int, int]:
+        """``(measured, timed_but_insane, never_timed)`` across every trial.
+
+        One pass, three numbers, so a renderer does not re-implement the classification and drift
+        from :attr:`Trial.verdict`."""
+        measured = sum(1 for t in self.trials if t.verdict == "measured")
+        insane = sum(1 for t in self.trials if t.verdict == "unsane")
+        return measured, insane, len(self.trials) - measured - insane
 
 
 # =============================================================================================
@@ -243,6 +339,10 @@ HandleFactory = Callable[[InferenceConfig], Any]
 Benchmarker = Callable[[Any], BenchmarkResult]
 Stopper = Callable[[Any], None]
 StoreLike = Union[TuningStores, BenchStore, ConfigStore, None]
+#: Rewrites a proposed configuration into the one that will actually be launched, BEFORE it is
+#: evaluated, recorded or persisted. Must be pure and must not change anything the search reasons
+#: about — see ``resolve_config`` on :func:`autotune`.
+ConfigResolver = Callable[[InferenceConfig], InferenceConfig]
 
 
 def autotune(
@@ -258,6 +358,7 @@ def autotune(
     max_rounds: int = DEFAULT_MAX_ROUNDS,
     min_gain: float = MIN_RELATIVE_GAIN,
     proposer: Optional[Proposer] = None,
+    resolve_config: Optional[ConfigResolver] = None,
     clock: Callable[[], float] = time.monotonic,
     report: Optional[TuningReport] = None,
 ) -> Tuple[InferenceConfig, List[BenchmarkResult]]:
@@ -285,9 +386,22 @@ def autotune(
     otherwise does nothing: leaving a dozen servers running would exhaust the machine long before
     the budget did.
 
-    Pass ``report=TuningReport()`` to receive the full trial log, the stop reason and the
-    measured improvement over the plan's first choice; the return tuple stays the two values the
-    caller usually wants.
+    ``resolve_config(config) -> config`` is applied to every proposal BEFORE it is evaluated,
+    recorded or persisted. It exists for exactly one job, and the job is why the persisted winner
+    used to be unlaunchable: the plan's ``model_path`` is a bare Hugging Face FILENAME, and the real
+    location is only discovered by :func:`forgeloop.fleet.session.ensure_model` on the way into a
+    launch. Without this seam the trials — and therefore the entry written to the
+    :class:`~forgeloop.fleet.cache.ConfigStore` — recorded a path that does not exist on this disk,
+    so ``fleet bench`` could find the saved winner and then fail to start it. Applying it here
+    rather than inside the handle factory means the config that RAN and the config that was SAVED
+    are the same object, which is the property that makes the saved entry meaningful. A resolver
+    must not change anything the search reasons about (offload, threads, batch, context): the
+    default is identity and the only supplied implementation re-points ``model_path``.
+
+    Pass ``report=TuningReport()`` to receive the full trial log, the stop reason, the measured
+    improvement over the plan's first choice, and — importantly — whether anything was actually
+    written to the config store (:attr:`TuningReport.saved_entry`). The return tuple stays the two
+    values the caller usually wants.
 
     Returns ``(winning_config, results_in_evaluation_order)``. When nothing could be measured the
     winner is the plan's own first choice and the results list says why — an autotune that
@@ -296,6 +410,7 @@ def autotune(
     stores = _coerce_stores(store)
     propose = proposer if proposer is not None else coordinate_descent
     stop_handle = stopper if stopper is not None else _default_stopper
+    resolve = resolve_config if resolve_config is not None else (lambda cfg: cfg)
 
     if plan.chosen is None or plan.config is None:
         raise FleetError(
@@ -319,6 +434,7 @@ def autotune(
     def evaluate(config: InferenceConfig, source: str, round_no: int) -> Optional[Trial]:
         """Launch, measure, stop, persist. Returns ``None`` when a bound forbids the evaluation."""
         nonlocal stopped
+        config = resolve(config)
         key = config.key()
         if key in seen:
             return None
@@ -343,8 +459,11 @@ def autotune(
         if evaluate(config, "seed", 0) is None and stopped:
             break
 
-    rep.baseline_result = next((t.result for t in trials if t.config.key() == plan.config.key()),
-                               None)
+    # Compare against the RESOLVED plan config: `evaluate` resolves every proposal before recording
+    # it, so a trial's key is the resolved key and matching against the raw plan key would silently
+    # find no baseline — which is exactly the "not measurable" report this batch removed.
+    baseline_key = resolve(plan.config).key()
+    rep.baseline_result = next((t.result for t in trials if t.config.key() == baseline_key), None)
 
     # -- phase 2: coordinate descent around the measured winner -------------------------------
     centre_trial = _best_trial(trials)
@@ -381,9 +500,22 @@ def autotune(
             stopped = f"round cap reached ({max_rounds})"
 
     # -- winner --------------------------------------------------------------------------------
-    winner_config, winner_result = _pick_winner(trials, plan.config)
+    winner_config, winner_result = _pick_winner(trials, resolve(plan.config))
     if winner_result is not None:
-        _persist_winner(stores, hardware, winner_config, winner_result, plan)
+        rep.saved_entry, rep.not_saved_because = _persist_winner(
+            stores, hardware, winner_config, winner_result, plan
+        )
+    elif stores.config is not None:
+        # The store exists and nothing went into it. Say which of the two reasons applied, because
+        # "every candidate failed its sanity check" and "nothing ever launched" call for completely
+        # different next steps from the user.
+        _, insane, _ = TuningReport(trials=trials).counts()
+        rep.not_saved_because = (
+            f"{insane} configuration(s) were timed but failed the sanity check, and ForgeLoop does "
+            f"not save a configuration whose output it does not trust"
+            if insane else
+            "no configuration produced a usable measurement, so there was nothing to save"
+        )
 
     rep.trials = trials
     rep.winner = winner_config
@@ -524,6 +656,22 @@ def _coerce_stores(store: StoreLike) -> TuningStores:
     )
 
 
+def _model_identity(plan: Plan) -> str:
+    """The string that identifies WHICH MODEL a stored record is about.
+
+    Deliberately taken from the PLAN and not from the configuration being stored, and the two are no
+    longer the same thing now that ``resolve_config`` re-points a config at the file's real location
+    on this disk. The identity has to be the stable one, because it is half of the cache key and the
+    other half of that key is computed by a completely different caller: ``forgeloop fleet bench``
+    looks a winner up with ``plan.config.model_path``. Keying the write on a resolved absolute path
+    while the read used a bare filename is a silent, permanent cache miss — a store that accepts
+    every write and answers every read with "nothing here".
+
+    So: one owner for the identity (the plan), one owner for the location (``ensure_model``), and
+    :meth:`~forgeloop.fleet.cache.ConfigStore.put` already takes them as separate arguments."""
+    return str((plan.config.model_path if plan.config is not None else "") or plan.reference)
+
+
 def _persist_result(
     stores: TuningStores,
     hardware: HardwareProfile,
@@ -535,13 +683,19 @@ def _persist_result(
 
     A tuner that dies because the cache directory is read-only would be trading the user's whole
     run for a bookkeeping problem. The measurement is already in ``results``; the store is a
-    convenience, and a broken one must not be fatal."""
+    convenience, and a broken one must not be fatal.
+
+    Every result is appended, INCLUDING the ones that failed their sanity check. That is on purpose:
+    the log is the corpus a future predictor would be fitted on, and "this configuration is fast and
+    produces garbage" is one of the most valuable rows in it.
+    :meth:`~forgeloop.fleet.cache.BenchStore.similar` already filters on ``ok and sane`` when it
+    computes a median, so keeping the row cannot poison a statistic."""
     if stores.bench is None:
         return
     try:
         stores.bench.append(
             hardware,
-            config.model_path or plan.reference,
+            _model_identity(plan),
             result,
             runtime_name=config.runtime or plan.runtime.name,
             runtime_version=plan.runtime.version,
@@ -557,21 +711,28 @@ def _persist_winner(
     config: InferenceConfig,
     result: BenchmarkResult,
     plan: Plan,
-) -> None:
-    """Record the winner as this machine's answer for (hardware, model, runtime)."""
+) -> Tuple[Optional[ConfigEntry], str]:
+    """Record the winner as this machine's answer for (hardware, model, runtime).
+
+    Returns ``(entry, "")`` on a write and ``(None, reason)`` otherwise, because the caller's next
+    act is to tell a human whether their measurement was kept and it must not have to guess. A
+    failed write is still swallowed rather than raised — the run's real product is the measurement,
+    and a read-only cache directory must not turn two minutes of benchmarking into a traceback — but
+    it is now swallowed *with a receipt*."""
     if stores.config is None:
-        return
+        return None, ""
     try:
-        stores.config.put(
+        entry = stores.config.put(
             hardware,
-            config.model_path or plan.reference,
+            _model_identity(plan),
             config,
             result,
             runtime_name=config.runtime or plan.runtime.name,
             runtime_version=plan.runtime.version,
         )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        return None, f"the winning configuration could not be written to the cache ({exc})"
+    return entry, ""
 
 
 # =============================================================================================
@@ -582,16 +743,29 @@ def format_report(report: TuningReport) -> str:
 
     The contrast with :meth:`forgeloop.fleet.plan.Plan.summary` is deliberate and worth stating in
     the output: the plan's figures are labelled "estimated", and these are not, because a
-    stopwatch produced them."""
-    lines = [
-        f"Autotune: {len(report.trials)} configuration(s) measured in "
-        f"{report.elapsed_s:.1f} s over {report.rounds} search round(s).",
-        f"Stopped because: {report.stopped_because}.",
-        "",
-    ]
+    stopwatch produced them.
+
+    A row for a trial that TIMED but failed its sanity check prints the rate it measured, followed
+    by why it is not eligible. Printing "no measurement" there — which is what this used to do —
+    threw away a real number and told the reader something false about what had happened."""
+    measured, insane, untimed = report.counts()
+    headline = (f"Autotune: {len(report.trials)} configuration(s) evaluated in "
+                f"{report.elapsed_s:.1f} s over {report.rounds} search round(s) — "
+                f"{measured} measured")
+    if insane:
+        headline += f", {insane} timed but failed the sanity check"
+    if untimed:
+        headline += f", {untimed} not timed at all"
+    lines = [headline + ".", f"Stopped because: {report.stopped_because}.", ""]
     for i, t in enumerate(report.trials, start=1):
         mark = "*" if t.config.key() == report.winner.key() else " "
-        verdict = fmt_tps(t.result.decode_tps) if t.usable else (t.result.error or "no measurement")
+        if t.usable:
+            verdict = fmt_tps(t.result.decode_tps)
+        elif t.timed:
+            verdict = (f"{fmt_tps(t.result.decode_tps)} measured, but NOT eligible: "
+                       f"{t.result.error or 'failed the sanity check'}")
+        else:
+            verdict = t.result.error or "no measurement"
         lines.append(
             f" {mark} {i:>2}. [{t.source}/r{t.round}] ctx={t.config.context} "
             f"ngl={t.config.gpu_layers} b={t.config.batch}/{t.config.ubatch} "
@@ -602,7 +776,13 @@ def format_report(report: TuningReport) -> str:
         direction = "faster than" if gain >= 0 else "slower than"
         lines += ["", f"Winner is {pct(abs(gain))} {direction} the planned configuration "
                       f"(both measured)."]
-    elif report.winner_result is None:
-        lines += ["", "Nothing could be measured; ForgeLoop kept the planned configuration, whose "
-                      "numbers remain estimates."]
+    else:
+        lines += ["", f"No speed-up figure: {report.improvement_reason}."]
+        if report.winner_result is None:
+            lines.append("ForgeLoop kept the planned configuration, whose numbers remain estimates.")
+    if report.saved_entry is not None:
+        lines += ["", f"Saved to the config cache as {report.saved_entry.key}; the next start of "
+                      f"this model on this machine uses it."]
+    elif report.not_saved_because:
+        lines += ["", f"NOT saved: {report.not_saved_because}."]
     return "\n".join(lines)

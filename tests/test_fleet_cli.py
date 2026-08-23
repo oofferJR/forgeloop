@@ -269,6 +269,10 @@ def deps(**overrides) -> fleet_cli.Deps:
         is_offline=lambda: False,
         confirm=lambda question: True,
         wait=lambda session: None,
+        # `bench` resolves a cached config's model file before launching it. The fixture's weights
+        # do not exist anywhere, so the default here is the identity — the REFUSAL path gets its own
+        # test that injects a raising resolver rather than relying on a fixture side effect.
+        locate_model=lambda config, the_plan, **kw: config,
     )
     base.update(overrides)
     return fleet_cli.Deps(**base)
@@ -816,6 +820,95 @@ def test_optimize_declined_launches_nothing(capsys):
     assert not launcher.called
 
 
+# ---------------------------------------------------------------------------------------------
+# optimize: the run where every stopwatch worked and every verdict failed
+#
+# This is the shape a reasoning model produced before batch 14 fixed the harness, and it is the
+# shape a genuinely broken quantization produces now. The three claims below are the three
+# separate lies the old view told about it.
+# ---------------------------------------------------------------------------------------------
+def _insane_session(p, **kw):
+    """A session whose every trial was TIMED at 26 tok/s and failed its sanity check."""
+    from forgeloop.fleet.autotune import TuningReport, Trial
+
+    session = FakeSession(p, **kw)
+    bad = measurement(26.4, sane=False)
+    bad.error = "sanity checks failed -> arithmetic: FAIL (said '')"
+    session.benchmarks.append(bad)
+    session.tuning = TuningReport(
+        trials=[Trial(config=session.config, result=bad, source="seed", round=0)],
+        winner=session.config,
+        winner_result=None,
+        baseline_result=bad,
+        rounds=0,
+        stopped_because="no seeded configuration produced a usable measurement",
+        elapsed_s=61.0,
+        saved_entry=None,
+        not_saved_because=("1 configuration(s) were timed but failed the sanity check, and "
+                           "ForgeLoop does not save a configuration whose output it does not trust"),
+    )
+    return session
+
+
+def test_optimize_does_not_claim_it_failed_to_time_something_it_timed(capsys):
+    rc = run(["optimize", REFERENCE, "--yes"], start=_insane_session)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "could not time the starting point" not in out
+    assert "failed its sanity check" in out
+    assert "26" in out, "a real measurement must still be shown to the user"
+
+
+def test_optimize_does_not_claim_a_save_that_did_not_happen(capsys):
+    rc = run(["optimize", REFERENCE, "--yes"], start=_insane_session)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Not saved" in out
+    assert "Saved            the next start" not in out
+    assert "uses ForgeLoop's estimate" in out
+
+
+def test_optimize_json_separates_measured_from_timed_and_reports_the_save(capsys):
+    rc = fleet_cli.main(["optimize", REFERENCE, "--yes", "--json"],
+                        deps=deps(start=_insane_session))
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["measured"] is None, "nothing sane was measured"
+    assert payload["timed"]["decode_tps"] == 26.4, "but a stopwatch did run"
+    assert payload["saved"] is False
+    assert payload["saved_key"] is None
+    assert "sanity check" in payload["not_saved_because"]
+    assert "failed its sanity check" in payload["improvement_reason"]
+    assert payload["trials"][0]["verdict"] == "unsane"
+
+
+def test_optimize_stays_plain_even_when_it_has_bad_news(capsys):
+    """The new "we timed it and are throwing it away" text is the hardest thing to say plainly.
+
+    The raw benchmark ``error`` — which is full of the fleet's own vocabulary — is deliberately
+    written to the CHATTER channel, so the result stream stays jargon-free."""
+    run(["optimize", REFERENCE, "--yes"], start=_insane_session)
+    printed = capsys.readouterr().out
+    assert fleet_cli.plain_jargon(printed) == [], fleet_cli.plain_jargon(printed)
+
+
+def test_optimize_json_reports_the_saved_key_when_something_was_written(capsys):
+    def saving_session(p, **kw):
+        from forgeloop.fleet.cache import ConfigEntry
+
+        session = _tuned_session(p, **kw)
+        session.tuning.saved_entry = ConfigEntry(key="abc123deadbee")
+        return session
+
+    rc = fleet_cli.main(["optimize", REFERENCE, "--yes", "--json"],
+                        deps=deps(start=saving_session))
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["saved"] is True and payload["saved_key"] == "abc123deadbee"
+    assert payload["not_saved_because"] == ""
+    assert payload["improvement_reason"] == ""
+
+
 # =============================================================================================
 # bench
 # =============================================================================================
@@ -854,6 +947,50 @@ def test_bench_launches_exactly_the_saved_configuration_and_records_it(capsys):
     assert payload["result"]["decode_tps"] == 41.0
     assert payload["recorded"] is True
     assert store.appended and store.appended[0][1].decode_tps == 41.0
+
+
+def test_bench_resolves_the_saved_model_file_before_launching_it(capsys):
+    """The saved winner carries a path; ``bench`` still asks where the model IS.
+
+    An entry written before the weights moved would otherwise be handed straight to llama-server,
+    which fails thirty seconds later with "model file does not exist" — a refusal dressed up as a
+    crash."""
+    config = good_plan().config
+    adapter = FakeAdapter()
+    seen = []
+
+    def locate(cfg, the_plan, **kw):
+        seen.append(kw)
+        return replace_model_path(cfg, "/real/place/Qwen3-8B-Q4_K_M.gguf")
+
+    rc = run(["bench", REFERENCE, "--yes"],
+             config_store=lambda: FakeConfigStore(entry=_entry(config)),
+             adapter=lambda name: adapter, locate_model=locate)
+    assert rc == 0
+    assert [c.model_path for c in adapter.launched] == ["/real/place/Qwen3-8B-Q4_K_M.gguf"]
+    assert seen == [{"offline": True, "allow_download": False}], "bench promised no download"
+
+
+def test_bench_refuses_when_the_saved_model_file_is_gone(capsys):
+    from forgeloop.fleet.types import FleetError as _FleetError
+
+    adapter = FakeAdapter()
+
+    def missing(cfg, the_plan, **kw):
+        raise _FleetError("Qwen3-8B-Q4_K_M.gguf is not on this machine")
+
+    rc = run(["bench", REFERENCE, "--yes"],
+             config_store=lambda: FakeConfigStore(entry=_entry(good_plan().config)),
+             adapter=lambda name: adapter, locate_model=missing)
+    assert rc == fleet_cli.EXIT_FAILED
+    assert not adapter.launched, "a missing file must be a refusal, not a doomed launch"
+    assert "is not on this machine" in capsys.readouterr().err
+
+
+def replace_model_path(config: InferenceConfig, path: str) -> InferenceConfig:
+    from dataclasses import replace
+
+    return replace(config, model_path=path)
 
 
 def test_bench_surfaces_a_stale_cache_entry(capsys):

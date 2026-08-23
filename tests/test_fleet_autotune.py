@@ -275,7 +275,9 @@ def test_a_zero_budget_still_returns_a_configuration():
     assert results == []
     assert winner.key() == make_plan().config.key()
     assert report.winner_result is None
-    assert "Nothing could be measured" in A.format_report(report)
+    text = A.format_report(report)
+    assert "kept the planned configuration" in text
+    assert "never benchmarked" in text, "the reason must name the actual cause"
 
 
 def test_the_evaluation_cap_bounds_a_fast_machine():
@@ -420,6 +422,180 @@ def test_a_fast_but_insane_result_never_wins():
     assert all(r.ok and not r.sane for r in results)
     assert report.winner_result is None
     assert winner.key() == make_plan().config.key()
+
+
+# ---------------------------------------------------------------------------------------------
+# "Timed but not believed" is not "never ran"
+#
+# Both collapse `improvement` and `winner_result` to None, and downstream that made a run in which
+# every stopwatch succeeded indistinguishable from a run in which no process ever started. The
+# POLICY is unchanged — an insane result still steers nothing and wins nothing — but the REPORT now
+# says which of the two happened.
+# ---------------------------------------------------------------------------------------------
+def test_a_timed_but_insane_trial_is_labelled_as_timed_not_as_unmeasured():
+    wall = Wall()
+    report = A.TuningReport()
+    A.autotune(factory(), make_plan(), budget_s=600.0, benchmarker=Surface(wall, sane=False),
+               clock=wall, report=report)
+    assert report.trials
+    assert all(t.verdict == "unsane" for t in report.trials)
+    assert all(t.timed and not t.usable for t in report.trials)
+    measured, insane, untimed = report.counts()
+    assert (measured, untimed) == (0, 0) and insane == len(report.trials)
+
+
+def test_the_reason_for_a_missing_speed_up_names_the_sanity_check_not_the_stopwatch():
+    """The exact false sentence this batch removes: "could not time the starting point"."""
+    wall = Wall()
+    report = A.TuningReport()
+    A.autotune(factory(), make_plan(), budget_s=600.0, benchmarker=Surface(wall, sane=False),
+               clock=wall, report=report)
+    reason = report.improvement_reason
+    assert report.improvement is None
+    assert "failed its sanity check" in reason
+    assert "was timed at" in reason
+    assert "could not time" not in reason
+
+
+def test_the_reason_names_a_launch_failure_when_that_is_what_happened():
+    def always_fails(cfg):
+        raise RuntimeError("no binary")
+
+    report = A.TuningReport()
+    A.autotune(always_fails, make_plan(), budget_s=600.0, benchmarker=Surface(Wall()),
+               clock=Wall(), report=report)
+    assert "did not run" in report.improvement_reason
+    assert all(t.verdict == "failed" for t in report.trials)
+
+
+def test_the_report_prints_the_rate_of_a_trial_it_refuses_to_crown():
+    wall = Wall()
+    report = A.TuningReport()
+    A.autotune(factory(), make_plan(), budget_s=600.0, benchmarker=Surface(wall, sane=False),
+               clock=wall, report=report)
+    text = A.format_report(report)
+    assert "NOT eligible" in text
+    assert "tok/s" in text, "a real measurement must not be erased by an unfavourable verdict"
+    assert "failed the sanity check" in text
+
+
+# ---------------------------------------------------------------------------------------------
+# "Saved" is a receipt, not an assumption
+# ---------------------------------------------------------------------------------------------
+def test_a_successful_run_reports_the_entry_it_wrote(tmp_path):
+    wall = Wall()
+    stores = A.TuningStores(config=ConfigStore(root=tmp_path / "cache"))
+    report = A.TuningReport()
+    A.autotune(factory(), make_plan(), budget_s=600.0, benchmarker=Surface(wall), clock=wall,
+               store=stores, report=report)
+    assert report.saved_entry is not None
+    assert report.not_saved_because == ""
+    assert stores.config.entries()[0].key == report.saved_entry.key
+    assert "Saved to the config cache" in A.format_report(report)
+
+
+def test_an_all_insane_run_says_nothing_was_saved_and_saves_nothing(tmp_path):
+    """The half of the lie that lived in the CLI: "Saved" printed over an untouched store."""
+    wall = Wall()
+    stores = A.TuningStores(config=ConfigStore(root=tmp_path / "cache"))
+    report = A.TuningReport()
+    A.autotune(factory(), make_plan(), budget_s=600.0, benchmarker=Surface(wall, sane=False),
+               clock=wall, store=stores, report=report)
+    assert report.saved_entry is None
+    assert "failed the sanity check" in report.not_saved_because
+    assert stores.config.entries() == []
+    assert "NOT saved" in A.format_report(report)
+
+
+def test_a_run_that_launched_nothing_says_so_rather_than_blaming_sanity(tmp_path):
+    stores = A.TuningStores(config=ConfigStore(root=tmp_path / "cache"))
+    report = A.TuningReport()
+
+    def always_fails(cfg):
+        raise RuntimeError("no binary")
+
+    A.autotune(always_fails, make_plan(), budget_s=600.0, benchmarker=Surface(Wall()),
+               clock=Wall(), store=stores, report=report)
+    assert report.saved_entry is None
+    assert "nothing to save" in report.not_saved_because
+    assert "sanity" not in report.not_saved_because
+
+
+def test_no_config_store_means_nothing_was_promised_and_nothing_is_owed():
+    wall = Wall()
+    report = A.TuningReport()
+    A.autotune(factory(), make_plan(), budget_s=600.0, benchmarker=Surface(wall), clock=wall,
+               report=report)
+    assert report.saved_entry is None
+    assert report.not_saved_because == ""
+
+
+def test_an_unwritable_store_is_reported_rather_than_swallowed(tmp_path):
+    class Broken:
+        def put(self, *args, **kwargs):
+            raise OSError("read-only file system")
+
+    wall = Wall()
+    report = A.TuningReport()
+    A.autotune(factory(), make_plan(), budget_s=600.0, benchmarker=Surface(wall), clock=wall,
+               store=A.TuningStores(config=Broken()), report=report)
+    assert report.winner_result is not None, "the measurement itself must survive a broken cache"
+    assert report.saved_entry is None
+    assert "read-only file system" in report.not_saved_because
+
+
+# ---------------------------------------------------------------------------------------------
+# resolve_config: the config that RAN is the config that is SAVED
+# ---------------------------------------------------------------------------------------------
+def test_the_resolver_rewrites_every_config_before_it_is_evaluated_or_stored(tmp_path):
+    """The bug: the plan carries a bare filename, only the launcher knew the real path, and the
+    ConfigStore therefore recorded a winner that could not be started."""
+    wall = Wall()
+    stores = A.TuningStores(config=ConfigStore(root=tmp_path / "cache"))
+    report = A.TuningReport()
+    real = "/var/models/real/Qwen3-8B-Q4_K_M.gguf"
+    launched = []
+
+    def resolver(cfg):
+        return replace(cfg, model_path=real)
+
+    def watching_factory(cfg):
+        launched.append(cfg.model_path)
+        return Handle(cfg)
+
+    A.autotune(watching_factory, make_plan(), budget_s=600.0, benchmarker=Surface(wall),
+               clock=wall, store=stores, resolve_config=resolver, report=report)
+
+    assert launched and set(launched) == {real}
+    assert all(t.config.model_path == real for t in report.trials)
+    assert report.saved_entry.config.model_path == real, "the saved winner must be launchable"
+
+
+def test_the_saved_entry_is_still_found_under_the_plans_own_model_identity(tmp_path):
+    """The lookup key and the write key must agree, or the store answers every read with nothing.
+
+    ``fleet bench`` looks a winner up with ``plan.config.model_path``. Keying the write on the
+    resolved absolute path instead would be a permanent, silent cache miss."""
+    wall = Wall()
+    stores = A.TuningStores(config=ConfigStore(root=tmp_path / "cache"))
+    A.autotune(factory(), make_plan(), budget_s=600.0, benchmarker=Surface(wall), clock=wall,
+               store=stores,
+               resolve_config=lambda cfg: replace(cfg, model_path="/elsewhere/on/disk.gguf"))
+    found = stores.config.get(hardware(), make_plan().config.model_path, "llama.cpp", "b4500")
+    assert found is not None, "the write must be keyed on the identity the reader will use"
+    assert found.config.model_path == "/elsewhere/on/disk.gguf"
+
+
+def test_the_baseline_is_still_recognised_through_the_resolver():
+    """An improvement figure that vanished because the keys stopped matching would be the same
+    class of bug, one layer up."""
+    wall = Wall()
+    report = A.TuningReport()
+    A.autotune(factory(), make_plan(), budget_s=600.0, benchmarker=Surface(wall), clock=wall,
+               resolve_config=lambda cfg: replace(cfg, model_path="/elsewhere/on/disk.gguf"),
+               report=report)
+    assert report.baseline_result is not None
+    assert report.improvement is not None
 
 
 def test_a_plan_with_no_configuration_is_refused_loudly():
