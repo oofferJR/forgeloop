@@ -94,19 +94,55 @@ reader can pass back to ``fleet plan`` is likewise information, so the default t
 (``v1``, ``v2``, ...) while the exact format tag stays in ``--advanced`` / ``--json`` where its
 reader is.
 
+**Batch 14 — the commands that make a running model reachable by everything else the user owns.**
+
+Batches 12-13 got a model running at ``http://127.0.0.1:PORT/v1``, reachable by ForgeLoop and by
+nothing else, because it had no authentication and spoke one API shape. :mod:`forgeloop.fleet.keys`
+and :mod:`forgeloop.fleet.gateway` fixed both of those below this file. What this file adds is the
+part the user actually touches:
+
+* ``fleet key new|list|revoke|show`` — issue a credential, see what you have, withdraw one. The key
+  is printed **once**, at creation, and that is not a policy this module enforces: the keystore
+  holds a SHA-256 digest, so ``list`` and ``show`` *cannot* print a key even in ``--json``. The one
+  asymmetry — ``key new --json`` does carry the plaintext — is documented in the parser's own help
+  text, because a programmatic caller minting a key has nowhere else to get it.
+* ``fleet serve --api-key / --no-auth / --lan / --port`` — put the authenticated, dual-shape front
+  door in front of the model, optionally on the network. ``--lan`` without a key is refused with a
+  paragraph rather than a warning, and a routable bind prints exactly what is being published, to
+  whom, and in the clear, before the socket exists.
+* ``fleet connect`` — the copy-pasteable setup for the OpenAI SDK, the Anthropic SDK, ``curl`` and
+  the environment variables that almost everything else reads, built from the endpoint that is
+  actually running.
+
+Two rules run through all of it. The first: **a recipe the user must edit is a recipe that fails**,
+so every value in every snippet comes from the live session — the real host, the real port, the real
+model id, and the real key where ForgeLoop legitimately holds one. The second: **the key appears in
+exactly one place**, which is why the recipes carry a conspicuous placeholder rather than a
+plausible-looking fake when the plaintext is not in hand, and why the endpoint note this module
+leaves on disk for a second terminal contains a port and a model id and no credential at all.
+
+Where ForgeLoop does not know a tool's configuration format it says so and prints the environment
+variables instead of inventing a schema — see :func:`unknown_tool_note`. A config file that nearly
+works costs the reader more than no config file does.
+
+None of it happens unless it is asked for: ``fleet serve`` with no new flag opens no listener, reads
+no keystore and behaves exactly as it did in Batch 12.
+
 PURE STDLIB.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import re
 import sys
 import textwrap
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, TextIO, Tuple
 
 from forgeloop.fleet.types import (
     BenchmarkResult,
@@ -121,19 +157,32 @@ from forgeloop.fleet.types import (
 from forgeloop.fleet.util import fmt_bytes, human_duration, pct
 
 __all__ = [
+    "ANTHROPIC_RECIPE_MAX_TOKENS",
     "DEFAULT_OPTIMIZE_BUDGET_S",
+    "ENDPOINT_FILENAME",
     "EXIT_FAILED",
     "EXIT_OK",
     "EXIT_USAGE",
+    "KEY_PLACEHOLDER",
+    "MAX_KEY_LIFETIME_DAYS",
+    "NO_AUTH_KEY",
     "PLAIN_BANNED_TERMS",
+    "RECIPE_TOOLS",
+    "SECONDS_PER_DAY",
+    "SERVE_KEY_NAME",
     "SETUP_OPENING",
+    "TOOL_NOTES",
     "TOOL_SENTENCES",
     "Check",
     "Deps",
+    "Endpoint",
     "Out",
+    "Recipe",
     "backend_words",
     "build_parser",
+    "connection_recipes",
     "doctor_checks",
+    "format_recipes",
     "friendly_name",
     "is_model_reference",
     "main",
@@ -141,6 +190,7 @@ __all__ = [
     "plain_jargon",
     "resolve_reference",
     "status_summary",
+    "unknown_tool_note",
     "version_label",
 ]
 
@@ -196,6 +246,110 @@ _SERVE_BENCH_BUDGET_S: float = 20.0
 #: measurements on a mid-range card — long enough to disagree with the analytic ranking, short
 #: enough that a user will actually wait for it. A PRIOR about human patience, nothing more.
 DEFAULT_OPTIMIZE_BUDGET_S: float = 120.0
+
+# ---------------------------------------------------------------------------------------------
+# Batch 14: keys, exposure and connection recipes
+# ---------------------------------------------------------------------------------------------
+#: Seconds in a day. ``key new --expires N`` is spelled in days because that is the unit a human
+#: reaches for; :meth:`forgeloop.fleet.keys.KeyStore.create` takes seconds because that is the unit
+#: arithmetic is done in. This constant is the whole conversion and it lives here so the CLI's unit
+#: choice is visible rather than buried in a multiplication.
+SECONDS_PER_DAY: float = 86_400.0
+
+#: Ceiling on ``key new --expires``, in days — a century. **Not a security property and not a
+#: recommendation**: it is the point past which the arithmetic stops being representable. ``--expires
+#: 1e308`` parses as a perfectly good float, and the timestamp it produces overflows
+#: :func:`time.gmtime` deep inside the keystore with an ``OverflowError`` — which is not a
+#: :class:`~forgeloop.fleet.types.FleetError`, so it would reach the user as a traceback instead of
+#: a sentence. A hundred years is longer than any credential on a personal machine should live, so
+#: the bound costs nothing real and buys a comprehensible refusal.
+MAX_KEY_LIFETIME_DAYS: float = 36_525.0
+
+#: The address a LAN-bind probe *pretends* to talk to in order to learn which local interface the
+#: OS would route through. TEST-NET-1 (RFC 5737), which is reserved for documentation and is
+#: guaranteed never to be a real host — and the socket is a **UDP** socket, so ``connect()`` only
+#: fills in a routing decision locally and **no packet is ever sent**. This is the standard trick
+#: for "what is my LAN address"; ``socket.gethostbyname(gethostname())`` is the alternative and it
+#: is wrong often enough to be useless (it answers ``127.0.1.1`` on Debian and picks an arbitrary
+#: adapter on a machine with a VPN or WSL installed).
+LAN_PROBE_TARGET: Tuple[str, int] = ("192.0.2.1", 9)
+
+#: How long :meth:`Deps.reachable` waits for a TCP connect before calling an endpoint dead. Short
+#: on purpose: the only endpoints it is ever pointed at are on this machine or on the LAN, where a
+#: connect either completes in microseconds or is refused instantly. A PRIOR about what "the server
+#: is gone" feels like, not a measurement.
+PROBE_TIMEOUT_S: float = 0.5
+
+#: Where ``serve`` records the endpoint it is currently serving, under the fleet cache root, so that
+#: ``forgeloop fleet connect`` in a SECOND terminal can print recipes with the real port in them.
+#:
+#: **It is a hint, never a source of truth, and it holds no secret.** It carries the host, the port,
+#: the model id and the public key ids — never a key, because a key on disk in a world-readable
+#: cache file is a key that leaks. ``serve`` removes it when it stops, and every reader probes the
+#: port before believing it, because a process killed with SIGKILL leaves the file behind.
+ENDPOINT_FILENAME: str = "endpoint.json"
+
+#: Bumped when the shape of that file changes incompatibly. A reader that does not recognise the
+#: version ignores the file rather than guessing at it.
+ENDPOINT_SCHEMA_VERSION: int = 1
+
+#: The label put on a key ``serve`` mints for itself when the keystore is empty. Named so that
+#: ``forgeloop fleet key list`` shows where it came from and the user can revoke it without having
+#: to remember which terminal it was issued in.
+SERVE_KEY_NAME: str = "forgeloop fleet serve"
+
+#: Recipe ids :func:`connection_recipes` can produce, in the order they are printed. ``env`` leads
+#: because it is the one that works for software ForgeLoop has never heard of.
+RECIPE_TOOLS: Tuple[str, ...] = ("env", "env-powershell", "openai", "anthropic", "curl")
+
+#: Tools ForgeLoop can say something TRUE and SPECIFIC about, mapped to the quirk. Deliberately
+#: short. The rule for adding a row is that the note must be checkable against that tool's own
+#: documentation or source — an invented config-file schema that nearly works costs the reader more
+#: than no config file at all, because they will believe it and debug the wrong thing. Everything
+#: not on this list gets the environment-variable form and an honest sentence saying so.
+TOOL_NOTES: Dict[str, str] = {
+    "openai": "the OpenAI SDK requires a NON-EMPTY api_key even when the server does not check "
+              "one, and its base_url must already end in /v1 (it appends /chat/completions).",
+    "anthropic": "the Anthropic SDK's base_url is the ROOT, not /v1 — it appends /v1/messages "
+                 "itself — and it authenticates with an x-api-key header rather than a bearer "
+                 "token. The ForgeLoop gateway accepts both. A reasoning model answers with a "
+                 "`thinking` block BEFORE the text one, so message.content[0] is usually not the "
+                 "reply — loop over the blocks, and leave max_tokens room for the reasoning as "
+                 "well as the answer or the whole budget goes to the thinking.",
+    "curl": "the two shapes want different headers: Authorization: Bearer for /v1/chat/completions, "
+            "x-api-key plus anthropic-version for /v1/messages.",
+    "env": "OPENAI_BASE_URL is read by openai-python 1.x and by most things built on it; "
+           "OPENAI_API_BASE is the older spelling that openai-python 0.x, LiteLLM and a lot of "
+           "editor plugins still read. Setting BOTH is why this recipe works in more places than "
+           "either one alone.",
+}
+
+#: The placeholder written where a key belongs when ForgeLoop does not have the plaintext. It is
+#: deliberately NOT key-shaped: a recipe that looks copy-pasteable and is not costs more than one
+#: that obviously has a hole in it.
+KEY_PLACEHOLDER: str = "PASTE_YOUR_KEY_HERE"
+
+#: What an unauthenticated endpoint's recipes put in the api_key field. Not a credential and not
+#: checked by anything — it is there because the OpenAI SDK refuses to construct a client with an
+#: empty key, so a recipe that left it out would fail before it reached the server.
+NO_AUTH_KEY: str = "not-needed"
+
+#: ``max_tokens`` in the Anthropic-shaped recipes. Not decoration and not a taste: the Messages API
+#: requires the field, and a reasoning model — which is what this fleet recommends and launches by
+#: default — spends its budget on the ``thinking`` block first.
+#:
+#: **Measured, against a live ``fleet serve`` of Qwen3-4B-Q4_K_M asking the recipe's own question**
+#: ("Say hello in five words."): at 256 every reply came back ``content=['thinking']`` with
+#: ``stop_reason='max_tokens'`` and no answer at all; at 1024 two runs in four still ended at
+#: ``max_tokens``; the runs that DID finish used 549 and 579 output tokens. So the answer needs
+#: roughly 600 and the reasoning is long-tailed. 2048 is ~3.4x the observed completion cost, which
+#: clears the tail without making a first request feel slow.
+#:
+#: It is a budget, not a guarantee — a model can ruminate past any number — which is exactly why
+#: :func:`_recipe_anthropic` prints ``stop_reason`` when no text block arrives instead of printing
+#: nothing. A recipe whose failure mode is an empty terminal teaches the user that their endpoint is
+#: broken when it is working.
+ANTHROPIC_RECIPE_MAX_TOKENS: int = 2048
 
 
 #: Characters that make a whitespace-delimited token a PATH or a REPOSITORY rather than a word.
@@ -405,6 +559,20 @@ class Deps:
     #: temp path, and so a host that must not write one can pass a callable returning ``None``.
     transcript: Optional[Callable[[], Any]] = None
 
+    # -- Batch 14: keys, exposure, connection ---------------------------------------------------
+    #: ``() -> KeyStore`` — the persisted set of issued API keys. Defaults to
+    #: :class:`forgeloop.fleet.keys.KeyStore` rooted at :meth:`root`, so an injected ``cache_root``
+    #: moves the keystore with it and a test never touches the user's real keys.
+    keystore: Optional[Callable[[], Any]] = None
+    #: ``() -> str`` — this machine's routable IPv4 address, or ``""`` when it cannot be determined.
+    #: A seam because the default opens a UDP socket (see :data:`LAN_PROBE_TARGET`), and a command
+    #: surface that could not be tested without one would be a command surface whose LAN gate was
+    #: never tested.
+    lan_address: Optional[Callable[[], str]] = None
+    #: ``(host, port) -> bool`` — is something listening there? Used to tell a live endpoint from a
+    #: stale :data:`ENDPOINT_FILENAME` record. Defaults to a short TCP connect.
+    probe: Optional[Callable[[str, int], bool]] = None
+
     # -- accessors ----------------------------------------------------------------------------
     def detect_hardware(self, *, bench: bool = False) -> HardwareProfile:
         fn = self.detect
@@ -514,6 +682,78 @@ class Deps:
 
             fn = cache_mod.cache_root
         return Path(fn())
+
+    def key_store(self) -> Any:
+        """The keystore. Rooted at :meth:`root` so ``cache_root`` moves it, not just the models.
+
+        The default is constructed with ``root=`` rather than left to find the cache itself: a test
+        that injected ``cache_root`` and then watched the CLI write to the developer's real
+        ``~/.forgeloop/fleet/keys.json`` would be a test that damaged the machine it ran on.
+
+        Named ``key_store`` and not ``keys`` on purpose, despite the sibling accessors being
+        ``configs``/``benches``/``root``: an object with a ``keys()`` method looks like a mapping to
+        anything that unpacks with ``**``, and :class:`Deps` gets passed around."""
+        fn = self.keystore
+        if fn is None:
+            from forgeloop.fleet.keys import KeyStore
+
+            return KeyStore(root=self.root())
+        return fn()
+
+    def lan_ip(self) -> str:
+        """This machine's routable IPv4 address, or ``""`` when it cannot be determined.
+
+        Opens a **UDP** socket toward :data:`LAN_PROBE_TARGET` and reads back the local address the
+        OS picked. ``connect`` on a datagram socket only records a default destination — no packet
+        leaves the machine, nothing is resolved, and there is nothing to time out — which is what
+        makes this safe to call in a command that has promised not to touch the network.
+
+        ``""`` on any failure, and every caller treats that as "do not bind anywhere routable".
+        Refusing beats guessing here: the alternative is binding ``0.0.0.0`` — every interface,
+        including the ones the user did not think about — because we could not name one."""
+        fn = self.lan_address
+        if fn is not None:
+            return str(fn() or "").strip()
+        import socket
+
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(PROBE_TIMEOUT_S)
+            sock.connect(LAN_PROBE_TARGET)
+            return str(sock.getsockname()[0] or "").strip()
+        except Exception:  # noqa: BLE001 - no route, no IPv4, a sandbox with no sockets
+            return ""
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def reachable(self, host: str, port: int) -> bool:
+        """Is something listening on ``host:port``? One TCP connect, :data:`PROBE_TIMEOUT_S` long.
+
+        A connect and nothing more — no request is sent and no response is read, because the only
+        question being asked is "is the endpoint recorded in :data:`ENDPOINT_FILENAME` still alive",
+        and sending an HTTP request would mean deciding what to do about a 401 from a server that is
+        very much alive. A refused connection answers instantly; there is no network here to wait on.
+
+        ``False`` on any failure, including a malformed address, because every caller uses this to
+        decide whether to say "and it is answering", and saying that wrongly is the bad direction."""
+        fn = self.probe
+        if fn is not None:
+            try:
+                return bool(fn(str(host), int(port)))
+            except Exception:  # noqa: BLE001 - an injected probe must not crash a status line
+                return False
+        import socket
+
+        try:
+            with socket.create_connection((str(host), int(port)), timeout=PROBE_TIMEOUT_S):
+                return True
+        except Exception:  # noqa: BLE001 - refused, filtered, unroutable, or not a port at all
+            return False
 
     def runtime_profile(self) -> RuntimeProfile:
         """Probe the default runtime, best effort. Never raises — an unprobeable runtime is a
@@ -750,7 +990,21 @@ class Out:
         return self.stderr if self.json_mode else self.stdout
 
     def _write(self, text: str, stream: TextIO) -> None:
+        """Write one line and **flush it**.
+
+        The flush is not a nicety. Python block-buffers a stream that is not a terminal, so every
+        line written here sits in an 8 KB userspace buffer until the buffer fills or the process
+        exits — and ``forgeloop fleet serve`` does not exit: it prints the endpoint and then blocks
+        in :meth:`Deps.hold` holding the model up, potentially for hours. Piped anywhere at all
+        (``| tee session.log``, a supervisor capturing output, a parent process reading the port to
+        configure a client) the output therefore never arrives. Measured: a child printing a JSON
+        document and sleeping delivers zero bytes for the whole sleep.
+
+        Every write goes through this method, so flushing here fixes the human path, the chatter
+        path and — via :meth:`json_obj` — the machine-readable one, in one place. It costs a
+        syscall per line on a command surface that prints tens of lines."""
         print(_encodable(text, stream), file=stream)
+        _flush(stream)
 
     def line(self, text: str = "") -> None:
         self._write(text, self.human)
@@ -781,6 +1035,11 @@ class Out:
         text = json.dumps(payload, indent=2, sort_keys=False,
                           ensure_ascii=not _stream_is_utf8(self.stdout))
         print(text, file=self.stdout)
+        # Flushed for the reason given in _write, and it matters most HERE: `fleet serve --json`
+        # prints this document and then blocks holding the model up, so a caller that started it to
+        # read the endpoint back — the entire point of a machine-readable serve — waits forever on
+        # a buffer instead of parsing a document that was written seconds ago.
+        _flush(self.stdout)
 
     # -- tables -------------------------------------------------------------------------------
     def table(self, headers: Sequence[str], rows: Sequence[Sequence[Any]],
@@ -1072,6 +1331,613 @@ def _declined(out: Out, command: str, **extra: Any) -> int:
     out.json_obj(_fail_payload(command, message, declined=True, **extra))
     out.note(f"  {message} — re-run with --yes to skip this question.")
     return EXIT_FAILED
+
+
+# =============================================================================================
+# Keys, endpoints and connection recipes
+#
+# Batch 14's deliverable is not "the fleet can authenticate" — that is :mod:`forgeloop.fleet.keys`
+# and :mod:`forgeloop.fleet.gateway`, and both were finished before this file was touched. The
+# deliverable is that a user with a model running can point SOMETHING ELSE at it in under a minute,
+# and the thing standing between them and that is not cryptography, it is four lines of
+# configuration they have to get exactly right. So this section builds those four lines from the
+# session that is actually running: the real host, the real port, the real model id and, where
+# ForgeLoop legitimately has it, the real key.
+#
+# The rule everything here obeys: **a recipe the user must edit is a recipe that fails.** A base URL
+# with a placeholder port gets pasted with the placeholder still in it. So a value is either real or
+# it is conspicuously not (:data:`KEY_PLACEHOLDER`), and when it is not, the text says why in the
+# same breath.
+#
+# The second rule, which is the reason this is careful rather than merely useful: **the key appears
+# in exactly one place, at the user's request, and nowhere else.** Not in ``--json`` for any command
+# but ``key new``, not in the endpoint record on disk, not in a log line, not in an exception, not
+# on a command line. Every function below that can see a plaintext says what it does with it.
+# =============================================================================================
+@dataclass(frozen=True, repr=False)
+class Endpoint:
+    """Everything a connection recipe needs to be pasteable, resolved from a real running server.
+
+    Built by :func:`_serve_endpoint` from a live :class:`forgeloop.fleet.session.Session`, or by
+    :func:`_endpoint_from_record` from the small JSON note ``serve`` leaves behind for a second
+    terminal. Both routes fill in the same fields, which is what lets ``serve`` and ``connect``
+    print the same recipes — the only difference being the key, which only the live path can hold.
+
+    **:attr:`api_key` is the one field that is a secret, and it is handled as one.** It holds a
+    plaintext only when THIS process minted the key moments ago; the keystore cannot produce one
+    (it stores a SHA-256 digest), so a returning user's endpoint carries ``""`` here and the recipes
+    print :data:`KEY_PLACEHOLDER` with an explanation instead of pretending. The field is excluded
+    from :meth:`to_dict` by construction — that method lists its keys one by one rather than walking
+    the dataclass — and ``repr`` is overridden, because a frozen dataclass's generated ``repr`` is
+    exactly the thing that puts a credential into a pytest assertion diff, a logging call and a
+    traceback frame."""
+
+    openai_base_url: str = ""
+    anthropic_base_url: str = ""
+    #: The id a client must send as ``"model"``. Derived from the GGUF file's stem by
+    #: :func:`forgeloop.fleet.gateway.server.normalize_model_id`, which is the same value the
+    #: gateway's own ``GET /v1/models`` reports — so a client that lists models and then names one
+    #: is naming the thing this recipe told it to name.
+    model: str = ""
+    host: str = "127.0.0.1"
+    port: int = 0
+    auth_required: bool = True
+    #: Public key ids that work right now. An id is a hash of a hash and authenticates nothing.
+    key_ids: Tuple[str, ...] = ()
+    #: The plaintext, IF this process minted it in this run. Never persisted, never in ``--json``.
+    api_key: str = ""
+    #: Why :attr:`api_key` is empty, in words, for the recipe to print. Empty when it is not.
+    key_hint: str = ""
+    #: ``exposure_notice()`` from the gateway, or ``""``. Plain words about who can reach this.
+    exposure: str = ""
+
+    def __repr__(self) -> str:
+        """Never renders :attr:`api_key`. See the class docstring: a generated ``repr`` is a leak."""
+        held = "held" if self.api_key else "not held"
+        return (f"Endpoint({self.openai_base_url or '?'}, model={self.model or '?'}, "
+                f"auth={'yes' if self.auth_required else 'no'}, key={held})")
+
+    @property
+    def has_key(self) -> bool:
+        """Is there a real, pasteable key in this recipe?"""
+        return bool(self.api_key)
+
+    def key_text(self) -> str:
+        """What goes in the ``api_key`` slot of a recipe — a real key, a placeholder, or a filler.
+
+        Three cases and they are genuinely different:
+
+        * **No authentication.** :data:`NO_AUTH_KEY`. Not a credential; it is there because the
+          OpenAI SDK refuses to construct a client with an empty ``api_key`` and a recipe that
+          omitted it would fail before it ever reached the server.
+        * **Authentication, key in hand.** The key. This is the only place it is rendered.
+        * **Authentication, key not in hand.** :data:`KEY_PLACEHOLDER`, which is deliberately not
+          key-shaped so it cannot be mistaken for one that merely stopped working."""
+        if not self.auth_required:
+            return NO_AUTH_KEY
+        return self.api_key or KEY_PLACEHOLDER
+
+    def to_dict(self) -> Dict[str, Any]:
+        """The ``--json`` shape. **Written field by field, and :attr:`api_key` is not one of them.**
+
+        The same discipline :meth:`forgeloop.fleet.keys.ApiKey.to_dict` uses and for the same
+        reason: an automatic encoder persists whatever attributes exist, so the day somebody adds a
+        field it appears in the output without anyone deciding it should. Here a new field reaches
+        ``--json`` only when a line is written in this method, which is the moment the question
+        "is this safe to pipe into a file?" gets asked."""
+        return {
+            "openai_base_url": self.openai_base_url,
+            "anthropic_base_url": self.anthropic_base_url,
+            "model": self.model,
+            "host": self.host,
+            "port": int(self.port),
+            "auth_required": bool(self.auth_required),
+            "key_ids": list(self.key_ids),
+            "exposure": self.exposure,
+        }
+
+
+@dataclass(frozen=True)
+class Recipe:
+    """One copy-pasteable block: what it is, the text to paste, and any quirk worth knowing.
+
+    ``body`` is meant to survive a copy: the shell recipes parse under :mod:`shlex` and the Python
+    recipes parse under :mod:`ast`, and the test suite asserts exactly that rather than eyeballing
+    them. A recipe that does not parse is worse than no recipe, because the user assumes they broke
+    it."""
+
+    tool: str
+    title: str
+    body: str
+    note: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"tool": self.tool, "title": self.title, "body": self.body, "note": self.note}
+
+
+#: Spellings of a tool name that mean one of :data:`RECIPE_TOOLS`. Accepted because a user typing
+#: ``--tool openai-python`` has said something unambiguous and should not be told it is unknown.
+_TOOL_ALIASES: Dict[str, str] = {
+    "openai-python": "openai", "openai-sdk": "openai", "openai_python": "openai", "oai": "openai",
+    "anthropic-python": "anthropic", "anthropic-sdk": "anthropic", "claude": "anthropic",
+    "claude-sdk": "anthropic", "messages": "anthropic",
+    "sh": "env", "bash": "env", "zsh": "env", "shell": "env", "environment": "env",
+    "env-vars": "env", "envvars": "env", "dotenv": "env",
+    "powershell": "env-powershell", "pwsh": "env-powershell", "windows": "env-powershell",
+    "ps": "env-powershell",
+}
+
+
+def _canonical_tool(name: str) -> str:
+    """A ``--tool`` value reduced to one of :data:`RECIPE_TOOLS`, or ``""`` if it is not one."""
+    key = str(name or "").strip().lower()
+    if not key:
+        return ""
+    key = _TOOL_ALIASES.get(key, key)
+    return key if key in RECIPE_TOOLS else ""
+
+
+def unknown_tool_note(name: str) -> str:
+    """What to say about a tool ForgeLoop does not know. **It does not invent a config format.**
+
+    This sentence is the whole policy of this section made explicit. ForgeLoop knows the OpenAI SDK,
+    the Anthropic SDK and ``curl`` because it can check what they do; it does not know the schema of
+    every editor plugin's settings file, and a plausible-looking one that is subtly wrong costs the
+    reader an afternoon and costs ForgeLoop their trust. The environment-variable form is the honest
+    answer because it is the one thing nearly every client honours — most of them are built on one
+    of the two SDKs, and both SDKs read these variables themselves."""
+    label = str(name or "").strip() or "that tool"
+    return (f"ForgeLoop does not know {label}'s configuration format and will not guess at one — a "
+            f"config file that nearly works is worse than none. The environment variables below are "
+            f"what almost everything honours, because almost everything is built on one of the two "
+            f"SDKs and both read them. If {label} has its own 'base URL' or 'custom endpoint' box, "
+            f"paste the same values into it.")
+
+
+def connection_recipes(endpoint: Endpoint, *, tool: Optional[str] = None,
+                       windows: Optional[bool] = None) -> List[Recipe]:
+    """The copy-pasteable setup for one running endpoint. Pure — reads nothing, touches nothing.
+
+    Every value in every body comes from ``endpoint``: the real host, the real port, the real model
+    id, and the real key when :attr:`Endpoint.has_key`. Nothing is templated with a placeholder that
+    the user is expected to notice and replace, except the key, which is marked as
+    :data:`KEY_PLACEHOLDER` precisely so it cannot be missed.
+
+    ``tool`` selects one recipe. An unrecognised name is not an error: it returns the
+    environment-variable recipes carrying :func:`unknown_tool_note`, because "I do not know your
+    editor plugin, here is the thing it almost certainly reads" is a useful answer and "unknown
+    tool" is not.
+
+    ``windows`` decides which environment-variable form leads. It defaults to what this machine is,
+    and is a parameter so the ordering is testable on either OS."""
+    on_windows = (os.name == "nt") if windows is None else bool(windows)
+    wanted = _canonical_tool(tool) if tool else ""
+    note = "" if (wanted or not tool) else unknown_tool_note(tool)
+
+    builders: Dict[str, Callable[[Endpoint], Recipe]] = {
+        "env": _recipe_env_posix,
+        "env-powershell": _recipe_env_powershell,
+        "openai": _recipe_openai,
+        "anthropic": _recipe_anthropic,
+        "curl": _recipe_curl,
+    }
+    if wanted:
+        order = [wanted]
+    elif note:
+        # An unknown tool gets ONLY the environment form. Printing the SDK snippets underneath would
+        # bury the one thing that answers their question in four things that do not.
+        order = ["env-powershell", "env"] if on_windows else ["env", "env-powershell"]
+    else:
+        order = ["env-powershell", "env"] if on_windows else ["env", "env-powershell"]
+        order += ["openai", "anthropic", "curl"]
+
+    out: List[Recipe] = []
+    for name in order:
+        recipe = builders[name](endpoint)
+        if note:
+            recipe = replace(recipe, note=note)
+        out.append(recipe)
+    return out
+
+
+def _recipe_env_posix(ep: Endpoint) -> Recipe:
+    """The environment-variable form for ``bash``/``zsh``. The one that works for unknown tools.
+
+    Both OpenAI spellings are set on purpose — see :data:`TOOL_NOTES` — and the Anthropic base URL
+    is the ROOT while the OpenAI one ends in ``/v1``, which is the SDKs' asymmetry and not ours.
+
+    The key is written unquoted, which is safe rather than lucky: a ForgeLoop key is
+    :data:`~forgeloop.fleet.keys.KEY_PREFIX` plus ``[A-Za-z0-9_-]`` characters only, enforced at
+    generation time precisely so it survives being written into a line-oriented file. Nothing in
+    that set means anything to a shell."""
+    key = ep.key_text()
+    lines = [
+        "# OpenAI-shaped tools (OpenCode, editor plugins, most agent frameworks)",
+        f"export OPENAI_BASE_URL={ep.openai_base_url}",
+        f"export OPENAI_API_BASE={ep.openai_base_url}",
+        f"export OPENAI_API_KEY={key}",
+        "",
+        "# Anthropic-shaped tools (anything built on the Claude SDK)",
+        f"export ANTHROPIC_BASE_URL={ep.anthropic_base_url or ep.openai_base_url}",
+        f"export ANTHROPIC_API_KEY={key}",
+        "",
+        f"# ask for this model by name: {ep.model or '(the server reports none)'}",
+    ]
+    return Recipe("env", "Environment variables (bash / zsh)", "\n".join(lines),
+                  TOOL_NOTES["env"])
+
+
+def _recipe_env_powershell(ep: Endpoint) -> Recipe:
+    """The same variables for PowerShell, because Windows is where this was developed and run.
+
+    ``$env:NAME = "value"`` sets it for the current session only. Saying so matters: a user who
+    closes the terminal and finds their editor plugin broken will otherwise blame the endpoint."""
+    key = ep.key_text()
+    lines = [
+        "# OpenAI-shaped tools (OpenCode, editor plugins, most agent frameworks)",
+        f'$env:OPENAI_BASE_URL = "{ep.openai_base_url}"',
+        f'$env:OPENAI_API_BASE = "{ep.openai_base_url}"',
+        f'$env:OPENAI_API_KEY  = "{key}"',
+        "",
+        "# Anthropic-shaped tools (anything built on the Claude SDK)",
+        f'$env:ANTHROPIC_BASE_URL = "{ep.anthropic_base_url or ep.openai_base_url}"',
+        f'$env:ANTHROPIC_API_KEY  = "{key}"',
+        "",
+        f"# ask for this model by name: {ep.model or '(the server reports none)'}",
+    ]
+    return Recipe("env-powershell", "Environment variables (PowerShell)", "\n".join(lines),
+                  "these last for this terminal only; use [Environment]::SetEnvironmentVariable "
+                  "to make them stick.")
+
+
+def _recipe_openai(ep: Endpoint) -> Recipe:
+    """The OpenAI Python SDK. ``base_url`` already ends in ``/v1`` because the SDK appends the rest."""
+    body = "\n".join([
+        "from openai import OpenAI",
+        "",
+        "client = OpenAI(",
+        f'    base_url="{ep.openai_base_url}",',
+        f'    api_key="{ep.key_text()}",',
+        ")",
+        "",
+        "reply = client.chat.completions.create(",
+        f'    model="{ep.model}",',
+        '    messages=[{"role": "user", "content": "Say hello in five words."}],',
+        ")",
+        "print(reply.choices[0].message.content)",
+    ])
+    return Recipe("openai", "Python — OpenAI SDK", body, TOOL_NOTES["openai"])
+
+
+def _recipe_anthropic(ep: Endpoint) -> Recipe:
+    """The Anthropic Python SDK, pointed at the gateway's Anthropic-shaped route.
+
+    This is the recipe that justifies the gateway existing: a tool written against the Claude SDK
+    talks to a local Qwen with no change beyond these two arguments. ``max_tokens`` is required by
+    the Messages API, so it is in the snippet — leaving it out produces a 400 that reads like the
+    endpoint is broken.
+
+    **Why this selects a block by type instead of printing ``content[0].text``.** The obvious
+    snippet is the one every Anthropic tutorial opens with, and run verbatim against the model
+    ForgeLoop itself recommends and launches it raises ``AttributeError: 'ThinkingBlock' object has
+    no attribute 'text'``. Measured against a live ``fleet serve`` of Qwen3-4B-Q4_K_M: the reply's
+    blocks were ``['thinking']`` and nothing else. Three causes, all of which this snippet has to
+    survive, because a recipe that fails is worse than no recipe:
+
+    * A reasoning model emits ``reasoning_content``, which
+      :func:`forgeloop.fleet.gateway.anthropic.openai_to_messages` maps to a ``thinking`` block and
+      places FIRST — so ``content[0]`` is routinely not the answer.
+    * ``max_tokens=256`` is not enough room for a reasoning model to finish thinking *and* answer,
+      so the whole budget goes to the thinking block. :data:`ANTHROPIC_RECIPE_MAX_TOKENS` carries
+      the measurement behind the number this uses instead.
+    * **No budget is enough every time.** At 1024, two runs in four still ended at ``max_tokens``.
+      So the snippet must also handle "there is no text block" — and handle it by SAYING SO. The
+      version that simply looped and printed matching blocks was correct and still wrong: on those
+      runs it printed nothing, and an empty terminal is how a user concludes their endpoint is
+      broken when it is working perfectly.
+
+    Selecting by type is also what a real client has to write anyway, so the snippet teaches the
+    right shape rather than the shape that happens to work on a non-reasoning model."""
+    root = ep.anthropic_base_url
+    if not root:
+        body = ("# This endpoint has no Anthropic-shaped route.\n"
+                "# Start it with `forgeloop fleet serve <model> --api-key`: the ForgeLoop gateway\n"
+                "# is what translates /v1/messages, and llama-server has no such route on its own.")
+        return Recipe("anthropic", "Python — Anthropic SDK", body,
+                      "unavailable without the ForgeLoop gateway in front of the model.")
+    body = "\n".join([
+        "from anthropic import Anthropic",
+        "",
+        "client = Anthropic(",
+        f'    base_url="{root}",  # the ROOT: the SDK appends /v1/messages itself',
+        f'    api_key="{ep.key_text()}",',
+        ")",
+        "",
+        "message = client.messages.create(",
+        f'    model="{ep.model}",',
+        f"    max_tokens={ANTHROPIC_RECIPE_MAX_TOKENS},",
+        '    messages=[{"role": "user", "content": "Say hello in five words."}],',
+        ")",
+        "",
+        "# Select by type rather than indexing: a reasoning model puts a `thinking` block first,",
+        "# and it can spend the whole budget there, in which case there is no text block at all.",
+        'answer = "".join(b.text for b in message.content if b.type == "text")',
+        'print(answer or f"(no answer; stop_reason={message.stop_reason})")',
+    ])
+    return Recipe("anthropic", "Python — Anthropic SDK", body, TOOL_NOTES["anthropic"])
+
+
+def _recipe_curl(ep: Endpoint) -> Recipe:
+    """Both shapes, as ``curl``. The fastest way to find out whether the problem is the endpoint.
+
+    Single quotes around the JSON, which is why the payloads contain no single quote of their own.
+    The Windows note is not padding: in PowerShell ``curl`` is an alias for ``Invoke-WebRequest``,
+    which does not understand ``-H`` or ``-d`` and fails with an error about a parameter name."""
+    key = ep.key_text()
+    root = ep.anthropic_base_url or ""
+    chat = "\n".join([
+        f"curl {ep.openai_base_url}/chat/completions \\",
+        f'  -H "Authorization: Bearer {key}" \\',
+        '  -H "Content-Type: application/json" \\',
+        f"  -d '{json.dumps({'model': ep.model, 'messages': [{'role': 'user', 'content': 'Say hello in five words.'}]}, separators=(',', ':'))}'",
+    ])
+    if not root:
+        return Recipe("curl", "curl", chat,
+                      "on Windows PowerShell call curl.exe explicitly — plain `curl` is an alias "
+                      "for Invoke-WebRequest and does not take -H or -d.")
+    messages = "\n".join([
+        f"curl {root}/v1/messages \\",
+        f'  -H "x-api-key: {key}" \\',
+        '  -H "anthropic-version: 2023-06-01" \\',
+        '  -H "Content-Type: application/json" \\',
+        f"  -d '{json.dumps({'model': ep.model, 'max_tokens': ANTHROPIC_RECIPE_MAX_TOKENS, 'messages': [{'role': 'user', 'content': 'Say hello in five words.'}]}, separators=(',', ':'))}'",
+    ])
+    body = f"{chat}\n\n{messages}"
+    return Recipe("curl", "curl", body, TOOL_NOTES["curl"])
+
+
+def format_recipes(endpoint: Endpoint, recipes: Sequence[Recipe], *,
+                   heading: str = "How to point other software at it") -> str:
+    """The human rendering: the endpoint, the model id, then each recipe indented under its title.
+
+    **This block is deliberately outside the plain-vocabulary guarantee** that
+    :func:`plain_jargon` enforces on the default views, and the exemption is the same one
+    :func:`is_model_reference` already grants a repository id: the model id here is
+    ``Qwen3-4B-Q4_K_M``, the reader has to paste it into their client character for character, and a
+    word filter that mangled it would hand them something that does not run. Jargon-avoidance may
+    not delete information. Everything ForgeLoop says *around* the values is still plain."""
+    lines = [heading, ""]
+    lines.append(f"  Endpoint (OpenAI)     {endpoint.openai_base_url}")
+    if endpoint.anthropic_base_url:
+        lines.append(f"  Endpoint (Anthropic)  {endpoint.anthropic_base_url}")
+    lines.append(f"  Model id to ask for   {endpoint.model or '(the server reports none)'}")
+    if endpoint.auth_required:
+        ids = ", ".join(endpoint.key_ids) or "none active"
+        lines.append(f"  Key needed            yes — active key ids: {ids}")
+    else:
+        lines.append("  Key needed            no — this endpoint is open to everything on this "
+                     "machine")
+    if endpoint.exposure:
+        lines.append(f"  Who can reach it      {endpoint.exposure}")
+    if endpoint.auth_required and not endpoint.has_key and endpoint.key_hint:
+        lines += ["", f"  {endpoint.key_hint}"]
+    for recipe in recipes:
+        lines += ["", f"  {recipe.title}"]
+        lines += [f"      {line}" if line else "" for line in recipe.body.splitlines()]
+        if recipe.note:
+            lines += [f"      note: {recipe.note}"]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------------------------
+# Selecting which issued keys a gateway will accept
+# ---------------------------------------------------------------------------------------------
+#: Stood in for a real key id on :meth:`_SelectedKeys.verify`'s "no such key" path, so the set
+#: lookup happens either way. Deliberately not hex and not the right length:
+#: :func:`forgeloop.fleet.keys.key_id_for` emits 12 hex characters, so this string cannot collide
+#: with a genuine id no matter what is in the store.
+_DECOY_KEY_ID: str = "--no-such-id--"
+
+
+class _SelectedKeys:
+    """A keystore narrowed to a named set of key ids, for ``serve --api-key <id> --api-key <id>``.
+
+    ``--api-key`` with no value means "every key I have issued", which is the real
+    :class:`forgeloop.fleet.keys.KeyStore` passed straight through. Naming ids means "only these",
+    and that cannot be expressed by building a second store: the keystore holds SHA-256 digests and
+    cannot produce the plaintexts a fresh store would need. So this wraps the real one and drops any
+    record whose id is not on the list.
+
+    **The narrowing happens after verification, never instead of it.** ``verify`` calls the real
+    store first — which does the ``hmac.compare_digest`` over every record, with no early exit — and
+    only then checks membership. A presented key that is real but not selected and a presented key
+    that is pure noise both come back ``None``, and they do the *same work* getting there: the
+    membership test runs on both paths, against :data:`_DECOY_KEY_ID` when there was no record, so
+    an excluded-but-valid key is not distinguishable from noise by how long the answer took. The id
+    set itself holds no secret — an id is a hash of a hash — and this is a cheap belt over
+    :meth:`forgeloop.fleet.keys.KeyStore.verify`'s own equal-work argument, which is the mechanism.
+
+    Every other method is a pass-through with the same filter, including ``active_count`` — which is
+    what :meth:`forgeloop.fleet.gateway.Gateway.keystore_key_count` consults before it will bind a
+    routable address. Getting that wrong in the permissive direction would let ``--lan`` open a port
+    on the strength of keys the user had just excluded."""
+
+    def __init__(self, store: Any, ids: Sequence[str]) -> None:
+        self._store = store
+        self._ids = frozenset(str(i).strip() for i in ids if str(i).strip())
+        if not self._ids:
+            raise FleetError("no key ids were selected; pass --api-key with no value to accept "
+                             "every key you have issued")
+
+    def __repr__(self) -> str:
+        return f"_SelectedKeys({len(self._ids)} of the keystore's keys)"
+
+    @property
+    def selected_ids(self) -> Tuple[str, ...]:
+        return tuple(sorted(self._ids))
+
+    def verify(self, presented: Any) -> Any:
+        record = self._store.verify(presented)
+        # The membership test runs whether or not there was a record, so the denial path does the
+        # same work either way. `&` and not `and`: a bitwise operation on two bools does not
+        # short-circuit, so the lookup above is not skipped when the record is already None. The
+        # same shape, and the same reason, as KeyStore.verify's own loop.
+        identifier = str(getattr(record, "id", "") or "") if record is not None else _DECOY_KEY_ID
+        selected = identifier in self._ids
+        return record if (selected & (record is not None)) else None
+
+    def list(self, *, include_revoked: bool = True) -> List[Any]:
+        try:
+            records = self._store.list(include_revoked=include_revoked)
+        except TypeError:  # a store whose lister takes no keyword
+            records = self._store.list()
+        return [r for r in records if str(getattr(r, "id", "")) in self._ids]
+
+    def active_count(self) -> int:
+        """Usable AND selected. The number the remote-bind gate is allowed to see."""
+        count = 0
+        for record in self.list(include_revoked=False):
+            usable = getattr(record, "is_usable", None)
+            if callable(usable) and not usable():
+                continue
+            count += 1
+        return count
+
+    def key_ids(self) -> List[str]:
+        return [str(r.id) for r in self.list(include_revoked=False)]
+
+    def record_usage(self, key_id: str, **kwargs: Any) -> Any:
+        """Forwarded so per-key accounting still lands in the real store. Absent method = no-op."""
+        fn = getattr(self._store, "record_usage", None)
+        if not callable(fn):
+            return None
+        return fn(key_id, **kwargs)
+
+
+def _usable_keys(store: Any, *, now: Optional[float] = None) -> List[Any]:
+    """The records that authenticate right now — not revoked, not expired. ``[]`` on any failure.
+
+    Written defensively because ``keystore`` is an injection seam and because a keystore that cannot
+    be read must produce "no usable keys" rather than an exception: every caller uses this to decide
+    whether to refuse something, and refusing on an unreadable store is the safe direction."""
+    try:
+        records = store.list(include_revoked=False)
+    except Exception:  # noqa: BLE001
+        return []
+    out: List[Any] = []
+    for record in records:
+        checker = getattr(record, "is_usable", None)
+        try:
+            if callable(checker) and not checker(now=now):
+                continue
+        except TypeError:
+            try:
+                if not checker():
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        out.append(record)
+    return out
+
+
+def _key_status(record: Any) -> str:
+    """``active`` / ``revoked <date>`` / ``expired <date>``, for the listing's status column.
+
+    Three words, no colour, no symbol — the column has to survive a pipe into ``grep``."""
+    revoked_at = getattr(record, "revoked_at", None)
+    if revoked_at:
+        return f"revoked {str(revoked_at)[:10]}"
+    try:
+        if record.is_expired():
+            return f"expired {str(getattr(record, 'expires_at', '') or '')[:10]}".strip()
+    except Exception:  # noqa: BLE001 - a record that will not answer is reported as-is
+        pass
+    return "active"
+
+
+# ---------------------------------------------------------------------------------------------
+# The endpoint record: how `connect` in a second terminal knows the port
+# ---------------------------------------------------------------------------------------------
+def _endpoint_record_path(deps: Deps) -> Path:
+    return deps.root() / ENDPOINT_FILENAME
+
+
+def _write_endpoint_record(deps: Deps, endpoint: Endpoint, *, pid: int) -> Optional[Path]:
+    """Note what is being served, so ``forgeloop fleet connect`` elsewhere can print real values.
+
+    **No key is written.** The record carries the host, the port, the model id and the public key
+    ids, all of which are already printed on the terminal and none of which authenticate anything.
+    A plaintext here would be a credential sitting in a cache directory long after the server that
+    needed it was gone, which is exactly the failure ``keys.json`` holding only digests exists to
+    prevent; writing one here would undo that decision from a different file.
+
+    Failure is silent and returns ``None``. This is a convenience for a second terminal; a read-only
+    cache directory must not take down a serve that is otherwise working perfectly."""
+    payload = dict(endpoint.to_dict())
+    payload.update({
+        "schema_version": ENDPOINT_SCHEMA_VERSION,
+        "pid": int(pid),
+        "recorded_at": time.time(),
+    })
+    try:
+        from forgeloop.fleet.util import write_json
+
+        return write_json(_endpoint_record_path(deps), payload)
+    except Exception:  # noqa: BLE001 - see the docstring
+        return None
+
+
+def _read_endpoint_record(deps: Deps) -> Optional[Dict[str, Any]]:
+    """The recorded endpoint, or ``None`` when there is none, it is unreadable, or it is a version
+    this build does not understand. Never raises, never repairs, never guesses."""
+    try:
+        raw = _endpoint_record_path(deps).read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except Exception:  # noqa: BLE001 - missing, unreadable, or not JSON
+        return None
+    if not isinstance(data, dict):
+        return None
+    if int(data.get("schema_version") or 0) != ENDPOINT_SCHEMA_VERSION:
+        return None
+    return data
+
+
+def _remove_endpoint_record(deps: Deps) -> None:
+    """Delete the record. Called from ``serve``'s ``finally``, so a clean stop leaves nothing stale."""
+    try:
+        _endpoint_record_path(deps).unlink()
+    except Exception:  # noqa: BLE001 - already gone, or never written
+        pass
+
+
+def _endpoint_from_record(data: Mapping[str, Any]) -> Endpoint:
+    """Rebuild an :class:`Endpoint` from the recorded note. **Never carries a key** — there is none
+    in the file to carry, and :attr:`Endpoint.key_hint` says why in the printed output."""
+    auth = bool(data.get("auth_required"))
+    return Endpoint(
+        openai_base_url=str(data.get("openai_base_url") or ""),
+        anthropic_base_url=str(data.get("anthropic_base_url") or ""),
+        model=str(data.get("model") or ""),
+        host=str(data.get("host") or "127.0.0.1"),
+        port=int(data.get("port") or 0),
+        auth_required=auth,
+        key_ids=tuple(str(k) for k in (data.get("key_ids") or [])),
+        api_key="",
+        key_hint=(_LOST_KEY_HINT if auth else ""),
+        exposure=str(data.get("exposure") or ""),
+    )
+
+
+#: Printed wherever a recipe needs a key ForgeLoop does not have. The first sentence is the
+#: mechanism, the second is the fix — both are needed, because "ForgeLoop cannot show you your key"
+#: reads like a bug until you know the keystore holds only a hash.
+_LOST_KEY_HINT: str = (
+    "ForgeLoop cannot fill the key in for you: the keystore holds only a hash of it, on purpose, so "
+    "that a stolen keystore yields nothing. Paste the key you saved when you created it — or mint a "
+    "fresh one with `forgeloop fleet key new` and revoke the old one."
+)
 
 
 # =============================================================================================
@@ -1759,6 +2625,272 @@ def _condense_runtime_note(text: str, the_plan: Any) -> str:
 
 
 # =============================================================================================
+# key
+# =============================================================================================
+def _cmd_key(args: argparse.Namespace, out: Out, deps: Deps) -> int:
+    """``forgeloop fleet key <new|list|revoke|show>`` — the credentials for the local endpoint.
+
+    One handler for four verbs, because they share a keystore and a set of refusals and splitting
+    them into four functions would mean four places to keep the "never print a key" rule.
+
+    JSON keys, all commands: ``command`` (``"key"``), ``ok``, ``action``. Then:
+
+    * ``new`` — ``key_id``, ``name``, ``created_at``, ``expires_at``, and **``key``, the plaintext**.
+    * ``list`` — ``keys``: a list of :meth:`forgeloop.fleet.keys.ApiKey.public_dict`.
+    * ``show`` — ``key``: one ``public_dict``. (The field is named ``key`` in both, and in ``show``
+      it is a metadata object, never a credential. See the asymmetry note below.)
+    * ``revoke`` — ``key_id``, ``revoked_at``.
+
+    **The asymmetry, stated once here and again in the parser's help.** ``key new --json`` puts the
+    plaintext in the document, because a caller who asked for machine-readable output asked for the
+    thing they just created and has nowhere else to get it — that is the whole point of a
+    programmatic mint. ``list`` and ``show`` never can: the store holds a SHA-256 digest and there is
+    no code path from a digest back to a key. So the asymmetry is not a policy that could be
+    relaxed, it is arithmetic."""
+    action = str(getattr(args, "key_action", "") or "")
+    store = deps.key_store()
+    if action == "new":
+        return _key_new(args, out, store)
+    if action == "list":
+        return _key_list(args, out, store)
+    if action == "revoke":
+        return _key_revoke(args, out, store)
+    if action == "show":
+        return _key_show(args, out, store)
+    out.error("say what to do with keys: new, list, revoke or show")
+    return EXIT_USAGE
+
+
+def _key_new(args: argparse.Namespace, out: Out, store: Any) -> int:
+    """Mint one key and show it **once**, marked as the only time it will ever be shown.
+
+    The "once" is not a UI convention this function chooses to honour — it is the only thing that is
+    possible. :func:`forgeloop.fleet.keys.generate` returns the plaintext as a value beside the
+    record, the record is a ``slots=True`` frozen dataclass with nowhere to put it, and what is
+    persisted is a digest. When this function returns, the string is gone from ForgeLoop. Saying so
+    in the output is therefore a warning about an irreversible fact rather than a scary label."""
+    days = getattr(args, "expires", None)
+    expires_in_s: Optional[float] = None
+    if days is not None:
+        try:
+            span = float(days)
+        except (TypeError, ValueError):
+            out.error("--expires takes a number of days")
+            return EXIT_USAGE
+        # `not (span > 0)` rather than `span <= 0` because NaN fails every comparison and would
+        # otherwise sail through into the keystore's own arithmetic.
+        if not (span > 0):
+            out.error("--expires must be a positive number of days; leave it out for a key that "
+                      "does not expire")
+            return EXIT_USAGE
+        if not math.isfinite(span) or span > MAX_KEY_LIFETIME_DAYS:
+            out.error(f"--expires must be at most {MAX_KEY_LIFETIME_DAYS:,.0f} days (a century); "
+                      f"leave it out for a key that does not expire at all")
+            return EXIT_USAGE
+        expires_in_s = span * SECONDS_PER_DAY
+
+    name = str(getattr(args, "name", "") or "").strip() or "unnamed"
+    try:
+        record, plaintext = store.create(name, expires_in_s=expires_in_s)
+    except FleetError as exc:
+        out.json_obj(_fail_payload("key", str(exc), action="new"))
+        out.error(str(exc))
+        return EXIT_FAILED
+
+    if out.json_mode:
+        # The one document in this whole command surface that carries a credential. See _cmd_key.
+        out.json_obj({
+            "command": "key", "ok": True, "action": "new",
+            "key_id": record.id, "name": record.name,
+            "created_at": record.created_at, "expires_at": record.expires_at,
+            "key": plaintext,
+            "warning": "this is the only time this key can be read; ForgeLoop stores only a hash "
+                       "of it",
+        })
+        out.note(f"  minted key {record.id} ({record.name}); the plaintext is in the JSON on "
+                 f"stdout and nowhere else.")
+        return EXIT_OK
+
+    expiry = (f"expires {record.expires_at}" if record.expires_at else "does not expire")
+    out.line(f"New API key for the local endpoint — {record.name} ({expiry}).")
+    out.line()
+    out.line("  THIS IS THE ONLY TIME THIS KEY WILL BE SHOWN. ForgeLoop stores a one-way hash of")
+    out.line("  it, so it cannot print it again, and there is no recovery — if you lose it, revoke")
+    out.line("  it and make another. Copy it somewhere safe now.")
+    out.line()
+    out.line(f"      {plaintext}")
+    out.line()
+    out.line(f"  Its public id is {record.id}. That id is safe to paste anywhere; it is what")
+    out.line("  `forgeloop fleet key revoke` takes, and it authenticates nothing.")
+    out.line()
+    out.line("  Use it:")
+    out.line("      forgeloop fleet serve <model> --api-key      # every key you have issued")
+    out.line(f"      forgeloop fleet serve <model> --api-key {record.id}   # only this one")
+    out.line("      forgeloop fleet connect                     # the setup for other software")
+    return EXIT_OK
+
+
+def _key_list(args: argparse.Namespace, out: Out, store: Any) -> int:
+    """Every issued key, as metadata. **The key itself is not here and cannot be.**
+
+    Revoked keys are listed rather than hidden, which is
+    :meth:`forgeloop.fleet.keys.KeyStore.list`'s own default and the right one: somebody running
+    this after an incident wants to see that the key was revoked, and a listing that quietly omitted
+    it would look like nothing had ever happened."""
+    records = store.list(include_revoked=True)
+    if out.json_mode:
+        out.json_obj({
+            "command": "key", "ok": True, "action": "list",
+            "keys": [r.public_dict() for r in records],
+            "note": "metadata only — the keys themselves are stored as hashes and cannot be listed",
+        })
+        return EXIT_OK
+
+    if not records:
+        out.line("No API keys have been issued for this machine's local endpoint.")
+        out.line()
+        out.line("  `forgeloop fleet key new` mints one. You need one to serve the model to other")
+        out.line("  software, and you need one before ForgeLoop will put it on your network.")
+        return EXIT_OK
+
+    rows = [[r.id, r.name or "-", str(r.created_at)[:10],
+             str(r.last_used_at or "never")[:10], _key_status(r)] for r in records]
+    out.table(["id", "name", "created", "last used", "status"], rows,
+              title=f"{len(records)} API key(s) for the local endpoint")
+    out.line()
+    out.line("  The keys themselves are not shown, here or anywhere else: ForgeLoop stores a")
+    out.line("  one-way hash of each one, so a stolen keystore is worth nothing.")
+    return EXIT_OK
+
+
+def _key_revoke(args: argparse.Namespace, out: Out, store: Any) -> int:
+    """Stop one key working. Effective on the next request — no restart, no reconnect.
+
+    That immediacy is the reason the ForgeLoop gateway exists at all: llama-server reads its
+    ``--api-key-file`` once, at startup, so revoking a key there means restarting the model. The
+    gateway re-reads the keystore on every request."""
+    key_id = str(getattr(args, "key_id", "") or "").strip()
+    record = store.revoke(key_id)
+    if record is None:
+        message = f"no key with id {key_id!r} — `forgeloop fleet key list` shows the ids"
+        out.json_obj(_fail_payload("key", message, action="revoke", key_id=key_id))
+        out.error(message)
+        return EXIT_FAILED
+    if out.json_mode:
+        out.json_obj({"command": "key", "ok": True, "action": "revoke",
+                      "key_id": record.id, "revoked_at": record.revoked_at})
+        return EXIT_OK
+    out.line(f"Revoked {record.id} ({record.name or 'unnamed'}).")
+    out.line()
+    out.line("  It stops working on the very next request — nothing needs restarting, because the")
+    out.line("  endpoint checks the keystore each time. The record is kept so you can still see")
+    out.line("  that the key existed and when it was withdrawn.")
+    return EXIT_OK
+
+
+def _key_show(args: argparse.Namespace, out: Out, store: Any) -> int:
+    """One key's metadata. Named ``show`` and showing no key, which is the entire point.
+
+    Worth being explicit about, because "show" is the verb somebody reaches for when they have lost
+    a key: this prints when it was made, when it was last used and whether it still works, and it
+    prints those things precisely because the one thing it cannot print is the key."""
+    key_id = str(getattr(args, "key_id", "") or "").strip()
+    record = store.get(key_id)
+    if record is None:
+        message = f"no key with id {key_id!r} — `forgeloop fleet key list` shows the ids"
+        out.json_obj(_fail_payload("key", message, action="show", key_id=key_id))
+        out.error(message)
+        return EXIT_FAILED
+    if out.json_mode:
+        out.json_obj({"command": "key", "ok": True, "action": "show",
+                      "key": record.public_dict(),
+                      "note": "metadata only — the key itself is stored as a hash and cannot be "
+                              "shown"})
+        return EXIT_OK
+    usage = getattr(record, "usage", None)
+    rows = [
+        ["id", record.id],
+        ["name", record.name or "-"],
+        ["created", record.created_at or "?"],
+        ["last used", record.last_used_at or "never"],
+        ["expires", record.expires_at or "never"],
+        ["status", _key_status(record)],
+        ["requests", f"{int(getattr(usage, 'requests', 0) or 0):,}"],
+    ]
+    out.table(["", ""], rows, title=f"key {record.id}")
+    out.line()
+    out.line("  The key itself is not shown: ForgeLoop stores a one-way hash of it and cannot")
+    out.line("  recover it. If it is lost, revoke this one and mint another.")
+    return EXIT_OK
+
+
+# =============================================================================================
+# connect
+# =============================================================================================
+def _cmd_connect(args: argparse.Namespace, out: Out, deps: Deps) -> int:
+    """``forgeloop fleet connect`` — the setup for whatever the user actually wants to run.
+
+    Reads the note ``serve`` left at :data:`ENDPOINT_FILENAME`, checks whether anything is still
+    listening there, and prints the same recipes ``serve`` printed — with the same real host, port
+    and model id. It exists because the moment a user needs these is usually not the moment they
+    started the server: they are in a second terminal, in their editor, with the serve output four
+    screens up.
+
+    **It cannot print the key, and it says so rather than printing a fake one.** The record on disk
+    holds no credential and the keystore holds only hashes, so the key slot carries
+    :data:`KEY_PLACEHOLDER` and :data:`_LOST_KEY_HINT`. That is the honest cost of storing hashes
+    and it is worth paying.
+
+    JSON keys: ``command``, ``ok``, ``endpoint`` (never a key), ``recipes``, ``reachable``,
+    ``recorded_at``.
+
+    **A recorded endpoint that is no longer answering is still a success.** It exits 0, says so in
+    a paragraph, and reports ``"reachable": false`` — because the recipes are correct either way and
+    "the server is not running" is an observation about the world rather than a failure of this
+    command. A caller that cares reads the field; a person that cares reads the paragraph. Only a
+    missing record is a failure, and that one means there is nothing to print at all."""
+    record = _read_endpoint_record(deps)
+    if record is None:
+        # Worded precisely. A plain `fleet serve` may well be running: it is not recorded here
+        # because it has no key and no Anthropic route, so there is nothing for this command to
+        # hand to other software. Saying "nothing is being served" would be false in that case, and
+        # a user staring at a live server being told it does not exist stops trusting the tool.
+        message = ("no endpoint for other software is being served right now — `forgeloop fleet "
+                   "serve` records one only when it is started with --api-key or --no-auth")
+        out.json_obj(_fail_payload("connect", message))
+        out.line("There is no endpoint here for other software to use.")
+        out.line()
+        out.line("  A plain `forgeloop fleet serve` starts a model for ForgeLoop only: no API key,")
+        out.line("  and no Anthropic-shaped route, so there is nothing to hand to an editor plugin")
+        out.line("  or an agent framework. Start it with a front door instead:")
+        out.line("      forgeloop fleet serve <model> --api-key")
+        out.line("  and this command will print the setup for whatever you want to point at it.")
+        return EXIT_FAILED
+
+    endpoint = _endpoint_from_record(record)
+    alive = deps.reachable(endpoint.host, endpoint.port)
+    recipes = connection_recipes(endpoint, tool=getattr(args, "tool", None))
+
+    if out.json_mode:
+        out.json_obj({
+            "command": "connect", "ok": True,
+            "endpoint": endpoint.to_dict(),
+            "recipes": [r.to_dict() for r in recipes],
+            "reachable": bool(alive),
+            "recorded_at": record.get("recorded_at"),
+        })
+        return EXIT_OK
+
+    if not alive:
+        out.line("The endpoint below was recorded by `forgeloop fleet serve`, but nothing is")
+        out.line("answering there now — the server that wrote it has stopped. Start it again and")
+        out.line("these values will be correct.")
+        out.line()
+    out.block(format_recipes(endpoint, recipes))
+    return EXIT_OK
+
+
+# =============================================================================================
 # serve
 # =============================================================================================
 def _cmd_serve(args: argparse.Namespace, out: Out, deps: Deps) -> int:
@@ -1770,16 +2902,33 @@ def _cmd_serve(args: argparse.Namespace, out: Out, deps: Deps) -> int:
 
     JSON keys: ``command``, ``ok``, ``model``, ``base_url``, ``openai_base_url``, ``pid``,
     ``config``, ``attempts``, ``measured`` (a benchmark result, or ``null`` when ``--no-bench``),
-    ``recovery``, ``notes``.
+    ``recovery``, ``notes``. Batch 14 adds ``anthropic_base_url``, ``model_id``, ``auth_required``,
+    ``key_ids`` and ``connect`` (the endpoint plus the connection recipes). **None of them ever
+    carries a key** — see :func:`_serve_endpoint`.
 
-    ``--port`` rewrites the chosen configuration's port before launch. It is not a tuning knob (see
-    :meth:`forgeloop.fleet.types.InferenceConfig.key`, which excludes host and port), so it does not
-    invalidate anything cached.
+    ``--port`` names **the port the user will connect to**, and that is one sentence with two
+    implementations because there are two things listening. With no front door it rewrites the
+    chosen configuration's port before launch, exactly as it did in Batch 12 (it is not a tuning
+    knob — see :meth:`forgeloop.fleet.types.InferenceConfig.key`, which excludes host and port — so
+    it invalidates nothing cached). With a front door (``--api-key`` / ``--no-auth``) it is the
+    GATEWAY's port, because the gateway is the address a client is given and the runtime behind it
+    is an implementation detail on loopback. Either way the flag means the same thing to the person
+    typing it.
 
     When the local server is missing this command now OFFERS to install it rather than only
     reporting its absence — see :func:`_require_runtime`. A successful install re-plans, because the
     configuration the planner produced was computed against a runtime that did not exist and the
-    real one may report different capabilities."""
+    real one may report different capabilities.
+
+    **Batch 14: the front door is opt-in, and the default is untouched.** With none of
+    ``--api-key``/``--no-auth``/``--lan`` passed, not one line below behaves differently than it did
+    before this batch: one model server on ``127.0.0.1``, no listener, no key, no keystore read.
+    That is a deliberate property and the regression test asserts it on the arguments handed to
+    ``start_session``, not merely on the exit code."""
+    auth, refusal = _resolve_serve_auth(args, out, deps)
+    if refusal is not None:
+        return refusal
+
     def _prepare() -> Tuple[Optional[Any], Optional[int]]:
         """Plan, honour ``--version``, apply ``--port``, and show it. Used twice: once normally, and
         again after an install, because a plan made against a runtime that did not exist has to be
@@ -1790,7 +2939,9 @@ def _cmd_serve(args: argparse.Namespace, out: Out, deps: Deps) -> int:
         made, stop = _plan_or_fail(made, out, "serve")
         if stop is not None:
             return None, stop
-        if args.port and made.chosen is not None:
+        # With a gateway, --port belongs to the gateway (see the docstring) and the runtime keeps
+        # the port the planner picked, on loopback, behind it.
+        if args.port and not auth.gateway and made.chosen is not None:
             made.chosen.config = replace(made.chosen.config, port=int(args.port))
         out.block(made.advanced() if out.advanced
                   else _condense_runtime_note(made.summary(), made))
@@ -1814,7 +2965,7 @@ def _cmd_serve(args: argparse.Namespace, out: Out, deps: Deps) -> int:
         return _refuse_offline(out, "serve",
                                f"download the {fmt_bytes(download)} it needs")
 
-    question = _serve_question(the_plan, download)
+    question = _serve_question(the_plan, download, auth)
     if not args.yes:
         out.line(question)
         if not deps.ask("Go ahead?"):
@@ -1822,12 +2973,34 @@ def _cmd_serve(args: argparse.Namespace, out: Out, deps: Deps) -> int:
     else:
         out.note(question)
 
+    # Last, so that a key is never created for a serve that turned out to be impossible; and before
+    # the exposure notice, so that notice can name the key that will actually work.
+    auth = _mint_pending_key(auth, out, deps)
+
+    # The exposure gate is SEPARATE from the launch gate above and comes after it, deliberately.
+    # They are two different costs — one is bandwidth and a GPU, the other is publishing a model to
+    # a network — and folding them into one question would let a "yes" about a download authorize
+    # something nobody read.
+    refusal = _confirm_exposure(args, out, deps, auth)
+    if refusal is not None:
+        return refusal
+
+    start_kwargs: Dict[str, Any] = {
+        "offline": bool(getattr(args, "offline", False)),
+        "allow_download": not deps.offline(),
+    }
+    if auth.gateway:
+        # Only when asked. Passing gateway=False explicitly would be harmless today and would make
+        # the regression ("nothing new reaches start_session") impossible to assert honestly.
+        start_kwargs.update({
+            "gateway": True,
+            "api_keys": auth.store,
+            "host": auth.host or None,
+            "gateway_port": int(getattr(args, "port", 0) or 0),
+            "allow_remote": bool(auth.lan),
+        })
     try:
-        session = deps.start_session(
-            the_plan,
-            offline=bool(getattr(args, "offline", False)),
-            allow_download=not deps.offline(),
-        )
+        session = deps.start_session(the_plan, **start_kwargs)
     except FleetError as exc:
         out.json_obj(_fail_payload("serve", str(exc), reference=the_plan.reference))
         out.error(str(exc))
@@ -1836,22 +3009,42 @@ def _cmd_serve(args: argparse.Namespace, out: Out, deps: Deps) -> int:
     # Everything from here on happens with a live child process, so it all lives inside the
     # try/finally: a Ctrl-C during the measurement must still stop the server it started.
     measured: Optional[BenchmarkResult] = None
+    endpoint = _serve_endpoint(session, auth)
+    recipes = connection_recipes(endpoint) if auth.gateway else []
     try:
+        if auth.gateway:
+            _write_endpoint_record(deps, endpoint, pid=int(getattr(session, "pid", 0) or 0))
         if not args.no_bench:
             measured = _measure_running(session, out, deps)
         if out.json_mode:
+            # `redacted` and not `endpoint`: the plaintext is stripped BEFORE the recipes are
+            # rendered for a machine-readable document, so that even a future change to when a key
+            # can be held cannot put one into a file somebody pipes into a repository. The only
+            # command that writes a key into --json is `key new`, whose entire purpose is to hand
+            # a caller the thing they just created.
+            redacted = replace(endpoint, api_key="", key_hint=_LOST_KEY_HINT
+                               if endpoint.auth_required else "")
             out.json_obj({
                 "command": "serve",
                 "ok": True,
                 "model": session.model_name,
                 "base_url": session.base_url,
                 "openai_base_url": session.openai_base_url,
+                "anthropic_base_url": endpoint.anthropic_base_url,
+                "model_id": endpoint.model,
+                "auth_required": bool(endpoint.auth_required),
+                "key_ids": list(endpoint.key_ids),
                 "pid": session.pid,
                 "config": session.config.to_dict(),
                 "attempts": int(getattr(session, "attempts", 1)),
                 "measured": dc_to_dict(measured) if measured is not None else None,
                 "recovery": list(getattr(session, "recovery_log", [])),
                 "notes": list(getattr(session, "notes", [])),
+                "connect": {
+                    "endpoint": redacted.to_dict(),
+                    "recipes": [r.to_dict()
+                                for r in connection_recipes(redacted)] if auth.gateway else [],
+                },
             })
         elif out.advanced:
             # Session.describe() is the full operator view: the status block, the recovery
@@ -1859,13 +3052,44 @@ def _cmd_serve(args: argparse.Namespace, out: Out, deps: Deps) -> int:
             # is why it belongs here and not in the default view.
             out.block(session.describe())
             out.line()
+            _print_connection(out, auth, endpoint, recipes)
             out.line("  Leave this running. Press Ctrl-C to stop it.")
         else:
-            out.block(_serve_block(session, measured, the_plan))
+            out.block(_serve_block(session, measured, the_plan, gateway=auth.gateway))
+            out.line()
+            _print_connection(out, auth, endpoint, recipes)
+            out.line("  Leave this running. Press Ctrl-C to stop it.")
         deps.hold(session)
     finally:
+        if auth.gateway:
+            # Before stop(), so a Ctrl-C that races the shutdown still removes the note rather than
+            # leaving a second terminal pointed at a port nothing answers on.
+            _remove_endpoint_record(deps)
         session.stop()
     return EXIT_OK
+
+
+def _print_connection(out: Out, auth: "_ServeAuth", endpoint: Endpoint,
+                      recipes: Sequence[Recipe]) -> None:
+    """The last thing ``serve`` prints, because it is the thing the user is there for.
+
+    With a front door: the endpoint, the model id, and the recipes — with the key inlined when
+    ForgeLoop legitimately holds one, which is exactly when it minted it moments ago (announced by
+    :func:`_mint_pending_key` before the launch, so it survives a launch that fails). Without one: a
+    single line naming ``--api-key``, because the endpoint the user has is ForgeLoop-only — it
+    speaks no Anthropic shape and it checks no key — and printing four SDK snippets for it would be
+    selling something that half works.
+
+    Nothing here reaches ``--json``: that path builds its recipes from an endpoint whose key has
+    been stripped first, and refuses to mint at all."""
+    if not auth.gateway:
+        out.line("  Other software (an editor plugin, an agent framework, anything with a base")
+        out.line("  URL and an API key) needs a key and the Anthropic shape as well:")
+        out.line("      forgeloop fleet serve <model> --api-key      # restart it with a front door")
+        out.line()
+        return
+    out.block(format_recipes(endpoint, recipes))
+    out.line()
 
 
 def _plan_or_fail(the_plan: Any, out: Out, command: str) -> Tuple[Optional[Any], Optional[int]]:
@@ -1971,20 +3195,364 @@ def _require_runtime(the_plan: Any, args: argparse.Namespace, out: Out, deps: De
     return None, True
 
 
-def _serve_question(the_plan: Any, download: int) -> str:
-    """The consent text: what will be spent, in bytes and in words, before it is spent."""
+@dataclass(frozen=True, repr=False)
+class _ServeAuth:
+    """What front door ``serve`` will put in front of the model, decided before anything is planned.
+
+    Frozen and built in exactly one place (:func:`_resolve_serve_auth`) so that every refusal in
+    this area happens at one moment — before a download, before a model load, before a port is
+    opened — and nothing downstream re-derives, for example, whether a LAN bind was authorized.
+    That mirrors :class:`forgeloop.fleet.session._GatewayOptions`, which enforces the same rules one
+    layer down; the duplication is deliberate, because a security gate that exists in one place is a
+    security gate that moves the day somebody refactors the other.
+
+    :attr:`minted_key` holds a plaintext for the few seconds between minting and printing. ``repr``
+    is overridden for the reason :class:`Endpoint` overrides it: a dataclass's generated ``repr`` is
+    how a credential ends up in a pytest diff or a logging call nobody wrote on purpose."""
+
+    #: Start a :class:`forgeloop.fleet.gateway.Gateway` at all. False = Batch-12 behaviour exactly.
+    gateway: bool = False
+    #: What the gateway verifies against: the real keystore, a :class:`_SelectedKeys` view of it, or
+    #: ``None`` for ``--no-auth``.
+    store: Optional[Any] = None
+    #: A plaintext minted in THIS run, to be printed once. ``""`` otherwise.
+    minted_key: str = ""
+    minted_id: str = ""
+    #: The user asked for authentication and holds no usable key, so one must be minted. Carried as
+    #: an intention rather than performed during resolution: see :func:`_mint_pending_key`.
+    needs_mint: bool = False
+    #: Public ids that will work. Safe to print, to log, to put in ``--json``.
+    key_ids: Tuple[str, ...] = ()
+    #: The bind address, or ``None`` for the session's loopback default.
+    host: Optional[str] = None
+    lan: bool = False
+
+    def __repr__(self) -> str:
+        return (f"_ServeAuth(gateway={self.gateway}, auth={self.store is not None}, "
+                f"host={self.host or '127.0.0.1'}, keys={len(self.key_ids)}, "
+                f"minted={'yes' if self.minted_key else 'no'})")
+
+
+def _serve_refusal(out: Out, message: str, *lines: str, **extra: Any) -> int:
+    """One refusal shape for this command: the JSON envelope, the error, then the explanation.
+
+    A separate function because the exposure refusals below are the ones a user is most likely to
+    meet while in a hurry, and they have to read as an explanation rather than as an obstruction —
+    which means the paragraph under them is not optional and should not be easy to forget."""
+    out.json_obj(_fail_payload("serve", message, **extra))
+    out.error(message)
+    for line in lines:
+        out.line(f"  {line}")
+    return EXIT_FAILED
+
+
+def _resolve_serve_auth(args: argparse.Namespace, out: Out,
+                        deps: Deps) -> Tuple[_ServeAuth, Optional[int]]:
+    """Turn ``--api-key`` / ``--no-auth`` / ``--lan`` into a decision, or into a refusal.
+
+    Runs **first**, before the planner, because every refusal here is knowable for free and the
+    alternative is telling somebody their flags do not make sense after a two-minute model load.
+
+    The four outcomes:
+
+    * **Nothing passed.** No gateway. Byte-for-byte the pre-Batch-14 command.
+    * **``--no-auth``.** A gateway with no authentication, on loopback only. This is a real request
+      — it adds the Anthropic shape to an endpoint that was already open to every process on the
+      machine — and it is opt-in precisely because it is indistinguishable, from the outside, from
+      forgetting to pass ``--api-key``.
+    * **``--api-key`` with no value.** Every key the user has issued. If they have none, one is
+      minted — not here, but by :func:`_mint_pending_key` after every other refusal has been
+      cleared, because a credential created for a serve that never happened is one nobody ever saw
+      the plaintext of. This function only records the intention.
+    * **``--api-key <id>`` (repeatable).** Only those keys, through :class:`_SelectedKeys`.
+
+    ``--lan`` is layered on top and refuses without authentication. That refusal is the most
+    important line in this function and it is not negotiable: an unauthenticated model server on a
+    network is a machine that will answer strangers' questions with the user's GPU."""
+    raw = getattr(args, "api_key", None)
+    no_auth = bool(getattr(args, "no_auth", False))
+    lan = bool(getattr(args, "lan", False))
+    # A bare ``--api-key`` appends the parser's ``const`` — an empty string, see build_parser — so
+    # the flag's PRESENCE is ``raw is not None`` and the named ids are the non-empty entries. The
+    # two are different questions: ``--api-key`` alone means "authenticate, against everything".
+    ids = [str(v).strip() for v in (raw or []) if str(v or "").strip()]
+    wants_auth = raw is not None
+
+    if lan and not wants_auth:
+        return _ServeAuth(), _serve_refusal(
+            out,
+            "--lan needs an API key, and there is none in this command",
+            "--lan makes this model reachable from every machine that can route to yours. Without",
+            "a key, anyone on that network could use your graphics card and read whatever the",
+            "model is asked — so ForgeLoop will not do it, and there is no flag that makes it.",
+            "",
+            "What to do: `forgeloop fleet key new`, then re-run this with --api-key.",
+            lan=True, authenticated=False)
+
+    if not wants_auth:
+        if no_auth:
+            return _ServeAuth(gateway=True), None
+        return _ServeAuth(), None
+
+    store = deps.key_store()
+
+    if ids:
+        selected, refusal = _select_keys(ids, store, out)
+        if refusal is not None:
+            return _ServeAuth(), refusal
+        active = selected.key_ids()
+        auth = _ServeAuth(gateway=True, store=selected, key_ids=tuple(active), lan=lan)
+    else:
+        usable = _usable_keys(store)
+        if not usable and out.json_mode:
+            # Minting prints a plaintext, and the one machine-readable document that may carry a
+            # key is `key new`'s. Refusing keeps that rule absolute instead of nearly true.
+            return _ServeAuth(), _serve_refusal(
+                out,
+                "no API keys have been issued, and --json will not mint one",
+                "A new key can only be read once, and this command's JSON document is not the",
+                "place ForgeLoop will put a credential. Run `forgeloop fleet key new --json`,",
+                "which exists to hand a caller exactly that, then serve with --api-key.",
+                authenticated=True, keys=0)
+        auth = _ServeAuth(gateway=True, store=store, needs_mint=not usable,
+                          key_ids=tuple(r.id for r in usable), lan=lan)
+
+    if lan:
+        address = deps.lan_ip()
+        if not address:
+            return _ServeAuth(), _serve_refusal(
+                out,
+                "ForgeLoop could not work out this machine's address on the network",
+                "--lan binds ONE named address so that what is published is exactly what was",
+                "printed. Without a name for it, the only alternative is binding every interface",
+                "on the machine — including ones you did not think about — which ForgeLoop will",
+                "not do on a guess. Check that you are on a network, or leave --lan off.",
+                lan=True)
+        auth = replace(auth, host=address)
+    return auth, None
+
+
+def _mint_pending_key(auth: _ServeAuth, out: Out, deps: Deps) -> _ServeAuth:
+    """Create the key ``--api-key`` implied, and print it, at the last possible moment.
+
+    **Why this is not done during resolution, where it would read more naturally.** A key can be
+    read once. If it were minted while the flags were being validated, every path that fails
+    afterwards — an unresolvable model, a refused download, a declined exposure prompt, a launch
+    that dies — would leave behind a real credential in the keystore whose plaintext nobody ever
+    saw. That is not a leak, it is worse in a quiet way: an entry in ``fleet key list`` that can
+    never be used and that the user has no reason to trust is theirs.
+
+    So minting happens here, after every refusal that can be reached without side effects, and the
+    announcement is printed **immediately** rather than saved for the connection block at the end.
+    That ordering is what makes the key survive a launch failure: by the time anything else can go
+    wrong, the user already has it on screen and in the keystore.
+
+    Returns the auth unchanged when nothing needed minting."""
+    if not auth.needs_mint:
+        return auth
+    record, plaintext = deps.key_store().create(SERVE_KEY_NAME)
+    out.line(f"There were no API keys on this machine, so ForgeLoop made one ({record.id}).")
+    out.line("THIS IS THE ONLY TIME IT WILL BE SHOWN — only a one-way hash of it is stored, so it")
+    out.line("cannot be printed again. Copy it now; it also appears in the setup below.")
+    out.line()
+    out.line(f"    {plaintext}")
+    out.line()
+    return replace(auth, minted_key=plaintext, minted_id=record.id, needs_mint=False,
+                   key_ids=tuple(sorted(set(auth.key_ids) | {record.id})))
+
+
+def _select_keys(ids: Sequence[str], store: Any, out: Out) -> Tuple[Any, Optional[int]]:
+    """Validate ``--api-key <id>`` values and wrap the store. ``(view, None)`` or ``(None, code)``.
+
+    Three refusals, each of which is a mistake somebody will actually make:
+
+    * **A plaintext key instead of an id.** Refused, and refused *loudly*, because the value has
+      already been typed into a shell and is therefore already in the shell history and visible to
+      every other process on the machine for the life of the command (``/proc/<pid>/cmdline`` on
+      Linux, one WMI call on Windows). ForgeLoop cannot un-leak it; what it can do is not compound
+      the mistake by accepting it, and tell the user to revoke it. The check is
+      :func:`forgeloop.fleet.keys.looks_like_api_key`, the same pattern the log scrubber uses, so
+      the two cannot drift apart.
+    * **A model reference.** ``serve --api-key Qwen/Qwen3-8B`` is the argument order trap:
+      ``--api-key`` takes an optional value, so a reference typed after it is swallowed as one. It
+      gets its own message instead of "no key with that id".
+    * **An id that is unknown, revoked or expired.** Named individually, because "one of your four
+      keys is revoked" is not something the user can act on."""
+    from forgeloop.fleet.keys import looks_like_api_key
+
+    known = {}
+    try:
+        for record in store.list(include_revoked=True):
+            known[str(record.id)] = record
+    except Exception as exc:  # noqa: BLE001 - an unreadable keystore refuses, never proceeds
+        return None, _serve_refusal(out, f"the keystore could not be read ({exc})")
+
+    for value in ids:
+        if looks_like_api_key(value):
+            return None, _serve_refusal(
+                out,
+                "--api-key takes a key ID, not the key itself",
+                "You have just put a working credential on a command line, where every other",
+                "process on this machine can read it and where your shell has already written it",
+                "to its history file. ForgeLoop will not accept it there.",
+                "",
+                "Revoke that key (`forgeloop fleet key revoke <id>`), mint another, and pass the",
+                "short id that `forgeloop fleet key list` shows.")
+        if is_model_reference(value):
+            return None, _serve_refusal(
+                out,
+                f"--api-key takes a key id; {value!r} looks like a model",
+                "--api-key's value is optional, so a model reference written after it is read as",
+                "the key id. Put the model first: `forgeloop fleet serve <model> --api-key`.")
+        if value not in known:
+            return None, _serve_refusal(
+                out, f"no key with id {value!r}",
+                "`forgeloop fleet key list` shows the ids you have issued.")
+        record = known[value]
+        try:
+            if not record.is_usable():
+                return None, _serve_refusal(
+                    out, f"key {value} is {_key_status(record)} and would authenticate nothing",
+                    "Pick a key that is still active, or mint one with `forgeloop fleet key new`.")
+        except Exception:  # noqa: BLE001 - a record that will not answer is not trusted
+            return None, _serve_refusal(out, f"key {value} could not be checked")
+    return _SelectedKeys(store, ids), None
+
+
+def _confirm_exposure(args: argparse.Namespace, out: Out, deps: Deps,
+                      auth: _ServeAuth) -> Optional[int]:
+    """Say exactly what a routable bind publishes, then ask. ``None`` to proceed, an exit code not to.
+
+    Loopback needs no ceremony and gets none — this returns immediately. Anything routable gets the
+    whole paragraph BEFORE the socket exists, because a warning printed after the fact is a record.
+
+    ``--yes`` skips the question and not the paragraph: the text still goes to the chatter stream,
+    so a scripted run leaves the same evidence an interactive one does. That is the same rule the
+    download consent follows, and it is what makes "I didn't know it was on the network" not a
+    thing that can happen quietly."""
+    if not auth.lan or not auth.host:
+        return None
+    port = int(getattr(args, "port", 0) or 0)
+    where = f"{auth.host}:{port}" if port else f"{auth.host} on a port chosen by the system"
+    ids = ", ".join(auth.key_ids) or "none"
+    notice = "\n".join([
+        "ForgeLoop is about to publish this model on your network.",
+        f"  It will listen on            {where}",
+        "  Who can reach it             every machine that can route to that address — other",
+        "                               computers, phones, and anything else on the same network,",
+        "                               including a guest network if this machine is on one",
+        "  What they can do with it     use your graphics card, and read whatever anyone asks it",
+        f"  What they need               one of these API keys: {ids}",
+        "  How it travels               plain HTTP. There is no encryption here, so the key and",
+        "                               every prompt and answer cross the network in the clear and",
+        "                               anyone able to watch that network can read and reuse them",
+        "",
+        "  Only do this on a network you control, and revoke the key when you are done:",
+        "      forgeloop fleet key revoke <id>",
+    ])
+    if getattr(args, "yes", False):
+        out.note(notice)
+        return None
+    out.line(notice)
+    if not deps.ask("Publish it on the network?"):
+        return _declined(out, "serve", lan=True, host=auth.host)
+    return None
+
+
+def _serve_endpoint(session: Any, auth: _ServeAuth) -> Endpoint:
+    """Everything a recipe needs, read off the live session. The single source for both renderings.
+
+    The model id comes from :func:`forgeloop.fleet.gateway.server.normalize_model_id` applied to the
+    config's model path, which is *the same function the gateway's own* ``GET /v1/models`` *uses* —
+    so the name this recipe tells a client to send is the name that endpoint will list. Falling back
+    to the session's display name keeps that true for a runtime whose model path is not a file, and
+    an import failure falls back too rather than taking down a working serve.
+
+    ``key_ids`` is read from the session (which re-reads the keystore, so a key revoked from another
+    terminal is already gone) and falls back to what ``serve`` selected."""
+    try:
+        from forgeloop.fleet.gateway.server import normalize_model_id
+
+        model_id = normalize_model_id(str(getattr(session.config, "model_path", "") or ""))
+    except Exception:  # noqa: BLE001 - an optional import must not break a running server's report
+        model_id = ""
+    if not model_id:
+        model_id = str(getattr(session, "model_name", "") or "")
+
+    live_ids: Tuple[str, ...] = ()
+    getter = getattr(session, "key_ids", None)
+    if callable(getter):
+        try:
+            live_ids = tuple(str(i) for i in getter())
+        except Exception:  # noqa: BLE001
+            live_ids = ()
+
+    openai_url = str(getattr(session, "openai_base_url", "") or "")
+    host, port = _split_authority(openai_url)
+    auth_required = bool(getattr(session, "auth_required", auth.store is not None))
+    exposure = ""
+    gateway = getattr(session, "gateway", None)
+    notice = getattr(gateway, "exposure_notice", None)
+    if callable(notice):
+        try:
+            exposure = str(notice())
+        except Exception:  # noqa: BLE001
+            exposure = ""
+    return Endpoint(
+        openai_base_url=openai_url,
+        anthropic_base_url=str(getattr(session, "anthropic_base_url", "") or ""),
+        model=model_id,
+        host=host,
+        port=port,
+        auth_required=auth_required,
+        key_ids=live_ids or auth.key_ids,
+        api_key=auth.minted_key,
+        key_hint="" if auth.minted_key or not auth_required else _LOST_KEY_HINT,
+        exposure=exposure,
+    )
+
+
+def _split_authority(url: str) -> Tuple[str, int]:
+    """``http://127.0.0.1:53411/v1`` -> ``("127.0.0.1", 53411)``. ``("", 0)`` when it will not parse.
+
+    Used only to fill in the endpoint record so a second terminal can probe the port. A URL that
+    does not parse yields a host nothing will probe, which reads as "not reachable" — the safe
+    direction for a line that otherwise claims a dead endpoint is alive."""
+    import urllib.parse
+
+    try:
+        parsed = urllib.parse.urlsplit(str(url or ""))
+        return str(parsed.hostname or ""), int(parsed.port or 0)
+    except (ValueError, TypeError):
+        return "", 0
+
+
+def _serve_question(the_plan: Any, download: int, auth: Optional[_ServeAuth] = None) -> str:
+    """The consent text: what will be spent, in bytes and in words, before it is spent.
+
+    The address line changes when there is a front door, because the plan's host and port are then
+    the model server's *loopback* address behind the gateway rather than the address a client will
+    use — and the gateway's own port is not known until it has bound one. Naming the wrong address
+    in a consent prompt is a small lie that costs somebody a debugging session, so it says what is
+    true at this moment instead."""
     name = the_plan.display_name or "this model"
     parts = [f"ForgeLoop is about to start {name} on this machine."]
     if download > 0:
         parts.append(f"  It will first download {fmt_bytes(download)}, once.")
     else:
         parts.append("  Nothing needs downloading — the files are already here.")
-    if the_plan.config is not None:
+    if auth is not None and auth.gateway:
+        where = auth.host or "this machine only"
+        guard = "behind an API key" if auth.store is not None or auth.needs_mint else "with NO key"
+        parts.append(f"  It will be reachable on {where}, {guard}; the exact address is printed "
+                     f"once it is up.")
+    elif the_plan.config is not None:
         parts.append(f"  It will listen on http://{the_plan.config.host}:{the_plan.config.port}")
     return "\n".join(parts)
 
 
-def _serve_block(session: Any, measured: Optional[BenchmarkResult], the_plan: Any) -> str:
+def _serve_block(session: Any, measured: Optional[BenchmarkResult], the_plan: Any, *,
+                 gateway: bool = False) -> str:
     """The running-server report for the DEFAULT view: the endpoint, the speed, how to use it.
 
     Written here rather than delegated to :meth:`forgeloop.fleet.session.Session.describe`, which
@@ -1993,7 +3561,13 @@ def _serve_block(session: Any, measured: Optional[BenchmarkResult], the_plan: An
 
     The speed line carries its provenance either way — "measured" when something timed it in this
     session, "estimated" when the number is still the planner's arithmetic — because a served
-    endpoint that reports an estimate as a fact is exactly the lie this repo refuses to tell."""
+    endpoint that reports an estimate as a fact is exactly the lie this repo refuses to tell.
+
+    ``gateway`` only changes one word: with a front door the endpoint named here is the gateway's,
+    which is not only for ForgeLoop, so the label stops saying it is. The connection recipes are NOT
+    built here — :func:`_print_connection` writes them after this block, so that the last thing on
+    the screen is the thing the user came for. This function no longer ends with the "leave this
+    running" line for the same reason; ``_cmd_serve`` prints it last, once, in every view."""
     if measured is not None and measured.decode_tps > 0:
         speed = f"{_speed_phrase(measured.decode_tps)} (measured just now)"
     else:
@@ -2004,7 +3578,7 @@ def _serve_block(session: Any, measured: Optional[BenchmarkResult], the_plan: An
     lines = [
         f"{session.model_name} is running on this machine.",
         "",
-        f"  Point ForgeLoop at   {url}",
+        (f"  Endpoint             {url}" if gateway else f"  Point ForgeLoop at   {url}"),
         f"  Speed                {speed}",
         f"  Keeps in view        {int(session.config.context):,} tokens at a time",
     ]
@@ -2021,8 +3595,6 @@ def _serve_block(session: Any, measured: Optional[BenchmarkResult], the_plan: An
         "  To use it from an agent role, in configs/models.fleet.yaml:",
         "      provider: fleet",
         f"      base_url: {url}",
-        "",
-        "  Leave this running. Press Ctrl-C to stop it.",
     ]
     return "\n".join(lines)
 
@@ -3375,12 +4947,19 @@ class Check:
 
 
 def doctor_checks(*, deps: Optional[Deps] = None) -> List[Check]:
-    """The fleet's four diagnostics: server, GPU, usable memory, writable cache.
+    """The fleet's diagnostics: server, GPU, usable memory, writable cache, keys, live endpoint.
 
     Kept here rather than in :mod:`forgeloop.ui` so the facts live next to the code that knows
     them, and so ``forgeloop doctor`` pays for a hardware detection only in the one place that
     asked for one. Never raises: every probe is individually wrapped and a probe that fails
-    produces a ``warn`` line naming the failure, which is more useful than a traceback."""
+    produces a ``warn`` line naming the failure, which is more useful than a traceback.
+
+    **Batch 14 adds two lines and no new vocabulary.** "You have issued no API keys" is a ``warn``,
+    because the fleet works without one and the user will want one the moment they try to point
+    anything else at it. "Nothing is being served right now" is a ``pass``, because it is a
+    statement about what the user has chosen to run and not a fault — doctor's job is to find what
+    is broken, and a server nobody started is not broken. A *stale* endpoint record IS a ``warn``:
+    something wrote it and then died, and a second terminal is being told to dial a dead port."""
     d = deps if deps is not None else Deps()
     checks: List[Check] = []
 
@@ -3441,17 +5020,108 @@ def doctor_checks(*, deps: Optional[Deps] = None) -> List[Check]:
         checks.append(Check("pass", f"fleet cache writable: {root}") if ok else
                       Check("fail", f"fleet cache NOT writable: {root} - nothing can be "
                                     f"downloaded there"))
+
+    checks.append(_doctor_keys(d))
+    checks.append(_doctor_endpoint(d))
+    residue = _doctor_abandoned_key_files(d)
+    if residue is not None:
+        checks.append(residue)
     return checks
 
 
+def _doctor_abandoned_key_files(d: Deps) -> Optional[Check]:
+    """Are there plaintext keys on disk for model servers that are no longer running?
+
+    ``Session.stop()`` removes the ``--api-key-file`` on every orderly end. A disorderly one —
+    ``taskkill /F``, a power cut, an OOM kill — leaves it, and until Batch 14's sweep nothing ever
+    removed it: the run directory sits outside the cache subdirs ``fleet cache clear`` owns.
+
+    The sweep runs on the next ``fleet serve``, which is the right place for the cleanup but the
+    wrong place for the *report*: a user whose machine crashed may not serve again for weeks, and
+    ``doctor`` is the command they run when something feels wrong. Reported rather than deleted
+    here, because ``doctor`` is a diagnostic and a diagnostic that silently changes the thing it is
+    diagnosing is a diagnostic nobody can trust — the fix names the command that does it.
+
+    Returns ``None`` when there is nothing to say, so the clean case adds no line to a report whose
+    value is that every line in it matters."""
+    try:
+        from forgeloop.fleet.runtimes.llamacpp import (
+            API_KEY_DIR,
+            API_KEY_FILE_PREFIX,
+            API_KEY_FILE_SUFFIX,
+        )
+
+        directory = d.root() / API_KEY_DIR
+        stale = sorted(directory.glob(f"{API_KEY_FILE_PREFIX}*{API_KEY_FILE_SUFFIX}"))
+    except Exception:  # noqa: BLE001 - a diagnostic never raises, and never blocks the report
+        return None
+    if not stale:
+        return None
+    return Check("warn", f"leftover credentials: {len(stale)} plaintext key file(s) in {directory} "
+                         f"from a model server that did not shut down cleanly. They are only useful "
+                         f"to something that can already read your files, but they should not be "
+                         f"there - the next `forgeloop fleet serve` removes any older than a day, "
+                         f"or delete them by hand")
+
+
+def _doctor_keys(d: Deps) -> Check:
+    """Does this machine hold a usable API key for its local endpoint?
+
+    Counts only keys that authenticate *right now*: a revoked or expired record is evidence, not a
+    credential, and reporting three keys when all three are revoked would send somebody looking for
+    a network problem."""
+    try:
+        store = d.key_store()
+        usable = _usable_keys(store)
+        total = len(store.list(include_revoked=True))
+    except Exception as exc:  # noqa: BLE001 - a diagnostic never raises
+        return Check("warn", f"endpoint keys: the keystore could not be read ({exc})")
+    if usable:
+        extra = f" ({total - len(usable)} revoked or expired)" if total > len(usable) else ""
+        return Check("pass", f"endpoint keys: {len(usable)} usable API key(s) issued{extra}")
+    if total:
+        return Check("warn", f"endpoint keys: {total} issued, none still usable - "
+                             "`forgeloop fleet key new` mints a working one")
+    return Check("warn", "endpoint keys: none issued - `forgeloop fleet key new` mints one, and "
+                         "you need one before other software (or another machine) can use a local "
+                         "model")
+
+
+def _doctor_endpoint(d: Deps) -> Check:
+    """Is a local endpoint being served, and is it actually answering?
+
+    Reads the note ``serve`` leaves behind and then **probes the port**, because the note is a hint:
+    a process killed outright never gets to remove it. The three outcomes are "nothing recorded"
+    (pass, and normal), "recorded and answering" (pass), and "recorded and dead" (warn, because
+    ``forgeloop fleet connect`` is currently handing somebody a port that will refuse them)."""
+    try:
+        record = _read_endpoint_record(d)
+    except Exception as exc:  # noqa: BLE001
+        return Check("warn", f"local endpoint: the record could not be read ({exc})")
+    if record is None:
+        return Check("pass", "local endpoint: none being served right now - "
+                             "`forgeloop fleet serve <model> --api-key` starts one that other "
+                             "software can use")
+    host = str(record.get("host") or "")
+    port = int(record.get("port") or 0)
+    url = str(record.get("openai_base_url") or f"http://{host}:{port}")
+    guard = "with an API key" if record.get("auth_required") else "with NO API key"
+    if d.reachable(host, port):
+        return Check("pass", f"local endpoint: serving at {url} ({guard})")
+    return Check("warn", f"local endpoint: {url} is recorded but nothing answers there - the "
+                         f"server that wrote it has stopped, and `forgeloop fleet connect` is "
+                         f"still printing that address")
+
+
 def status_summary(*, deps: Optional[Deps] = None) -> str:
-    """One line for ``forgeloop status``: what is cached, and whether it was tuned HERE.
+    """One line for ``forgeloop status``: what is cached, whether it was tuned HERE, and key count.
 
     Cheap by construction, and deliberately so: it walks the models directory (a handful of
-    ``stat`` calls) and reads one small JSON file. It profiles the hardware ONLY when the config
+    ``stat`` calls) and reads two small JSON files. It profiles the hardware ONLY when the config
     store already has entries — the fingerprint is the only way to answer "for this machine", and a
     user who has never used the fleet should not pay a hardware detection for a status line that
-    would say "none" either way."""
+    would say "none" either way. The key count added in Batch 14 keeps that promise: it is one read
+    of ``keys.json``, it counts only keys that still authenticate, and it never names one."""
     d = deps if deps is not None else Deps()
     try:
         root = d.root()
@@ -3476,7 +5146,14 @@ def status_summary(*, deps: Optional[Deps] = None) -> str:
                      else f"{len(entries)} tuned configuration(s), none for this machine")
         except Exception:  # noqa: BLE001
             tuned = f"{len(entries)} tuned configuration(s) (machine not identified)"
-    return f"fleet: {cached}; {tuned}"
+
+    try:
+        active = len(_usable_keys(d.key_store()))
+    except Exception:  # noqa: BLE001 - a status line never fails over an optional fact
+        keys_phrase = "API keys unknown"
+    else:
+        keys_phrase = (f"{active} active API key(s)" if active else "no API keys issued")
+    return f"fleet: {cached}; {tuned}; {keys_phrase}"
 
 
 # =============================================================================================
@@ -3564,8 +5241,94 @@ def build_parser() -> argparse.ArgumentParser:
                        help="feasibility over everything — accept a slow option rather than none")
     serve.add_argument("--no-bench", action="store_true",
                        help="skip the short measurement after launch (speed stays an estimate)")
-    serve.add_argument("--port", type=int, default=None, help="listen on this port")
+    serve.add_argument("--port", type=int, default=None,
+                       help="listen on this port (the port clients connect to; with --api-key that "
+                            "is the front door's port and the model stays behind it on loopback)")
+    # Mutually exclusive so argparse itself rejects `--api-key --no-auth`, which is a contradiction
+    # rather than a precedence question: there is no defensible answer to "require a key and do not".
+    door = serve.add_mutually_exclusive_group()
+    # `const=""` and not the default `const=None` for a reason that is invisible and load-bearing:
+    # argparse decides an option was "seen" by `value is not action.default`, so a bare `--api-key`
+    # appending None (the default) would NOT register, and `--api-key --no-auth` would sail past the
+    # mutually-exclusive check into a serve that requires a key and does not. An empty string reads
+    # as "no id named", which is exactly what a bare flag means, and it registers.
+    door.add_argument("--api-key", nargs="?", action="append", default=None, const="", metavar="ID",
+                      help="require an API key. Repeat with key IDs (from `forgeloop fleet key "
+                           "list`) to accept only those; pass it bare to accept every key you have "
+                           "issued. Never pass the key itself — a command line is readable by every "
+                           "process on this machine")
+    door.add_argument("--no-auth", action="store_true",
+                      help="serve the OpenAI AND Anthropic shapes with NO key. Loopback only, and "
+                           "every process on this machine can then use the model")
+    serve.add_argument("--lan", action="store_true",
+                       help="make it reachable from other machines on your network. Requires "
+                            "--api-key, prints exactly what is being published, and asks first")
     serve.set_defaults(func=_cmd_serve)
+
+    # `keys` is accepted as an alias because sibling modules' docstrings and error messages spell it
+    # both ways, and a user who reads "run `forgeloop fleet keys create`" in a refusal should not
+    # then be told there is no such command. `create` aliases `new` for the same reason.
+    # NOTE: `common` is attached to the four ACTION parsers below and not to this one. Attaching it
+    # to both would let `fleet key --json list` parse and then silently lose the flag: argparse
+    # copies a subparser's defaults over the parent namespace, so the inner parser's `json_out=False`
+    # would overwrite the outer parser's True. One level, one place, no surprise.
+    key = sub.add_parser(
+        "key", aliases=["keys"],
+        help="issue, list, revoke and inspect the API keys for the local endpoint",
+        description="API keys for this machine's local model endpoint. ForgeLoop stores a SHA-256 "
+                    "hash of each key and never the key itself, so `new` is the only command that "
+                    "can ever print one — `list` and `show` are metadata only, in --json as well "
+                    "as on screen. That asymmetry is arithmetic, not policy: there is no path from "
+                    "a hash back to a key.")
+    # `fleet_command` is normalized here so the `keys` alias reports itself as `key` in --json and
+    # in error payloads; `func`/`key_action` cover `fleet key` with no verb, which prints usage.
+    key.set_defaults(func=_cmd_key, fleet_command="key", key_action="")
+    key_sub = key.add_subparsers(dest="key_action")
+
+    key_new = key_sub.add_parser(
+        "new", parents=[common], aliases=["create"], help="mint a key (shown once, then never again)",
+        description="Mints a key, prints it ONCE, and stores only its hash. With --json the "
+                    "plaintext IS in the document, because a caller asking for machine-readable "
+                    "output has nowhere else to get the thing they just created; no other command "
+                    "in ForgeLoop puts a key in --json.")
+    key_new.add_argument("--name", default="", metavar="N",
+                         help="what this key is for, e.g. \"opencode on the laptop\"")
+    key_new.add_argument("--expires", type=float, default=None, metavar="DAYS",
+                         help="stop accepting it after this many days (default: it does not expire)")
+    key_new.set_defaults(func=_cmd_key, key_action="new")
+
+    key_list = key_sub.add_parser(
+        "list", parents=[common], help="every key you have issued: id, name, dates, status",
+        description="Metadata only. The keys themselves are stored as hashes and cannot be listed, "
+                    "here or in --json. Revoked keys are shown so an incident leaves a trail.")
+    key_list.set_defaults(func=_cmd_key, key_action="list")
+
+    key_revoke = key_sub.add_parser(
+        "revoke", parents=[common], help="stop a key working (effective on the next request)",
+        description="Takes the short public id, not the key. Effective immediately — the endpoint "
+                    "re-reads the keystore on every request, so nothing needs restarting.")
+    key_revoke.add_argument("key_id", help="the id from `forgeloop fleet key list`")
+    key_revoke.set_defaults(func=_cmd_key, key_action="revoke")
+
+    key_show = key_sub.add_parser(
+        "show", parents=[common], help="one key's dates, status and usage (never the key)",
+        description="Metadata only, in --json as well. If you have lost the key, this cannot give "
+                    "it back — revoke it and mint another.")
+    key_show.add_argument("key_id", help="the id from `forgeloop fleet key list`")
+    key_show.set_defaults(func=_cmd_key, key_action="show")
+
+    connect = sub.add_parser(
+        "connect", parents=[common],
+        help="copy-pasteable setup for whatever you want to point at the running model",
+        description="Prints the base URL, the model id and working snippets for the OpenAI SDK, "
+                    "the Anthropic SDK, curl and the environment variables nearly everything else "
+                    "reads — with the real host and port of whatever `forgeloop fleet serve` is "
+                    "running. It cannot fill in your key: ForgeLoop stores only a hash of it.")
+    connect.add_argument("--tool", default=None, metavar="NAME",
+                         help="just one recipe: " + ", ".join(RECIPE_TOOLS) + ". Any other name "
+                              "prints the environment-variable form, because ForgeLoop will not "
+                              "invent a config format it cannot check")
+    connect.set_defaults(func=_cmd_connect)
 
     rec = sub.add_parser("recommend", parents=[common],
                          help="which models this machine can actually run well")

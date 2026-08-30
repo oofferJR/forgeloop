@@ -35,7 +35,34 @@ configuration and tried again.
    :attr:`~forgeloop.fleet.runtimes.base.RuntimeHandle.openai_base_url` so there is exactly one
    place that knows it.
 
-4. **Status that distinguishes measured from estimated.** :meth:`Session.status` reports a decode
+4. **The front door, when one is asked for.** ``start(..., gateway=True)`` puts
+   :class:`forgeloop.fleet.gateway.Gateway` in front of the runtime: one authenticated endpoint that
+   speaks both the OpenAI shape (``/v1/chat/completions``) and the Anthropic shape
+   (``/v1/messages``), so an editor plugin, an agent framework or anything built on either SDK can
+   be pointed at a local model with the two things it already knows how to take — a base URL and an
+   API key. Three orderings in this module make that safe rather than merely working, and each of
+   them is a failure this package has to be able to survive:
+
+   * **The gateway starts LAST**, after the upstream is healthy and after any tuning. The gateway's
+     upstream is fixed at construction (that is what stops it being an open forward proxy), and
+     tuning *relaunches* the server on a possibly different port — so a gateway started before the
+     tuner would end up pointing at a dead one.
+   * **A gateway that cannot bind stops the upstream** before it raises. A failure that leaves an
+     orphaned llama-server holding several gigabytes of VRAM costs the user their GPU until they
+     find the process, which is a far worse outcome than the port conflict that caused it.
+   * **:meth:`Session.stop` tears the gateway down BEFORE the runtime**, in a ``finally``, so no
+     thread and no listening socket outlives the model it was fronting — and the runtime is stopped
+     even if the gateway's own shutdown misbehaves.
+
+   Defence in depth goes with it: when the gateway is enabled ForgeLoop mints a **separate**
+   internal key, writes it 0600 to a ``--api-key-file`` (never ``--api-key`` — a command line is
+   readable by every other process on the machine), and llama-server then refuses anything that does
+   not carry it. That protects the upstream **even if the gateway is bypassed** — another process on
+   this machine can dial the loopback port directly, and without the file it would be served. It is
+   a *second* lock, not the primary one: llama-server reads that file once at startup, so revocation
+   is immediate at the gateway and only takes effect here on a restart.
+
+5. **Status that distinguishes measured from estimated.** :meth:`Session.status` reports a decode
    rate with a ``basis`` field: ``"measured"`` when a benchmark ran in this session,
    ``"estimated"`` when the number is the planner's arithmetic, ``"unknown"`` when there is
    neither. Context occupancy and memory come from the running process — the server's own metrics
@@ -61,11 +88,24 @@ a connection pool — it starts one server, and concurrency is the server's busi
 * Recovery reacts to what the server PRINTED. A runtime that dies silently classifies as
   ``UNKNOWN`` and gets the generic ladder, which is the right conservative behaviour and is also
   the reason the log tail travels on every :class:`~forgeloop.fleet.runtimes.base.LaunchError`.
+* The gateway is **off by default**, and with it off nothing here has changed: one unauthenticated
+  server on ``127.0.0.1``, exactly as before. That is not a security posture, it is the status quo,
+  and it is only defensible because the port is loopback.
+* ``stop()`` removes the ``--api-key-file`` on the way out, but ``unlink`` deletes a directory
+  entry, not the bytes on the medium. The mitigation that does not depend on the filesystem is that
+  the key in it is one ForgeLoop minted for that session and nothing else accepts it afterwards.
+* A session that is never stopped (a killed process, a crashed interpreter) leaves that file behind.
+  It is 0600 inside a 0700 directory under the fleet cache, it names no path but its own, and the
+  key it holds died with the server — but it is litter, and ``forgeloop fleet`` should sweep
+  ``<cache>/run`` on a later start.
 
 PURE STDLIB.
 """
 from __future__ import annotations
 
+import hmac
+import inspect
+import logging
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -75,6 +115,7 @@ from forgeloop.fleet import autotune as autotune_mod
 from forgeloop.fleet import bench as bench_mod
 from forgeloop.fleet import cache as cache_mod
 from forgeloop.fleet import download as download_mod
+from forgeloop.fleet import keys as keys_mod
 from forgeloop.fleet import memory as memory_mod
 from forgeloop.fleet import plan as plan_mod
 from forgeloop.fleet import quant as quant_mod
@@ -90,8 +131,13 @@ from forgeloop.fleet.types import (
 )
 from forgeloop.fleet.util import fmt_bytes, fmt_tps, human_duration
 
+LOG = logging.getLogger("forgeloop.fleet.session")
+
 __all__ = [
+    "DEFAULT_GATEWAY_HOST",
     "DEFAULT_MAX_LAUNCH_ATTEMPTS",
+    "MIN_SUPPLIED_KEY_CHARS",
+    "EphemeralKeyStore",
     "Session",
     "SessionStatus",
     "ensure_model",
@@ -115,6 +161,24 @@ _RATE_METRIC_KEYS: Tuple[str, ...] = ("predicted_tokens_seconds", "decoded_token
 #: The metric naming the fraction of the KV cache in use. Same rule: present or absent, never zero.
 _KV_USAGE_KEY: str = "kv_cache_usage_ratio"
 
+#: The only address a session will bind a gateway to unless told otherwise, in words rather than by
+#: omission: **this machine and nothing else**. Anything routable needs ``allow_remote=True`` AND at
+#: least one key, and :func:`start` says so before it refuses.
+DEFAULT_GATEWAY_HOST: str = "127.0.0.1"
+
+#: Floor on the length of a **caller-supplied** plaintext key, in characters. A **documented prior,
+#: not a measurement**: it is roughly the point below which a key is a password, and a password on
+#: an endpoint that answers as fast as a local model is guessable at leisure by anything that can
+#: reach the port. ForgeLoop's own keys (:func:`forgeloop.fleet.keys.generate`) are 46 characters
+#: carrying 256 bits, so this floor never fires on them; it exists for the caller who passes a
+#: string they typed. It is a floor on *length*, which is all a receiving function can check — it
+#: cannot tell ``correcthorsebattery`` from 19 random characters, and does not pretend to.
+MIN_SUPPLIED_KEY_CHARS: int = 16
+
+#: The label on the internal key ForgeLoop mints for the upstream. It never reaches a keystore file
+#: (it is not issued to anybody), so this is only ever seen in a note or a log line.
+UPSTREAM_KEY_NAME: str = "forgeloop fleet upstream lock (this session only)"
+
 #: The ``-00002-of-00005`` shard marker is owned by :mod:`forgeloop.fleet.quant`, which exposes the
 #: position/width-aware :func:`~forgeloop.fleet.quant.shard_name` this module needs. It was once
 #: re-declared here, one digit-class stricter than the owner: the hub happily grouped a hand-rolled
@@ -122,6 +186,150 @@ _KV_USAGE_KEY: str = "kv_cache_usage_ratio"
 #: returned part 1 for EVERY index and the "download the whole set" path fetched part 1 three times
 #: and parts 2 and 3 never. Nothing downstream could see it — the reconstructed files carry explicit
 #: shard fields, so the completeness check called the set whole.
+
+
+# =============================================================================================
+# Keys held for the life of one session
+# =============================================================================================
+def _printable_key_id(identifier: str) -> bool:
+    """May this key id be shown? A backstop against a keystore that used the key as its own id.
+
+    Not a normal path: both stores in this package derive an id by hashing the digest, so nothing
+    here can produce a key-shaped one. It exists because a key id reaches a terminal, a log line and
+    ``--json``, and a credential in one of those is a credential in all three — and
+    :meth:`Session.key_ids` accepts *any* object with a keystore's shape, including one somebody
+    else wrote. :func:`forgeloop.fleet.keys.looks_like_api_key` owns the pattern, so this cannot
+    drift from the scanner that finds a leaked key elsewhere.
+
+    Empty ids are dropped too: an id nobody can revoke with is noise in a table."""
+    if not identifier:
+        return False
+    if keys_mod.looks_like_api_key(identifier):
+        LOG.warning("session: a keystore returned a key-shaped id; it was not printed. A key id "
+                    "must not be derived from the key itself")
+        return False
+    return True
+
+
+def _clean_supplied_key(value: Any, index: int) -> str:
+    """Validate one caller-supplied plaintext key. Returns it; raises without ever echoing it.
+
+    Three refusals, in the order a mistake is likely to be made: something that is not a string (a
+    caller passed an :class:`~forgeloop.fleet.keys.ApiKey` record, which holds only a digest and
+    cannot produce a key), something empty or whitespace, and something shorter than
+    :data:`MIN_SUPPLIED_KEY_CHARS`. Control characters are refused too — they would survive into a
+    ``--api-key-file`` line and forge or truncate an entry there.
+
+    **No message here contains the value.** An exception string ends up in a log, a traceback, a bug
+    report and an LLM transcript, and :mod:`forgeloop.fleet.keys` makes the same promise about the
+    same class of function; a length and a position say everything the caller needs."""
+    if isinstance(value, keys_mod.ApiKey):
+        raise FleetError(
+            f"api_keys[{index}] is an ApiKey record, not a key. The keystore holds only a hash and "
+            "cannot recover the plaintext — pass the string KeyStore.create() returned, or pass the "
+            "KeyStore itself as api_keys= and let the gateway verify against it")
+    if not isinstance(value, str):
+        raise FleetError(
+            f"api_keys[{index}] is a {type(value).__name__}; each key must be the plaintext string")
+    text = value.strip()
+    if not text:
+        raise FleetError(f"api_keys[{index}] is empty")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise FleetError(
+            f"api_keys[{index}] contains a control character; a newline in a key forges a second "
+            "entry in llama.cpp's --api-key-file and a tab or return silently changes the key")
+    if len(text) < MIN_SUPPLIED_KEY_CHARS:
+        raise FleetError(
+            f"api_keys[{index}] is {len(text)} characters; ForgeLoop will not put a key shorter "
+            f"than {MIN_SUPPLIED_KEY_CHARS} in front of a model server, because anything that can "
+            f"reach the port can guess it. `forgeloop fleet keys create` mints a real one")
+    return text
+
+
+class EphemeralKeyStore:
+    """The keys one session accepts, held as digests, for as long as the process lives.
+
+    This is the small sibling of :class:`forgeloop.fleet.keys.KeyStore`, and the difference is
+    exactly one thing: **there is no file**. It exists for the caller who wants a running,
+    authenticated endpoint for the life of a script or a test without touching the user's keystore —
+    ``start(gateway=True, api_keys=["fl-..."])``. Anything that needs keys to *survive* the process,
+    or to be revoked while it runs, wants the real ``KeyStore``: pass one as ``api_keys`` and it is
+    used directly.
+
+    What it keeps from the real store, because the alternative is a test double that models the
+    insecure version of a contract and then gets copied:
+
+    * **Only digests.** The plaintexts are hashed in ``__init__`` and the strings are not retained
+      on the instance. A repr, a traceback or a ``vars()`` of this object yields nothing usable.
+    * **:func:`hmac.compare_digest`, exactly once per record, with no early exit.** Same shape as
+      :meth:`forgeloop.fleet.keys.KeyStore.verify` and for the same reason: the number of
+      comparisons must not depend on which key was presented.
+    * **Fail closed.** An empty key list is a construction error, never a store that accepts
+      everything.
+
+    **Honest limits.** Revocation means stopping the session — there is nothing to write a
+    ``revoked_at`` to. There is no ``record_usage``, so the gateway's per-key counters live only in
+    its own memory (it checks for the method and skips it when absent). And an id here is derived
+    the same way the real store derives one (:func:`forgeloop.fleet.keys.key_id_for`), so the same
+    key has the same id in both — which is what makes ``fleet keys list`` and a session's status
+    line talk about the same thing."""
+
+    def __init__(self, plaintexts: Sequence[str], *, now: Optional[float] = None,
+                 label: str = "session key") -> None:
+        moment = time.time() if now is None else float(now)
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment))
+        records: List[keys_mod.ApiKey] = []
+        seen: set = set()
+        for index, item in enumerate(plaintexts):
+            digest = keys_mod.key_digest(_clean_supplied_key(item, index))
+            if digest in seen:
+                continue
+            seen.add(digest)
+            records.append(keys_mod.ApiKey(
+                id=keys_mod.key_id_for(digest),
+                name=f"{label} {len(records) + 1}",
+                key_hash=digest,
+                created_at=stamp,
+            ))
+        if not records:
+            raise FleetError(
+                "an authenticated gateway needs at least one key; ForgeLoop will not start one that "
+                "accepts every request while claiming to require a key")
+        self._records: Tuple[keys_mod.ApiKey, ...] = tuple(records)
+
+    def __repr__(self) -> str:
+        return f"EphemeralKeyStore({len(self._records)} key(s): {', '.join(self.key_ids())})"
+
+    def verify(self, presented: Any) -> Optional[keys_mod.ApiKey]:
+        """The record for a presented string, or ``None``. Hashes first, compares every record.
+
+        The loop has no ``break`` and no ``return``, and the ``&`` is not an ``and``: a bitwise
+        operation on two bools does not short-circuit, so an early match does not change the work
+        done on the records after it. See :meth:`forgeloop.fleet.keys.KeyStore.verify` for the full
+        argument, including what this does *not* claim to be (constant time in CPython, which no
+        Python function is)."""
+        digest = keys_mod.key_digest(presented)
+        matched: Optional[keys_mod.ApiKey] = None
+        for record in self._records:
+            hit = hmac.compare_digest(record.key_hash, digest)
+            matched = record if (hit & (matched is None)) else matched
+        return matched
+
+    def list(self, *, include_revoked: bool = True) -> List[keys_mod.ApiKey]:
+        """Every record. Nothing here can be revoked, so ``include_revoked`` changes nothing.
+
+        The keyword exists because :meth:`forgeloop.fleet.gateway.Gateway.keystore_key_count` calls
+        a lister with it, and a store that raised ``TypeError`` there would be counted as "could not
+        tell" — which the gateway correctly treats as a refusal to bind anywhere routable."""
+        return list(self._records)
+
+    def active_count(self) -> int:
+        """How many usable keys this store holds. The answer the remote-bind gate asks for."""
+        return len(self._records)
+
+    def key_ids(self) -> List[str]:
+        """The public ids, in order. Safe to print, to log and to put in ``--json``."""
+        return [r.id for r in self._records]
 
 
 # =============================================================================================
@@ -156,6 +364,22 @@ class SessionStatus:
     #: Where the memory numbers came from (``"nvidia-smi"``, ``"psutil"``, ``""`` ...).
     memory_source: str = ""
 
+    #: The gateway's root URL, or ``""`` when there is no gateway. Everything below is about the
+    #: front door, and every one of these fields is inert on the default (no-gateway) path, so a
+    #: caller that predates them reads exactly what it read before.
+    gateway_base_url: str = ""
+    #: What an Anthropic-SDK client should be pointed at, or ``""``. Empty is the honest answer
+    #: without a gateway: llama-server does not serve ``/v1/messages`` at all.
+    anthropic_base_url: str = ""
+    #: Whether the endpoint above demands an API key.
+    auth_required: bool = False
+    #: The PUBLIC ids of the keys that work right now — never a key, never a digest. Read live from
+    #: the keystore at status time, so a key revoked a second ago is already absent here.
+    key_ids: List[str] = field(default_factory=list)
+    #: Whether llama-server itself was started with ``--api-key-file``. The second lock; see the
+    #: module docstring for why it is second and what it still buys.
+    upstream_locked: bool = False
+
     notes: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -164,7 +388,11 @@ class SessionStatus:
         return dc_to_dict(self)
 
     def format(self) -> str:
-        """One block for the CLI. Unknowns print as ``?``; estimates are labelled as estimates."""
+        """One block for the CLI. Unknowns print as ``?``; estimates are labelled as estimates.
+
+        The gateway and auth lines appear **only when there is a gateway**. That is not tidiness:
+        without one the output is byte-for-byte what it has always been, so nothing that parses or
+        diffs this block breaks on a release that merely made a front door possible."""
         used = "?" if self.context_used is None else f"{self.context_used:,}"
         rate = "?" if self.decode_tps is None else fmt_tps(self.decode_tps)
         label = {"measured": "measured", "estimated": "estimated, not measured"}.get(
@@ -182,6 +410,22 @@ class SessionStatus:
         ]
         if self.load_time_s is not None:
             lines.append(f"  loaded in    {human_duration(self.load_time_s)} (measured)")
+        if self.gateway_base_url:
+            # `endpoint` above is already the gateway's /v1 — repeating it here would be noise. What
+            # these three lines add is what it cannot show: the other SDK's URL, who may use it, and
+            # what is behind it.
+            lines.append(f"  anthropic    {self.anthropic_base_url or self.gateway_base_url}"
+                         f"   (Anthropic SDKs; the endpoint above is the OpenAI one)")
+            if self.auth_required:
+                which = ", ".join(self.key_ids) if self.key_ids else "none active"
+                lines.append(f"  auth         API key required — active key ids: {which}")
+            else:
+                lines.append("  auth         NONE — anything on this machine can use this endpoint")
+            lines.append(
+                f"  upstream     {self.base_url or '?'}   " + (
+                    "(locked: llama-server has its own --api-key-file)" if self.upstream_locked else
+                    "(NOT locked: anything on this machine can reach the model server directly)")
+            )
         lines += [f"  note         {n}" for n in self.notes]
         return "\n".join(lines)
 
@@ -218,22 +462,122 @@ class Session:
     #: How many launch attempts it took (1 = it worked first time).
     attempts: int = 1
     notes: List[str] = field(default_factory=list)
+    #: The running :class:`forgeloop.fleet.gateway.Gateway`, or ``None`` when this session serves the
+    #: runtime directly (the default, and what every caller before Batch 14 gets). Assigned only
+    #: after the gateway has actually bound a port — a gateway that failed to start is never stored,
+    #: because a half-live object here would make every URL property below a lie.
+    gateway: Optional[Any] = None
+    #: Path of the 0600 ``--api-key-file`` handed to llama-server, or ``None``. Removed by
+    #: :meth:`stop`; the attribute keeps its value afterwards as the record of what was written.
+    api_key_file: Optional[Path] = None
     _stopped: bool = False
 
     # -- endpoints ----------------------------------------------------------------------------
     @property
     def base_url(self) -> str:
-        """The server's ROOT url — ``/health``, ``/metrics`` and llama.cpp's native routes."""
+        """The MODEL SERVER's root url — ``/health``, ``/metrics`` and llama.cpp's native routes.
+
+        Always the runtime's own address, gateway or not, because those routes are the runtime's and
+        the gateway does not carry them. When a gateway is running this port sits behind it and is
+        not what a client should be pointed at: :attr:`openai_base_url` is."""
         return self.handle.base_url
 
     @property
+    def upstream_openai_base_url(self) -> str:
+        """The runtime's own ``.../v1``, ignoring the gateway. For the fleet's internal callers.
+
+        The benchmarker and the autotuner talk to the model server directly — they are inside the
+        trust boundary and measuring the gateway's overhead would be measuring the wrong thing."""
+        return self.handle.openai_base_url
+
+    @property
     def openai_base_url(self) -> str:
-        """The OpenAI-compatible base, ``.../v1`` — what a ForgeLoop provider config must use.
+        """The OpenAI-compatible base, ``.../v1`` — **the URL a client should be given**.
 
         :mod:`forgeloop.providers.openai_compatible` appends ``/chat/completions`` to whatever it
         is given, so this value and that provider compose into the right URL and the root
-        :attr:`base_url` would not. Pass this one into ``configs/models.fleet.yaml``."""
+        :attr:`base_url` would not. Pass this one into ``configs/models.fleet.yaml``.
+
+        With a gateway running this is the GATEWAY's ``/v1``, which is the whole point of starting
+        one: it is the address that is authenticated, that speaks both SDK shapes, and that keeps
+        working when the runtime behind it is relaunched. Without one it is the runtime's own — the
+        unchanged, pre-Batch-14 answer."""
+        if self.gateway is not None:
+            return str(self.gateway.openai_base_url)
         return self.handle.openai_base_url
+
+    @property
+    def api_base_url(self) -> str:
+        """Alias of :attr:`openai_base_url`, spelled the way callers ask for it.
+
+        "Which base URL do I paste into this tool?" is the question; most tools call the answer an
+        API base. One name resolving to one property beats two properties that could drift."""
+        return self.openai_base_url
+
+    @property
+    def anthropic_base_url(self) -> str:
+        """What an Anthropic-SDK client should be pointed at, or ``""`` when there is no gateway.
+
+        The SDK appends ``/v1/messages`` itself, so this is a ROOT while
+        :attr:`openai_base_url` ends in ``/v1``. The asymmetry belongs to the two SDKs, not to us.
+
+        Empty without a gateway, and empty is the truthful answer rather than an unhelpful one:
+        llama-server has no ``/v1/messages`` route at all, so any URL returned here would produce a
+        404 that reads like a dead server. The Anthropic shape exists *because* the gateway
+        translates it."""
+        if self.gateway is None:
+            return ""
+        return str(self.gateway.anthropic_base_url)
+
+    @property
+    def auth_required(self) -> bool:
+        """Does the endpoint clients use demand an API key right now?"""
+        return bool(self.gateway is not None and getattr(self.gateway, "require_auth", False))
+
+    def key_ids(self) -> List[str]:
+        """Public ids of the keys that work right now — **never a key and never a digest**.
+
+        Read from the keystore on every call rather than cached at start, so a key revoked from
+        another terminal thirty seconds ago is already gone from this list, exactly as it is already
+        gone from what the gateway will accept. An id authenticates nothing: it is a hash of a hash
+        (:func:`forgeloop.fleet.keys.key_id_for`) and is safe in a log, a table or ``--json``.
+
+        Returns ``[]`` when there is no gateway, no keystore, or a keystore that will not enumerate
+        itself — the last of which is a legitimate answer and must not be reported as "no keys"
+        anywhere it would be mistaken for "unauthenticated"."""
+        store = getattr(self.gateway, "store", None) if self.gateway is not None else None
+        if store is None:
+            return []
+        ids = getattr(store, "key_ids", None)
+        if callable(ids):
+            try:
+                return [i for i in (str(k) for k in ids()) if _printable_key_id(i)]
+            except Exception:  # noqa: BLE001 - a status call must not raise
+                return []
+        lister = getattr(store, "list", None)
+        if not callable(lister):
+            return []
+        try:
+            records = lister(include_revoked=False)
+        except TypeError:
+            try:
+                records = lister()
+            except Exception:  # noqa: BLE001
+                return []
+        except Exception:  # noqa: BLE001
+            return []
+        out: List[str] = []
+        for record in records:
+            usable = getattr(record, "is_usable", None)
+            try:
+                if callable(usable) and not usable():
+                    continue
+                identifier = str(getattr(record, "id", "") or "")
+            except Exception:  # noqa: BLE001
+                continue
+            if _printable_key_id(identifier):
+                out.append(identifier)
+        return out
 
     @property
     def pid(self) -> int:
@@ -256,14 +600,87 @@ class Session:
 
     # -- lifecycle ----------------------------------------------------------------------------
     def stop(self) -> None:
-        """Stop the server. Idempotent, safe on an already-dead process, never raises."""
+        """Stop everything this session started. Idempotent, safe twice, and it never raises.
+
+        **Order matters and is enforced with ``finally``, not with hope.** The gateway goes first:
+        it is the thing holding a listening socket and a pool of request threads, and stopping the
+        model server underneath a live front door means in-flight requests fail with a 502 while the
+        port stays open to take more. Then the runtime, which is the thing holding the GPU. Then the
+        ``--api-key-file``, which is a plaintext secret on disk that has no reason to outlive the
+        process that was reading it.
+
+        Each step is in the ``finally`` of the one before, so a step that throws — a gateway whose
+        shutdown wedges, an adapter whose ``stop`` raises on a dead pid — cannot cost the user the
+        steps after it. **Leaking the VRAM because the socket close failed is the exact outcome this
+        shape exists to prevent.**
+
+        Never raising is a hard requirement rather than politeness: this runs in ``__exit__`` and in
+        ``finally`` blocks while another exception is propagating, and an exception raised here
+        would replace the error the user actually needs to see."""
         if self._stopped:
             return
         self._stopped = True
         try:
+            self._stop_gateway()
+        finally:
+            try:
+                self._stop_upstream()
+            finally:
+                self._remove_api_key_file()
+
+    def _stop_gateway(self) -> None:
+        """Stop the front door. Never raises; the reference is kept so status can still say where.
+
+        The :class:`~forgeloop.fleet.gateway.Gateway` is left on the session deliberately. Its own
+        ``stop`` is idempotent and it reports ``is_running`` correctly afterwards, so keeping it
+        means a post-mortem ``describe()`` still names the endpoint that existed — where clearing it
+        would make a stopped session indistinguishable from one that never had a gateway."""
+        gateway = self.gateway
+        if gateway is None:
+            return
+        try:
+            gateway.stop()
+        except Exception:  # noqa: BLE001
+            LOG.debug("session: the gateway raised while stopping; continuing to the runtime",
+                      exc_info=True)
+
+    def _stop_upstream(self) -> None:
+        """Stop the model server process. Never raises.
+
+        Separate from :meth:`stop` because the autotuner stops and relaunches the runtime **inside**
+        a live session: it must take down the process without also tearing down the gateway or
+        deleting the key file the next launch is about to need."""
+        try:
             self.adapter.stop(self.handle)
         except Exception:  # noqa: BLE001 - stop() runs in finally blocks; it must not throw
             pass
+
+    def _remove_api_key_file(self) -> None:
+        """Delete the upstream's key file, if this session wrote one. Never raises.
+
+        Deliberately last, and deliberately not earlier: llama-server reads the file once at
+        startup, so it *could* be removed the moment the server is ready — which would shrink the
+        window in which a plaintext key exists on disk from the session's lifetime to a few seconds.
+        It is not, because the recovery ladder and the autotuner both relaunch the same server
+        against the same file, and a file deleted at first readiness would make the second launch
+        come up unauthenticated (or, with the guard in
+        :meth:`forgeloop.fleet.runtimes.llamacpp.LlamaCppAdapter.launch`, refuse to come up at all).
+        The exposure is a 0600 file inside a 0700 directory for as long as the model is running;
+        the alternative was a lock that silently fell off on the first retry.
+
+        The import is inside the ``try`` on purpose. This is the LAST step of :meth:`stop`'s
+        ``finally`` chain, so anything it raises — including an ``ImportError`` from a runtimes
+        module that failed to load — would escape ``stop()`` itself and break the one promise the
+        method makes to every ``with`` block and every exception handler that calls it."""
+        if self.api_key_file is None:
+            return
+        try:
+            from forgeloop.fleet.runtimes.llamacpp import remove_api_key_file
+
+            remove_api_key_file(self.api_key_file)
+        except Exception:  # noqa: BLE001 - stop() must not raise, and this is its last step
+            LOG.warning("session: could not remove the api key file %s; it holds a plaintext key "
+                        "for a server that is no longer running", self.api_key_file, exc_info=True)
 
     def __enter__(self) -> "Session":
         return self
@@ -300,7 +717,16 @@ class Session:
             load_time_s=self.handle.load_time_s,
             context_total=int(self.config.context),
             notes=list(self.notes),
+            anthropic_base_url=self.anthropic_base_url,
+            auth_required=self.auth_required,
+            key_ids=self.key_ids(),
+            upstream_locked=self.api_key_file is not None,
         )
+        if self.gateway is not None:
+            try:
+                st.gateway_base_url = str(self.gateway.base_url)
+            except Exception:  # noqa: BLE001 - an unstarted gateway has no port; not a status error
+                st.gateway_base_url = ""
 
         metrics = self._metrics()
         # Uptime comes from the ADAPTER, not from arithmetic here: `handle.started_at` is a
@@ -358,6 +784,22 @@ class Session:
             "  provider: fleet",
             f"  base_url: {self.openai_base_url}",
         ]
+        if self.gateway is not None:
+            # Deliberately no key. The key was printed once, at creation, by whoever minted it; a
+            # `describe()` that reprinted it would put it in every terminal scrollback and every
+            # transcript that ever captured this block.
+            out += [
+                "",
+                "To use it from other software:",
+                f"  OpenAI-compatible tools   base URL {self.openai_base_url}",
+                f"  Anthropic-SDK tools       base URL {self.anthropic_base_url}",
+            ]
+            if self.auth_required:
+                ids = ", ".join(self.key_ids()) or "none active"
+                out.append(f"  both need an API key      active key ids: {ids}")
+            else:
+                out.append("  no API key required       loopback only — every process on this "
+                           "machine can use it")
         return "\n".join(out)
 
     # -- internals ----------------------------------------------------------------------------
@@ -406,6 +848,14 @@ def start(
     downloader: Optional[Callable[[Sequence[ModelFile], Path], List[Path]]] = None,
     progress: Optional[Any] = None,
     clock: Callable[[], float] = time.monotonic,
+    gateway: bool = False,
+    api_keys: Optional[Any] = None,
+    host: Optional[str] = None,
+    gateway_port: int = 0,
+    allow_remote: bool = False,
+    upstream_auth: bool = True,
+    rng: Optional[Callable[[int], str]] = None,
+    gateway_log: Optional[Callable[[str], None]] = None,
 ) -> Session:
     """Plan if needed, make the model present, launch it, and return a live :class:`Session`.
 
@@ -425,6 +875,48 @@ def start(
     process and opens no socket, which is how ``tests/test_fleet_session.py`` covers the recovery
     path without a GPU.
 
+    **The gateway options, and the fact that every one of them defaults to what happened before.**
+    With ``gateway=False`` (the default) not one line below behaves differently than it did in Batch
+    13: one unauthenticated model server on ``127.0.0.1``, no listener, no key, no file, no thread.
+
+    ``gateway``
+        Put :class:`forgeloop.fleet.gateway.Gateway` in front of the runtime. It is started **after**
+        the model is healthy and after any tuning, because its upstream is fixed at construction and
+        the tuner relaunches the server.
+    ``api_keys``
+        What the gateway authenticates against. Either a **keystore** (anything with
+        ``verify(presented)``, i.e. :class:`forgeloop.fleet.keys.KeyStore` — use this when keys must
+        survive the process or be revocable while it runs) or a **sequence of plaintext keys**, which
+        are hashed into an :class:`EphemeralKeyStore` and whose strings are not retained. ``None``
+        means an unauthenticated gateway, which is only allowed on a loopback bind and is a
+        deliberate, narrow convenience — it adds the Anthropic shape to a local endpoint that was
+        already open to everything on the machine.
+    ``host`` / ``gateway_port``
+        Where the gateway binds. Default ``127.0.0.1`` and an OS-assigned port (read back after
+        binding, so :attr:`Session.openai_base_url` always names a port that exists). A routable
+        ``host`` additionally requires ``allow_remote=True`` **and** at least one key; the refusal
+        says what would have been published and to whom, and the notice is logged before the socket
+        is opened rather than after.
+    ``upstream_auth``
+        Also lock llama-server itself with a ``--api-key-file`` (default on, and only when the
+        gateway is on — without a gateway there would be nothing holding the credential, so
+        ForgeLoop would be bolting a door it could not then open). The key is minted here, is
+        **separate from any client key**, and never leaves this machine: the gateway presents it
+        upstream and a compromised upstream therefore learns nothing about who is calling.
+    ``rng``
+        The entropy source for that internal key, defaulting to :func:`secrets.token_urlsafe`.
+        Injectable so a test is deterministic; a caller that injects one owns the strength of what
+        comes out (see :func:`forgeloop.fleet.keys.generate`).
+    ``gateway_log``
+        A ``log(message)`` callable for the gateway's access lines. Its output is scrubbed of
+        anything key-shaped by the gateway itself before it is called.
+
+    Every one of these raises :class:`~forgeloop.fleet.types.FleetError` **before the model is
+    loaded** when the combination cannot mean anything — a routable host without keys, ``api_keys``
+    without ``gateway=True``, a single string where a list of keys was meant. Validating first
+    matters: discovering a typo after a two-minute model load, with a server left running, is how a
+    tool teaches people to distrust it.
+
     Raises :class:`~forgeloop.fleet.types.FleetError` (or its subclass
     :class:`~forgeloop.fleet.runtimes.base.LaunchError`) when there is nothing to run and no rung
     left to try. Unlike :func:`forgeloop.fleet.plan.plan`, this one DOES raise: the caller asked
@@ -440,6 +932,13 @@ def start(
     adapter_obj = _resolve_adapter(adapter, the_plan)
     launch = launcher if launcher is not None else adapter_obj.launch
 
+    # Before the model load, not after it: a two-minute wait followed by "that host needs a key" is
+    # a worse experience than the same sentence one millisecond in, and it leaves nothing running.
+    options = _resolve_gateway_options(
+        gateway=gateway, api_keys=api_keys, host=host, gateway_port=gateway_port,
+        allow_remote=allow_remote, upstream_auth=upstream_auth,
+    )
+
     config = ensure_model(
         the_plan.config,
         the_plan,
@@ -453,18 +952,75 @@ def start(
         hub=hub,
     )
 
-    handle, attempts, recovery_log = _launch_with_recovery(
-        launch, config, the_plan, max_attempts=max_launch_attempts
-    )
+    if options.enabled and not config.extra.get("jinja"):
+        # A gateway exists to serve OTHER software, and other software sends TOOL DEFINITIONS.
+        #
+        # Without `--jinja`, llama-server compiles each tool's JSON schema into a GBNF grammar for
+        # constrained decoding, and a realistic toolset overruns its complexity ceiling:
+        #   parse: error parsing grammar: number of rules that are going to be repeated multiplied
+        #   by the new repetition exceeds sane defaults
+        #   send_error: Failed to initialize samplers: failed to parse grammar
+        # Observed here with Claude Code (~15 tools) against Qwen3-4B: every single request failed
+        # with HTTP 400. `--jinja` makes llama.cpp use the MODEL'S OWN chat template for tool
+        # calling instead of building that grammar, which is what the tool-capable templates are
+        # for and what every tool-using client needs.
+        #
+        # Scoped to the gateway path on purpose: `--jinja` changes which chat template is applied,
+        # so it is a real behaviour change and the default single-user path (no gateway, ForgeLoop's
+        # own provider talking to it) keeps today's behaviour byte for byte. A build without the
+        # flag drops it with a note rather than failing — `build_argv` already gates on caps.
+        config = replace(config, extra={**config.extra, "jinja": "1"})
+
+    key_file, upstream_key, lock_notes = _install_upstream_lock(
+        launch, enabled=options.enabled and options.upstream_auth, rng=rng)
+    launch = _with_api_key_file(launch, key_file)
+
+    try:
+        handle, attempts, recovery_log = _launch_with_recovery(
+            launch, config, the_plan, max_attempts=max_launch_attempts
+        )
+    except BaseException:
+        # Nothing is running, so the plaintext key on disk protects nothing and is only a secret
+        # somebody could still read. It goes now rather than at a stop() that will never be called.
+        _drop_api_key_file(key_file)
+        raise
+
     session = Session(plan=the_plan, adapter=adapter_obj, handle=handle, config=handle.config,
-                      recovery_log=recovery_log, attempts=attempts)
+                      recovery_log=recovery_log, attempts=attempts, api_key_file=key_file)
     for note in handle.dropped:
         session.notes.append(f"this build does not support {note}; ForgeLoop left it out")
+    session.notes.extend(lock_notes)
+    if key_file is not None and _api_key_flag_was_dropped(handle):
+        # The build has no --api-key-file, so the file was written and never read. Keeping it would
+        # leave a plaintext key on disk protecting nothing at all.
+        _drop_api_key_file(key_file)
+        session.api_key_file = None
+        upstream_key = None
+        session.notes.append(
+            "the model server itself is UNAUTHENTICATED: this llama.cpp build has no "
+            "--api-key-file, so any process on this machine can reach it directly on its loopback "
+            "port. The gateway still authenticates the port it binds")
 
     if autotune_budget_s > 0 and benchmarker is not None:
-        _tune_in_place(session, launch, the_plan, budget_s=autotune_budget_s,
-                       benchmarker=benchmarker, store=store,
-                       max_launch_attempts=max_launch_attempts, clock=clock)
+        try:
+            _tune_in_place(session, launch, the_plan, budget_s=autotune_budget_s,
+                           benchmarker=benchmarker, store=store,
+                           max_launch_attempts=max_launch_attempts, clock=clock)
+        except BaseException:
+            # Same rule as the gateway below: a `start()` that raises must not leave a process
+            # holding VRAM or a plaintext key on disk. `stop()` is idempotent and never raises, so
+            # the error the caller sees is still the one that actually happened.
+            session.stop()
+            raise
+
+    if options.enabled:
+        # Last, and with the upstream healthy — see the module docstring for why this cannot happen
+        # before the tuner, and why a failure here must take the runtime down with it.
+        try:
+            _attach_gateway(session, options, upstream_api_key=upstream_key, log=gateway_log)
+        except BaseException:
+            session.stop()
+            raise
     return session
 
 
@@ -493,6 +1049,336 @@ def _resolve_adapter(adapter: Optional[Any], the_plan: Plan) -> Any:
         the_plan.config.runtime if the_plan.config else ""
     ) or the_plan.runtime.name or plan_mod.DEFAULT_RUNTIME
     return runtimes_base.get_adapter(name)
+
+
+# =============================================================================================
+# The front door: options, the upstream lock, and the gateway itself
+# =============================================================================================
+@dataclass(frozen=True)
+class _GatewayOptions:
+    """The validated answer to "what front door, where, guarded by what?".
+
+    Frozen and built in one place (:func:`_resolve_gateway_options`) so that every refusal happens
+    at one moment — before the model loads — and nothing downstream has to re-derive, for example,
+    whether authentication is required from the presence of a store."""
+
+    enabled: bool = False
+    store: Optional[Any] = None
+    host: str = DEFAULT_GATEWAY_HOST
+    port: int = 0
+    allow_remote: bool = False
+    upstream_auth: bool = True
+
+    @property
+    def require_auth(self) -> bool:
+        """A gateway demands a key exactly when it has something to check one against."""
+        return self.store is not None
+
+
+def _resolve_gateway_options(*, gateway: bool, api_keys: Any, host: Optional[str],
+                             gateway_port: int, allow_remote: bool,
+                             upstream_auth: bool) -> _GatewayOptions:
+    """Validate the gateway arguments and turn ``api_keys`` into a keystore. Raises early.
+
+    Two classes of refusal, and they are refusals rather than warnings for different reasons.
+
+    **Options that would silently do nothing.** ``api_keys`` or ``host`` or ``gateway_port`` without
+    ``gateway=True`` is a caller who believes they have configured authentication and has not. The
+    kind thing is not to guess what they meant — enabling the gateway on their behalf would open a
+    listening socket nobody asked for — it is to say the option had no effect and name the flag that
+    gives it one.
+
+    **Options that would publish a model.** A non-loopback ``host`` needs ``allow_remote=True`` and
+    at least one key. :class:`~forgeloop.fleet.gateway.Gateway` enforces this itself and would
+    refuse a few lines later; it is enforced here as well so the refusal arrives *before* a model
+    load rather than after one, and because a security gate that exists in one place is a security
+    gate that moves the day somebody refactors the other."""
+    enabled = bool(gateway)
+    wants = [name for name, given in (("api_keys", api_keys is not None),
+                                      ("host", host is not None),
+                                      ("gateway_port", int(gateway_port or 0) != 0),
+                                      ("allow_remote", bool(allow_remote))) if given]
+    if not enabled:
+        if wants:
+            raise FleetError(
+                f"{', '.join(wants)} only mean something with gateway=True, and ForgeLoop will not "
+                "start a listener you did not ask for. Pass gateway=True (or `forgeloop fleet "
+                "serve <model> --api-key`) to get an authenticated endpoint")
+        return _GatewayOptions()
+
+    store = _resolve_keystore(api_keys)
+    bind_host = str(host or DEFAULT_GATEWAY_HOST).strip() or DEFAULT_GATEWAY_HOST
+
+    try:
+        from forgeloop.fleet.gateway.server import is_loopback_host
+    except Exception as exc:  # noqa: BLE001 - a FleetError here, not an ImportError from a helper
+        raise FleetError(
+            f"the fleet gateway could not be imported ({type(exc).__name__}: {exc}), so ForgeLoop "
+            f"cannot put an authenticated endpoint in front of this model") from exc
+
+    if not is_loopback_host(bind_host):
+        if not allow_remote:
+            raise FleetError(
+                f"refusing to bind {bind_host!r}: that address is reachable from other machines on "
+                "your network, and anyone who can route to it could use this model. Pass "
+                "allow_remote=True to do it deliberately")
+        if store is None:
+            raise FleetError(
+                f"refusing to bind {bind_host!r} with no API keys: that would put an "
+                "unauthenticated model server on the network, where anyone who can route to this "
+                "machine can spend its GPU and read whatever it is asked. Issue a key first "
+                "(`forgeloop fleet keys create`) and pass it as api_keys=")
+    return _GatewayOptions(enabled=True, store=store, host=bind_host, port=int(gateway_port or 0),
+                           allow_remote=bool(allow_remote), upstream_auth=bool(upstream_auth))
+
+
+def _resolve_keystore(api_keys: Any) -> Optional[Any]:
+    """``api_keys`` -> something the gateway can call ``verify`` on, or ``None``.
+
+    Three accepted shapes, in the order they are checked:
+
+    * A **keystore** — anything exposing ``verify(presented)``, which is what
+      :class:`forgeloop.fleet.keys.KeyStore` is. Used as-is, because the whole point of passing one
+      is that it is the store ``forgeloop fleet keys revoke`` writes to.
+    * A **bare callable** with that signature, which the gateway also documents as acceptable.
+    * A **sequence of plaintext keys**, hashed into an :class:`EphemeralKeyStore`.
+
+    A single ``str`` is refused **by type**, not left to the checks downstream. Python would iterate
+    it character by character; today every one of those characters is caught by the length floor in
+    :func:`_clean_supplied_key`, so the visible result is a baffling complaint about ``api_keys[0]``
+    being one character long — and if that floor were ever relaxed, the same missing pair of
+    brackets would quietly build a store of single-character keys. Refusing the type gives the
+    clearer error *and* does not depend on another check staying where it is."""
+    from collections.abc import Mapping as _Mapping
+
+    if api_keys is None:
+        return None
+    if isinstance(api_keys, (str, bytes, bytearray)):
+        raise FleetError(
+            "api_keys is a single string; pass a list of keys (a bare string is iterated character "
+            "by character, so one key would arrive here as dozens of one-character ones)")
+    if isinstance(api_keys, _Mapping):
+        # `list({"laptop": "fl-..."})` is `["laptop"]`. Without this, a caller who spelled their
+        # keys as name -> key would end up authenticating against the NAMES, which is both wrong
+        # and silent — the labels are usually long enough to pass every other check here.
+        raise FleetError(
+            "api_keys is a mapping; pass just the keys (a mapping would be iterated over its NAMES, "
+            "and the names would become the credentials). Use list(mapping.values()) if that is "
+            "what you meant")
+    verify = getattr(api_keys, "verify", None)
+    if callable(verify):
+        return api_keys
+    if callable(api_keys):
+        return api_keys
+    try:
+        items = list(api_keys)
+    except TypeError as exc:
+        raise FleetError(
+            f"api_keys must be a keystore or a sequence of plaintext keys, got "
+            f"{type(api_keys).__name__}") from exc
+    if not items:
+        raise FleetError(
+            "api_keys is empty. Pass at least one key, or omit api_keys entirely for an "
+            "unauthenticated loopback gateway — an empty list must not quietly mean 'no auth'")
+    return EphemeralKeyStore(items)
+
+
+def _accepts_api_key_file(launch: Callable[..., Any]) -> bool:
+    """Can this launcher be handed an ``api_key_file=``? Asked, not assumed.
+
+    :meth:`forgeloop.fleet.runtimes.llamacpp.LlamaCppAdapter.launch` accepts it; the stub adapters
+    for runtimes the fleet cannot drive yet do not, and neither does the one-argument callable a
+    test injects as ``launcher``. Passing the keyword blindly would turn "this runtime has no
+    upstream lock" into a ``TypeError`` from inside a launch — a confusing failure for an optional
+    hardening layer.
+
+    A signature that cannot be read at all (a C callable, an exotic wrapper) counts as **not**
+    accepting: the cost of a false negative is a note saying the second lock is unavailable, and the
+    cost of a false positive is a crash on the launch path."""
+    try:
+        signature = inspect.signature(launch)
+    except (TypeError, ValueError):
+        return False
+    for param in signature.parameters.values():
+        if param.name == "api_key_file" or param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _install_upstream_lock(launch: Callable[..., Any], *, enabled: bool,
+                           rng: Optional[Callable[[int], str]]) -> Tuple[Optional[Path],
+                                                                        Optional[str], List[str]]:
+    """Mint the internal key and write it where llama-server can read it once, at startup.
+
+    Returns ``(path, plaintext, notes)``. The plaintext is a **return value, not a field on
+    anything**: the only copies that exist afterwards are the caller's local variable, the 0600 file
+    the child process reads, and the :class:`~forgeloop.fleet.gateway.Gateway` that presents it
+    upstream. It is never written to the keystore (this key is issued to nobody), never logged, and
+    never put on a command line.
+
+    Every failure here is a **note, not an exception**, and the direction is deliberate: this is the
+    second lock. A machine where the file cannot be written, or a runtime whose launcher cannot be
+    given one, still gets the gateway — which is the lock that authenticates clients, enforces
+    revocation and is the one the user actually asked for. Failing the whole session because a
+    defence-in-depth measure was unavailable would trade a working endpoint for a hardening step,
+    and the note says plainly what is missing so the trade is visible."""
+    if not enabled:
+        return None, None, []
+    if not _accepts_api_key_file(launch):
+        return None, None, [
+            "the model server itself is UNAUTHENTICATED: this launcher does not accept an "
+            "--api-key-file, so anything on this machine can reach the model directly on its "
+            "loopback port. The gateway still authenticates the port it binds"
+        ]
+    try:
+        from forgeloop.fleet.runtimes.llamacpp import install_api_key_file, sweep_api_key_files
+
+        record, plaintext = keys_mod.generate(UPSTREAM_KEY_NAME, rng=rng)
+        path = install_api_key_file([plaintext], key_id=record.id)
+    except (FleetError, OSError, ImportError) as exc:
+        # `exc` here can only be about a path, a permission or a shape — keys.py guarantees its own
+        # exceptions never carry a plaintext, and nothing above puts one in a message.
+        return None, None, [
+            f"the model server itself is UNAUTHENTICATED: ForgeLoop could not write its "
+            f"--api-key-file ({type(exc).__name__}: {exc}). The gateway still authenticates the "
+            f"port it binds"
+        ]
+    # A session that died without running stop() — taskkill, a power cut, an OOM kill — leaves its
+    # plaintext key file behind, and nothing else ever removes it: the run directory is deliberately
+    # outside the cache subdirs `fleet cache clear` owns, so that file is residue for good. Sweeping
+    # here puts the cleanup on the one command that proves the fleet is in use, and `keep=path`
+    # makes it impossible for the sweep to delete what was just written.
+    #
+    # Outside the try above, and swallowing everything, deliberately: this is housekeeping. A sweep
+    # that failed must not turn a working locked launch into an unlocked one, which is exactly what
+    # falling into that `except` would do.
+    try:
+        sweep_api_key_files(keep=path)
+    except Exception:  # noqa: BLE001 - housekeeping must never fail a launch
+        LOG.debug("session: could not sweep abandoned api key files", exc_info=True)
+    return path, plaintext, []
+
+
+def _with_api_key_file(launch: Callable[..., Any],
+                       path: Optional[Path]) -> Callable[[InferenceConfig], RuntimeHandle]:
+    """Bind ``api_key_file`` onto the launcher, so every launch in this session carries the lock.
+
+    Wrapping rather than passing at the call site is what makes the recovery ladder and the
+    autotuner correct by construction: both relaunch through this same callable, so a configuration
+    that shrinks after an OOM, and a tuned winner relaunched twenty minutes later, are locked
+    exactly as the first attempt was. A call-site argument would have had to be threaded through
+    three functions and would have been forgotten in one of them."""
+    if path is None:
+        return launch
+
+    def locked(config: InferenceConfig) -> RuntimeHandle:
+        return launch(config, api_key_file=path)
+
+    return locked
+
+
+def _drop_api_key_file(path: Optional[Path]) -> None:
+    """Remove a key file on a path that will never reach :meth:`Session.stop`. Never raises."""
+    if path is None:
+        return
+    try:
+        from forgeloop.fleet.runtimes.llamacpp import remove_api_key_file
+
+        remove_api_key_file(path)
+    except Exception:  # noqa: BLE001 - cleanup during failure handling must not mask the failure
+        LOG.debug("session: could not remove %s during cleanup", path, exc_info=True)
+
+
+def _api_key_flag_was_dropped(handle: RuntimeHandle) -> bool:
+    """Did the build refuse ``--api-key-file``, leaving the upstream open?
+
+    Read off the handle's own ``dropped`` list — the record the command builder writes when a flag
+    the configuration asked for is not in this build's ``--help`` — rather than by re-probing
+    capabilities, so the answer is about the command that actually ran."""
+    from forgeloop.fleet.runtimes.llamacpp import API_KEY_FLAG
+
+    return any(str(entry).startswith(API_KEY_FLAG) for entry in (handle.dropped or ()))
+
+
+def _make_translator(session: "Session") -> Tuple[Optional[Any], str]:
+    """The Anthropic shape mapping for ``/v1/messages``, or ``(None, why-not)``.
+
+    The model id handed to the translator is the same one
+    :func:`forgeloop.fleet.gateway.server.normalize_model_id` derives for ``GET /v1/models`` — the
+    GGUF file's stem — so a client that lists models and then names one is naming the thing the
+    translator will send upstream. Falling back to the plan's display name keeps that true for a
+    runtime whose model path is not a file.
+
+    A missing or broken translator module is a note, never a failure: without one ``/v1/messages``
+    answers 501 with an explanation and every OpenAI route is untouched, which is a much better
+    outcome than refusing to serve at all."""
+    try:
+        from forgeloop.fleet.gateway.anthropic import GatewayTranslator
+        from forgeloop.fleet.gateway.server import normalize_model_id
+    except Exception as exc:  # noqa: BLE001 - an optional shape must not take the endpoint down
+        return None, (f"the Anthropic endpoint (/v1/messages) is unavailable: {type(exc).__name__}: "
+                      f"{exc}. OpenAI-shaped clients are unaffected")
+    model_id = normalize_model_id(str(session.config.model_path or "")) or session.model_name
+    return GatewayTranslator(model=model_id), ""
+
+
+def _attach_gateway(session: "Session", options: _GatewayOptions, *,
+                    upstream_api_key: Optional[str],
+                    log: Optional[Callable[[str], None]]) -> None:
+    """Construct the gateway, say out loud what it exposes, start it, and attach it to ``session``.
+
+    The order inside is the security-relevant part. The exposure notice is emitted **before**
+    :meth:`~forgeloop.fleet.gateway.Gateway.start` opens the socket, not after, because a line that
+    appears after the fact is a record rather than a warning. It goes to the caller's ``log``, to
+    this module's logger at WARNING (so it is visible even with no log callable — this is the one
+    thing in this module worth interrupting somebody about) and onto ``session.notes``, so it also
+    appears in ``status()`` and ``describe()`` long after the terminal has scrolled.
+
+    ``session.gateway`` is assigned **only after ``start()`` returns**. A gateway that failed to bind
+    must never be reachable from the session, because every URL property would then report an
+    address nothing is listening on — and the caller of :func:`start` is about to stop the runtime
+    and re-raise anyway.
+
+    The upstream is ``session.base_url``: the runtime's own loopback address, fixed here, at
+    construction, once. Nothing from a request ever reaches it — that is the property that keeps
+    this from being an open forward proxy, and it is enforced by the gateway itself."""
+    try:
+        from forgeloop.fleet.gateway import Gateway
+    except Exception as exc:  # noqa: BLE001 - report the real reason, not an AttributeError later
+        raise FleetError(
+            f"the fleet gateway could not be imported ({type(exc).__name__}: {exc}), so ForgeLoop "
+            f"cannot put an authenticated endpoint in front of this model") from exc
+
+    translator, translator_note = _make_translator(session)
+    if translator_note:
+        session.notes.append(translator_note)
+
+    gw = Gateway(
+        session.base_url,
+        options.store,
+        host=options.host,
+        port=options.port,
+        require_auth=options.require_auth,
+        translator=translator,
+        upstream_api_key=upstream_api_key,
+        allow_remote=options.allow_remote,
+        log=log,
+    )
+
+    notice = gw.exposure_notice()
+    session.notes.append(notice)
+    from forgeloop.fleet.gateway.server import is_loopback_host
+
+    if not is_loopback_host(options.host):
+        # Through the module logger and not through `log`: the gateway itself writes an "EXPOSURE:"
+        # line to that callable immediately before it binds, and printing the same sentence twice
+        # teaches people to skim it. What the logger adds is a warning for the caller who passed no
+        # log callable at all — this is the one event in this module worth interrupting somebody
+        # about, and it must not depend on the caller having wired up logging.
+        LOG.warning("forgeloop fleet is about to publish a model server: %s", notice)
+
+    gw.start()
+    session.gateway = gw
 
 
 # =============================================================================================
@@ -761,9 +1647,15 @@ def _tune_in_place(
 
     If tuning produces nothing measurable the session is relaunched with the configuration it
     already had, so the failure mode of a bad tune is "you waited and nothing changed", never "your
-    server is gone"."""
-    session.stop()
-    session._stopped = False  # the session is about to hold a new handle
+    server is gone".
+
+    It stops the **runtime only**, never the session. :meth:`Session.stop` also tears down the
+    gateway and deletes the upstream's ``--api-key-file``, and both of those must survive a tune:
+    the key file is what the very next launch is locked with (deleting it would make the tuned
+    winner come up unauthenticated, or refuse to start), and a gateway — which by construction is
+    started after this function has already returned — would be a listener closed halfway through a
+    session that is still very much alive."""
+    session._stop_upstream()
 
     report = autotune_mod.TuningReport()
 

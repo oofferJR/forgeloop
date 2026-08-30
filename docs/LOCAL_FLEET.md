@@ -213,6 +213,9 @@ Qwen2.5 Coder 7B Instruct is running on this machine.
 | `fleet model <ref>` | Which versions this reference ships, and which of them fit here. |
 | `fleet plan <ref> [--context N]` | The full decision. Downloads nothing, launches nothing. |
 | `fleet serve <ref> [--context N] [--port N] [--no-bench] [--make-it-run]` | Plan → ask → fetch → launch → hold. |
+| `fleet serve <ref> --api-key [ID…] \| --no-auth [--lan]` | The same, behind an authenticated front door that also speaks the Anthropic shape. See [Serving it to other software](#serving-it-to-other-software--keys-and-the-front-door). |
+| `fleet key new \| list \| revoke \| show` | The API keys for that front door. `new` is the only one that can ever print a key. |
+| `fleet connect [--tool NAME]` | Copy-pasteable setup for whatever you want to point at the running model. |
 | `fleet recommend [--use-case ...] [--top N] [--make-it-run]` | What this machine should run, for the work named. |
 | `fleet optimize <ref> [--budget S]` | Measure several settings, keep and save the fastest. |
 | `fleet bench <ref>` | Re-measure the saved winner. Does **not** tune. |
@@ -222,6 +225,12 @@ Shared flags on every subcommand: `--json` (one strict JSON object on stdout, al
 stderr), `--advanced` (every knob, in the fleet's own vocabulary), `--plain` (no colours),
 `--offline` (refuse the network; same as `FORGELOOP_OFFLINE=1`), `--yes`/`-y`. `--profile` on every
 subcommand that plans: `balanced` (default), `quality`, `speed`, `efficient`, `make_it_run`.
+
+`fleet key` is the one exception to "every subcommand", and deliberately: the shared flags hang off
+its four *actions* (`fleet key list --json`, not `fleet key --json list`). Attaching them to both
+would let the outer spelling parse and then silently lose the flag, because argparse copies a
+subparser's defaults over the parent namespace and the inner `json_out=False` would overwrite the
+outer `True`. One level, one place, no surprise.
 
 Two things `--json` guarantees, because a caller parsing stdout depends on both. **The confirmation
 prompt is never written to stdout** — `input()` puts its prompt there by default, which turned any
@@ -705,6 +714,18 @@ a comment. Three fields carry that: `QuantProfile.measured`, `PerfPrediction.bas
 | Conversation bounds — `DEFAULT_MAX_TURNS = 24`, `DEFAULT_MAX_TOOL_CALLS = 12`, `DEFAULT_REPEAT_LIMIT = 3`, `MAX_REPEAT_REFUSALS`/`MAX_MALFORMED_CALLS`/`MAX_UNKNOWN_TOOLS = 3`, `MAX_EMPTY_REPLIES = 2`, `MAX_TEXT_CHARS = 8000`, `MAX_ARGUMENT_ECHO_CHARS = 800` | `assistant/loop.py` | **Policy ceilings on pathology, not budgets anyone should be near** — a complete setup is eight tool-bearing turns. They are module constants rather than magic numbers so a host can read them and print them. Every one produces a plain sentence rather than a hang or an exception. |
 | Argument bounds — `MAX_SEARCH_LIMIT = 50`, `MAX_TOP = 10`, `MIN_CONTEXT = 512`, `MAX_CONTEXT = 1,048,576`, `MAX_QUERY_CHARS = 200`, `MAX_REFERENCE_CHARS = 512`, `MAX_PATH_CHARS = 4096` | `assistant/tools.py` | **Policy.** The context bounds are *not* a claim about what will fit — that is the planner's job, and it shrinks the window itself. The list ceilings are about what a conversation can carry, not Hub limits. Integers are refused, never coerced and never clamped. |
 | `API_TIMEOUT_S = 20.0`, `_INSTALL_PROGRESS_STEP = 0.10`, `_SETUP_MAX_TURNS = 60`, transcript `MAX_STRING_CHARS = 20,000` / `MAX_VALUE_DEPTH = 12` | `install.py`, `cli.py`, `assistant/transcript.py` | **Policy.** None of these decides a number the user reads; they bound a hang, a log's width and a REPL's length. |
+| `DEFAULT_CONNECT_TIMEOUT_S = 10.0` | `gateway/server.py` | **Policy prior.** The upstream is a child process on loopback, where a real connect completes in microseconds or fails immediately with `ECONNREFUSED` — so a connect slower than this is not slow, it is gone. Not a measurement of any machine. |
+| `DEFAULT_READ_TIMEOUT_S = 600.0` | `gateway/server.py` | **Policy prior**, and an **inactivity** budget rather than a total-duration one: a generation that streams for ten minutes never trips it, a wedged server trips it after this long. Deliberately generous because a large model doing prefill with CPU offload can be silent for minutes, and killing that request is worse than waiting. |
+| `DEFAULT_IDLE_TIMEOUT_S = 90.0` | `gateway/server.py` | **Policy prior.** Editor plugins park keep-alive connections; without a bound, parked connections occupy worker slots forever. |
+| `DEFAULT_MAX_WORKERS = 32`, `DEFAULT_OVERFLOW_WAIT_S = 0.25` | `gateway/server.py` | **Policy priors, not measurements.** Sized so an editor plugin's handful of connections, a browser tab and a couple of agent frameworks fit comfortably. At the bound the answer is an immediate 503 with `Retry-After: 1` rather than a queue — a request queued behind a sixty-second generation is indistinguishable from a hang. **A stability bound, not a rate limit**; there is no 429 anywhere in this package. |
+| `DEFAULT_MAX_BODY_BYTES = 64 MiB` | `gateway/server.py` | **Policy limit.** Far above any real chat turn or embedding batch, while bounding what one authenticated client can make the gateway allocate at once. Exceeding it is a 413 that names the limit. |
+| `RELAY_CHUNK_BYTES = 65,536`, `USAGE_PARSE_LIMIT_BYTES = 1 MiB`, `MAX_SSE_LINE_BYTES = 4 MiB`, `POLL_INTERVAL_S = 0.05` | `gateway/server.py` | **Policy.** A ceiling on a single relay copy (not a batch size — a 3-byte SSE delta is still forwarded as 3 bytes), the largest body worth keeping a copy of purely to parse a `usage` block out of, a guard against an unbounded line assembler, and how often teardown re-checks in-flight requests. None decides a number the user reads. |
+| `KEY_ENTROPY_BYTES = 32` (256 bits), `HASH_ALGORITHM = "sha256"` | `keys.py` | **Not a tunable and not a prior** — the standard "as strong as the hash behind it" figure, matching the digest's own 256-bit output. The *choice* recorded here is the absence of a salt and of key-stretching, which is correct for a CSPRNG secret and would be badly wrong for a user-chosen one. `hash_alg` is written into every record rather than assumed, so a future move is a migration and not a guess. |
+| `KEY_ID_CHARS = 12` | `keys.py` | **Policy.** 48 bits of public id over a store that will hold tens of keys. It is a hash *of the digest*, not a slice of it — the slice would be safe in practice, but "the public id is a piece of the stored secret material" is a sentence nobody should have to reason about twice. |
+| `DEFAULT_REVOKED_RETENTION_S = 30 days`, `MAX_NAME_CHARS = 128`, `MAX_KEY_LIFETIME_DAYS = 36,525` | `keys.py`, `cli.py` | **Priors, not measurements.** 30 days keeps a revoked record visible through a monthly review, which is the only thing a retained record is good for — the key stopped working the instant it was revoked. The name ceiling is "long enough for a real label, short enough that a table stays a table"; the lifetime ceiling is a century, to catch `--expires` given in seconds. |
+| `BARE_KEY_RE`'s 32-character floor | `keys.py` | **A deliberate trade.** A real key is 43 characters, so this never misses one, while `fl-my-long-descriptive-branch` in ordinary prose stays untouched. The cost is that a deliberately short key minted by an injected test `rng` is not matched — correct, because a test key is not a secret. |
+| `PROBE_TIMEOUT_S = 0.5`, `LAN_PROBE_TARGET = ("192.0.2.1", 9)` | `cli.py` | The first is a **prior** about what "the server is gone" feels like on loopback or a LAN, where a connect completes in microseconds or is refused instantly. The second is **documented fact, not a choice**: RFC 5737 TEST-NET-1 is reserved for documentation and can never be a real host, and the socket is UDP, so `connect()` only records a routing decision locally and **no packet is ever sent**. |
+| `KEY_PLACEHOLDER = "PASTE_YOUR_KEY_HERE"`, `NO_AUTH_KEY = "not-needed"` | `cli.py` | **Policy, and the visible half of a rule.** The first is deliberately *not* key-shaped, so a recipe with a hole in it cannot be mistaken for one that merely stopped working. The second exists because the OpenAI SDK refuses to construct a client with an empty `api_key`, so a recipe that omitted it would fail before reaching the server. |
 
 ### Measured on your machine — real numbers from real clocks
 
@@ -722,6 +743,10 @@ a comment. Three fields carry that: `QuantProfile.measured`, `PerfPrediction.bas
 | The `sane` verdict | `bench.py` | Three tiny fixed tasks with exact answers, run after timing. They catch **catastrophic breakage only** — a config that loads, serves garbage at 300 tok/s and would otherwise win the ranking on speed. **They are not a quality evaluation.** A Q3 that answers "17 + 25" can still write worse code than a Q5. |
 | **The installed runtime actually runs here** | `install.verify_install`, through `LlamaCppAdapter.detect` | The one measured step in the whole installer — everything before it is a plan. It runs the binary and reads what it says about itself. Caveat: a build that runs but whose banner does not mention the backend we installed produces a **note, not an error** — llama.cpp's banner is best-effort and older builds print nothing useful, so an empty backend list means "we could not tell", never a denial. |
 | **Setup progress — the six `Goal` stages** | `assistant/loop.Goal.observe` | Derived **only** from the envelope of a successful tool call; there is no method that marks a stage done by name and no path from assistant text to the object. Caveats: it records evidence and does **not enforce ordering** (a plan can succeed before anyone called `scan_machine`, because the planner detects hardware itself), and every stage is a fact about the **past** — `server_running` means a `start_model` call returned an endpoint, so a server killed by the OS, a reboot or another process is invisible here. A host that needs live truth calls the session's own health probe. |
+| **Per-key request counts** — `KeyUsage.requests`, `UsageRecord.requests` / `errors` / `streams` / `stream_chunks` / bytes | `gateway/server.py`, mirrored into `keys.py` | Real counts of real requests. **Advisory, not billing:** they are written *after* the fact by whoever served the request, so a crash between serving and recording loses a count, and the keystore mirror is best-effort (a keystore that cannot write its counters must not turn a successful completion into a 500). The in-process half dies with the process; only the three keystore integers survive a restart. |
+| **Per-key token counts** — `prompt_tokens` / `completion_tokens` | same | Measured **only when the upstream volunteers a `usage` block**, which non-streaming llama.cpp responses do and **streaming ones usually do not**. They stay `None` rather than becoming `0`, because "the server did not tell us" and "zero tokens" are different facts and a reader must be able to tell them apart. For a streaming-heavy client they are `None` forever, and `requests`/`stream_chunks` are the honest counters. |
+| **Streamed `output_tokens` on `/v1/messages` when the upstream reports no usage** | `gateway/anthropic.OpenAIStreamToAnthropic` | **An APPROXIMATION, labelled as one.** The count falls back to the number of text fragments forwarded and `usage_basis` becomes `"chunk_count"`. One SSE chunk is usually one token and is not guaranteed to be — the same approximation, with the same caveat, that `bench.py` records as *"token count approximated by streamed chunk count"*. |
+| **Is the recorded endpoint still alive** | `cli.Deps.reachable`, read by `fleet connect` and `forgeloop doctor` | A real TCP connect, bounded by `PROBE_TIMEOUT_S`. It answers "something is listening on that port", **not** "a model is loaded" — the gateway's own `/health` deliberately does not probe the upstream either. `GET /v1/models` is the authenticated question with a stronger answer. |
 
 ### What that means when you read the output
 
@@ -1028,6 +1053,143 @@ than a hosted API, and the `fleet` branch already defaults it to 300 s for exact
 
 ---
 
+## Serving it to other software — keys and the front door
+
+Everything above ends at an endpoint ForgeLoop itself can use. `http://127.0.0.1:8080/v1` has **no
+authentication at all**, which is survivable exactly as long as nothing else can reach it — and the
+moment you want to point an editor plugin, OpenCode, an agent framework or a RAG indexer at that
+model, it stops being survivable, because every one of those tools is built to take the two things
+this endpoint does not have: a **base URL and an API key**.
+
+Batch 14 supplies both, opt-in, through three commands:
+
+```bash
+forgeloop fleet key new --name "opencode on the laptop"   # mint one. Shown once.
+forgeloop fleet serve Qwen/Qwen3-4B-GGUF --api-key        # run the model behind it.
+forgeloop fleet connect                                   # the setup, from any other terminal.
+```
+
+**With none of the new flags passed, nothing about `fleet serve` has changed** — one unauthenticated
+llama-server on `127.0.0.1`, no listener, no key, no keystore read. That is asserted on the
+arguments handed to `start_session`, not merely on an exit code.
+
+### The keystore — `forgeloop fleet key`
+
+| Command | What it does |
+|---|---|
+| `fleet key new [--name N] [--expires DAYS]` | Mint a key, print it **once**, store only its hash. |
+| `fleet key list` | Every issued key: id, name, created, last used, status. Never a key. |
+| `fleet key show <id>` | One key's dates, status and usage counters. Never a key. |
+| `fleet key revoke <id>` | Stop it working, effective on the **next request**. |
+
+The one-shot display is not a UI convention — it is the only thing possible. `keys.generate`
+returns the plaintext as a *separate return value* beside the record, and `ApiKey` is
+`@dataclass(frozen=True, slots=True)`: no `__dict__`, so there is nowhere on the record to put a
+secret. `record.plaintext = secret` raises `AttributeError` rather than working and then travelling
+into `to_dict`, into `keys.json`, into a `--json` dump and into a traceback. A nullable
+`plaintext: Optional[str] = None` field would have been the obvious design, and *a field that is
+usually None is a field that is sometimes not* — every leak from it would then have to be prevented
+by discipline held by every future edit. "Cannot" is a property of the type; "does not" is a
+property of today's code.
+
+What is stored is a hex SHA-256 digest in `<cache>/keys.json`, plus metadata. That is why `list`
+and `show` cannot print a key in `--json` either, and the asymmetry with `new --json` (which does
+carry the plaintext, because a programmatic mint has nowhere else to hand it over) is **arithmetic,
+not policy**: there is no path from a digest back to a key.
+
+Deliberately *not* a password hash. Slow KDFs exist because passwords come from a small guessable
+distribution; a key here is 256 bits of `secrets` output (`KEY_ENTROPY_BYTES = 32`, rendered as
+`fl-` plus 43 URL-safe characters) and there is no dictionary to make expensive. What a 100 ms KDF
+*would* change is the hot path — verification runs on **every request** — turning a 40 ms endpoint
+into a self-inflicted denial of service. All of that stops being true the day a *user-chosen*
+string can be a key, which is why `generate` is the only way to mint one and never accepts a
+caller-supplied secret.
+
+### The front door — `fleet serve --api-key`
+
+`--api-key` alone accepts every key you have issued; repeated with ids it accepts only those.
+Passing the key *itself* is refused loudly, because a command line is readable by every other
+process on the machine and the shell has already written it to its history. `--no-auth` is the
+explicit opt-in for a keyless front door on loopback. `--lan` publishes it on the network and is
+covered under [Security posture](#security-posture).
+
+The flag starts a second process-local component, `forgeloop.fleet.gateway.Gateway`, in front of
+the runtime:
+
+```
+   your editor / agent          ForgeLoop gateway               llama-server
+   ───────────────────          ─────────────────               ────────────
+   base URL + API key  ──►  127.0.0.1:<ephemeral>  ──►   127.0.0.1:8080  (loopback,
+                            verifies every request          locked with --api-key-file)
+                            against keys.json
+```
+
+`llama-server` already has an `--api-key` flag, so the gateway has to justify itself. It does so on
+exactly three grounds, and if these stop being true it should be deleted rather than kept for
+symmetry:
+
+1. **Live revocation.** `llama-server` reads its key list **once, at startup**. Revoking a key there
+   means restarting the server — unloading and reloading several gigabytes of weights, and dropping
+   every other client — because one key leaked into a pasted log. The gateway asks the keystore per
+   request, uncached, so a revoked key stops working on the *next* request. That is the difference
+   between a credential system a user will actually rotate and one they will not.
+2. **The Anthropic dialect.** `POST /v1/messages`, `x-api-key`, a top-level `system` string, and a
+   stream of named SSE events. llama.cpp speaks none of it and never will — it is an OpenAI-shaped
+   server by design. `gateway/anthropic.py` owns the translation as a pure function over dicts;
+   `gateway/server.py` owns the sockets. That split is what makes the streaming state machine
+   testable against recorded payloads with nothing running.
+3. **Per-key accounting.** llama-server knows how many tokens it produced; it does not know *who*
+   asked. The gateway is the only component that sees identity and traffic at once.
+
+The routes are `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` (byte passthrough),
+`/v1/models` (the upstream's own answer, with the GGUF path reduced to its stem so a picker is
+readable and your home directory is not disclosed), `/v1/messages` (translated), and `/health`
+(unauthenticated, body-less, and deliberately **not** a probe of the upstream — so a green health
+check with a dead model is a reachable state, and `GET /v1/models` is the authenticated probe for
+the other question).
+
+### Two locks, and the order they are installed in
+
+When the gateway is on, ForgeLoop also mints a **separate internal key** and writes it `0600` to a
+`--api-key-file` under `<cache>/run/` — never `--api-key K` on a command line, which every process
+on the machine can read — so llama-server refuses anything that does not carry it. The gateway
+presents that key upstream; the *client's* credential is consumed at the gateway and stops there,
+so a compromised upstream learns nothing about who is calling. It is a second lock, not the primary
+one: llama-server reads the file once at startup, so revocation is immediate at the gateway and
+takes effect here only on a restart. If the file cannot be written, or the build has no
+`--api-key-file`, that is a **note on the session, not a failure** — trading a working endpoint for
+a hardening step would be the wrong direction, and the note says plainly what is missing.
+
+Three orderings in `session.py` make this safe rather than merely working, and each is enforced
+with `finally` rather than with hope:
+
+* **The gateway starts LAST**, after the upstream is healthy and after any autotuning — because its
+  upstream is fixed at construction and the tuner *relaunches* the server on a possibly different
+  port.
+* **A gateway that cannot bind stops the upstream** before it raises. A failure that left an orphaned
+  llama-server holding several gigabytes of VRAM would cost the user their GPU until they found the
+  process, which is far worse than the port conflict that caused it.
+* **`Session.stop()` tears the gateway down BEFORE the runtime**, so no thread and no listening
+  socket outlives the model it was fronting — and the runtime stops even if the gateway's own
+  shutdown misbehaves.
+
+### Connecting other software
+
+`serve` prints copy-pasteable setup for the OpenAI SDK, the Anthropic SDK, `curl` and the
+environment-variable form; `fleet connect` reprints it in a second terminal from the note `serve`
+leaves at `<cache>/endpoint.json` (host, port, model id, public key ids — **never a key**). The rule
+both obey is that *a recipe you must edit is a recipe that fails*: every value is the real one from
+the running session, and the one thing ForgeLoop cannot supply — your key, because it holds only a
+hash — is a conspicuous `PASTE_YOUR_KEY_HERE` with a sentence explaining why.
+
+**The full connection guide, and the complete list of what the Anthropic translation does NOT
+carry, is [docs/LOCAL_API.md](./LOCAL_API.md).** Read the incompatibility section there before
+pointing a Claude-based agent at a 4B model: server-side tools, citations, the Files API, prompt
+caching and the Batch API have no local counterpart, and a correct wire format does not make a
+small model behave like a frontier one.
+
+---
+
 ## Security posture
 
 **A model repo is a stranger's files landing on your disk, and some of those formats are literally
@@ -1058,11 +1220,40 @@ anything that runs?*
   ever exist and the interesting one is always the one nobody thought of. `HF_TOKEN` is re-admitted
   only for the *download* step against a gated repo — a launched inference server makes no outbound
   requests and never receives it.
-* **Local-only bind.** `llama-server` has no authentication. The adapter binds `127.0.0.1` unless
-  you explicitly set another host; binding `0.0.0.0` publishes an unauthenticated model endpoint —
-  and through it, the machine's compute — to every host on the network. The fleet honours an
-  explicit override (containers, LAN dev boxes are legitimate) but emits a loud note, and it never
-  chooses a non-loopback host on your behalf.
+* **Local-only bind.** `llama-server` has no authentication of its own. The adapter binds
+  `127.0.0.1` unless you explicitly set another host; binding `0.0.0.0` publishes an unauthenticated
+  model endpoint — and through it, the machine's compute — to every host on the network. The fleet
+  honours an explicit override (containers, LAN dev boxes are legitimate) but emits a loud note, and
+  it never chooses a non-loopback host on your behalf.
+* **Authentication is opt-in and lives in front, not inside.** `fleet serve --api-key` starts the
+  gateway described in [Serving it to other software](#serving-it-to-other-software--keys-and-the-front-door);
+  without it nothing has changed. The keystore holds SHA-256 digests and never a key. Every denial —
+  missing header, malformed header, unknown key, revoked key, expired key — returns the **same**
+  401 body, because a message distinguishing "no such key" from "that key was revoked" is an oracle
+  telling somebody working through a list of leaked strings which one used to be real. Keys are
+  never accepted in a query string (they end up in server logs, browser history and proxy logs); the
+  401 says so, and the value is never read, compared or logged.
+* **The gateway's upstream is fixed at construction and validated to be loopback.** Nothing from a
+  request — not a body key, not a header, not a query parameter, not the request target — builds the
+  outbound call. The outbound path is a literal the router picks from `UPSTREAM_PATHS`, a
+  `frozenset` of four strings, re-checked before a socket is opened. "Could this become an open
+  forward proxy?" is therefore a set-membership question rather than a code-review question; an
+  absolute-form request line is a 404 before routing, and `CONNECT` is refused by name. A CORS
+  wildcard is refused at construction rather than offered as an opt-in.
+* **`--lan` is gated four ways, and every gate is a refusal rather than a warning.** It requires
+  `--api-key` (there is no flag that overrides this); it binds **one named address** discovered from
+  the OS routing table via a UDP socket toward RFC 5737 TEST-NET-1 — no packet is sent — and refuses
+  rather than falling back to `0.0.0.0` if it cannot name one; the keystore is re-checked at
+  `start()` rather than at construction, so a gateway configured for the LAN and started after its
+  last key was revoked will not open the port, and a keystore that will not say how many usable keys
+  it holds counts as a refusal; and the exposure notice — who can reach it, what they can do, what
+  they need, and that the key and every prompt cross the network in **plain HTTP** — is printed
+  before the socket exists. `--yes` skips the question, not the paragraph.
+* **Nothing about a request is logged but its shape.** One access line per request: peer address,
+  method, path with the query string stripped, status, duration, the key's *public id*, a short
+  note. No prompt text, no completion text, no headers, no bodies — enforced by there being no field
+  to put them in (`KeyUsage` is three `int`s and `record_usage` raises on a non-integer rather than
+  coercing), with `scrub()` as a backstop and not as the mechanism.
 * **Downloads are verified before they are published.** sha256 runs on the `.part` file, so a file
   that fails it never appears at the destination path at all. A *short* file (dropped connection) is
   kept and resumed; a *wrong-hash* or over-long file is deleted, because "resuming" a file that is
@@ -1090,6 +1281,15 @@ weaker statement than "safe".
 **A process that must not be trusted needs a real boundary: a container, the way `DockerSandbox`
 gives the verifier one.** The right response to a DANGEROUS scan verdict is not "sandbox the
 environment", it is *do not run this model*.
+
+**The authenticated endpoint sits on the same side of that line.** An API key in front of a local
+model is a real access control and it is **not** a public-internet-facing server: there is no TLS,
+no rate limiting (the only bound is 32 concurrent connections, past which the answer is an immediate
+503 with `Retry-After` rather than a queue — a stability bound, not an abuse control), and no
+tenancy (`ApiKey.scopes` exists and nothing enforces it; every valid key reaches every route). The
+boundary is that the port is on `127.0.0.1`. Move it off loopback with `--lan` and what protects the
+model is one bearer token travelling in plaintext over a network you are asserting you control. The
+full statement is in [docs/LOCAL_API.md](./LOCAL_API.md#what-this-is-not).
 
 ---
 
@@ -1125,6 +1325,19 @@ Stated as a roadmap, not as a disclaimer paragraph nobody reads.
   parallel downloader loses data, and not losing data is the module's entire job.
 * **A `Session` does not survive the process.** It holds a live child, and the only honest way to
   hold one is to also be able to stop it. Daemon/attach mode is deliberately out of scope.
+* **The authenticated endpoint has no TLS, no rate limiting and no scope enforcement.** It is a
+  local-network convenience, not a public-internet-facing server; the full statement is in
+  [docs/LOCAL_API.md](./LOCAL_API.md#what-this-is-not).
+* **On Windows, the keystore read can collide with the usage-counter write.** Verification re-reads
+  `keys.json` on every request (that is what makes revocation immediate) while the gateway mirrors
+  usage counters into the same file with `os.replace`. Opening a file mid-replace raises `EACCES` on
+  Windows, the keystore fails **closed** — correctly, since an auth store that failed *open* on a
+  read error would hand the endpoint to whoever could disturb a file — and the request gets a
+  spurious 401. **Measured on Windows 10 at 2 spurious 401s in 60** sequential authenticated
+  requests with mirroring on, and **0 in 60** with it off. POSIX `rename` opens no window in which
+  a concurrent `open()` fails this way, which is a statement about the OS contract and not a second
+  measurement. The workaround today is `Gateway(..., persist_usage=False)`, which costs durable
+  per-key counters and nothing else.
 
 **Not built yet — the roadmap**
 

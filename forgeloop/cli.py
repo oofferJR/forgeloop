@@ -7,7 +7,8 @@
     forgeloop ingest --github <owner/repo> --issue <n> [--language <lang>]
                      [--checks "<cmd>" ...] [--out <file>]
     forgeloop setup
-    forgeloop fleet <scan|search|model|plan|serve|recommend|optimize|bench|cache|install|setup> ...
+    forgeloop fleet <scan|search|model|plan|serve|recommend|optimize|bench|cache|install|setup>
+                    <key|connect> ...
 """
 from __future__ import annotations
 
@@ -1120,6 +1121,11 @@ def _render_fleet_doctor(force_plain: bool) -> None:
     end at "llama-server not found", which is a true statement the reader can do nothing with;
     `forgeloop fleet install` is now the one command that resolves it, and the note says so only
     when it is actually the outstanding problem.
+
+    Batch 14 adds a second such line, for the same reason and by the same mechanism: "you have
+    issued no API key" is a warn the reader can act on in one command, and the fix names it. Both
+    fixes are matched on the label PREFIX that `doctor_checks` writes, never on position, so a
+    reworded label makes the fix line disappear (visible) rather than attach to the wrong check.
     """
     from forgeloop import ui
     from forgeloop.fleet import cli as fleet_cli
@@ -1136,15 +1142,22 @@ def _render_fleet_doctor(force_plain: bool) -> None:
     # be here and it described a positional check this function never performed.
     missing_runtime = any(c.state == "warn" and c.label.startswith("local model server:")
                           for c in checks)
-    fix = ("  fix: `forgeloop fleet install` downloads the right build for this machine, "
-           "or `forgeloop setup` walks you through the whole thing.")
+    no_keys = any(c.state == "warn" and c.label.startswith("endpoint keys:") for c in checks)
+    fixes: list[str] = []
+    if missing_runtime:
+        fixes.append("  fix: `forgeloop fleet install` downloads the right build for this machine, "
+                     "or `forgeloop setup` walks you through the whole thing.")
+    if no_keys:
+        fixes.append("  fix: `forgeloop fleet key new` mints an API key for the local endpoint. "
+                     "You need one before other software — or another machine — can use a model "
+                     "running here.")
 
     con = ui._console(force_plain)
     if con is None:
         print("\nlocal fleet (forgeloop fleet)\n")
         for check in checks:
             print(f"  [{_FLEET_MARKS[check.state][0]}] {check.label}")
-        if missing_runtime:
+        for fix in fixes:
             print(f"\n{fix}")
         print("\n  note: `forgeloop fleet scan` prints the full machine profile.")
         return
@@ -1161,19 +1174,20 @@ def _render_fleet_doctor(force_plain: bool) -> None:
         tbl.add_row(f"[{color}]{mark}[/{color}] " + check.label)
     con.print(Panel(tbl, title="[b]local fleet[/b]", title_align="left",
                     border_style=worst, padding=(1, 2)))
-    if missing_runtime:
+    for fix in fixes:
         con.print(f"[{ui.ACCENT}]{fix}[/{ui.ACCENT}]")
     con.print(f"[{ui.DIM}]  note: `forgeloop fleet scan` prints the full machine profile."
               f"[/{ui.DIM}]")
 
 
 def _render_fleet_status(force_plain: bool) -> None:
-    """One line about the fleet for `forgeloop status`: what is cached, and whether it was tuned
-    HERE.
+    """One line about the fleet for `forgeloop status`: what is cached, whether it was tuned HERE,
+    and how many API keys still work.
 
     Cheap by construction (see forgeloop.fleet.cli.status_summary — it profiles the machine only
-    when there is a tuned config to attribute), and wrapped, because a status panel that raises is
-    worse than one that is silent about an optional subsystem.
+    when there is a tuned config to attribute, and the Batch-14 key count is one read of a small
+    JSON file that never names a key), and wrapped, because a status panel that raises is worse
+    than one that is silent about an optional subsystem.
     """
     from forgeloop import ui
     from forgeloop.fleet import cli as fleet_cli

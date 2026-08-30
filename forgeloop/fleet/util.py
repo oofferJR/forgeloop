@@ -29,11 +29,16 @@ What lives here and why it is correct:
   one machine will ever hold, and short enough to print in a table. It is NOT a security primitive
   and must never be used to authenticate a downloaded file — that is sha256-in-full's job.
 
-* **Atomic JSON.** :func:`write_json` writes a sibling temp file and ``os.replace``\\ s it into
-  position. ``os.replace`` is atomic on POSIX and on Windows (``MoveFileEx`` with
+* **Atomic writes.** :func:`write_text_atomic` writes a sibling temp file and ``os.replace``\\ s it
+  into position. ``os.replace`` is atomic on POSIX and on Windows (``MoveFileEx`` with
   ``REPLACE_EXISTING``) *for paths on the same volume*, which a sibling temp always is. This
   matters because the fleet's caches are written mid-benchmark: a Ctrl-C between ``open("w")`` and
   the last ``write`` would otherwise leave a truncated ``models.json`` that poisons every later run.
+  :func:`write_json` and :func:`forgeloop.fleet.keys.write_api_key_file` are both thin wrappers
+  over it — there is exactly ONE implementation of the temp-name/replace/cleanup dance in the
+  package, and this is it. Writers of the same path within one process are serialized there too,
+  because on Windows a unique temp name is *not* enough to make concurrent replaces succeed; the
+  measurements behind that sentence are in the function's own docstring.
 
 Limitations, stated plainly: :func:`human_duration` and :func:`bar` are cosmetic and lossy (they
 round, and ``bar`` quantises to 1/8th of a cell); nothing here validates that the numbers it is
@@ -43,12 +48,15 @@ responsible for labelling which is which (see ``types.QuantProfile.measured`` an
 """
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import os
+import threading
+import time
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Iterable, Optional, Union
+from typing import Any, Callable, Iterable, Optional, Union
 
 # --------------------------------------------------------------------------------------------
 # Binary size constants. Named so call sites read as prose ("4 * GIB") instead of 4294967296.
@@ -67,6 +75,12 @@ _FULL_BLOCK = "█"
 _EMPTY_BLOCK = "░"
 
 PathLike = Union[str, "os.PathLike[str]", Path]
+
+#: Per-call suffix for :func:`write_text_atomic`'s sibling temp file. ``itertools.count().__next__``
+#: is a single C-level operation, so concurrent threads get distinct values without a lock; the pid
+#: in the same name is what separates processes. Module state, not a side effect: creating a counter
+#: touches nothing outside this module.
+_TMP_SEQ = itertools.count()
 
 
 def _finite(x: Any) -> Optional[float]:
@@ -176,26 +190,157 @@ def read_json(path: PathLike, default: Any = None) -> Any:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+#: How long :func:`_replace_with_retry` keeps trying a replace that Windows refused because a
+#: reader has the destination open, and how long it sleeps between attempts. Half a second is far
+#: longer than any read this package performs (they are all a few kilobytes of JSON) and far shorter
+#: than a person waiting on a command would notice.
+REPLACE_RETRY_S: float = 0.5
+REPLACE_RETRY_INTERVAL_S: float = 0.005
+
+
+#: One lock per write target, keyed on the absolute path as a string. Created on first use and kept
+#: for the life of the process: it is one small entry per file this process ever writes atomically,
+#: which is a handful.
+#:
+#: Keyed on the ABSOLUTE path rather than on the spelling, so ``Path("keys.json")`` and
+#: ``Path("/home/x/keys.json")`` contend for the same lock instead of for two that protect nothing.
+#: Not ``resolve()``: that is a syscall, this is on the write path of every cache update, and the
+#: symlink case it would additionally catch does not arise for files this package creates in
+#: directories it creates. :func:`forgeloop.fleet.keys._path_lock` makes the opposite trade for its
+#: own lock — it resolves, and memoises the result — because a keystore reached through a symlinked
+#: cache root is a configuration a user can actually produce with ``FORGELOOP_HOME``.
+_TARGET_LOCKS: "dict[str, threading.RLock]" = {}
+_TARGET_LOCKS_GUARD = threading.Lock()
+
+
+def _target_lock(path: Path) -> "threading.RLock":
+    """The process-wide lock for one write target. See :func:`write_text_atomic` for why.
+
+    ``RLock`` and not ``Lock``: ``before_replace`` is a caller-supplied callable, and a caller whose
+    hook writes something through this same function would deadlock on a plain mutex. Reentrancy
+    costs nothing and removes a footgun that would only fire in somebody else's code."""
+    key = str(path if path.is_absolute() else path.absolute())
+    with _TARGET_LOCKS_GUARD:
+        lock = _TARGET_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _TARGET_LOCKS[key] = lock
+        return lock
+
+
+def _tmp_name_for(path: Path) -> Path:
+    """The sibling temp path for one write of ``path``. **A different one on every call.**
+
+    Named as a function so the uniqueness property can be asserted directly rather than inferred
+    from the absence of a race. See :func:`write_text_atomic` for why per-process was not enough."""
+    return path.with_name(f"{path.name}.tmp-{os.getpid()}-{next(_TMP_SEQ):x}")
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """``os.replace``, retrying a Windows sharing violation for :data:`REPLACE_RETRY_S`.
+
+    On POSIX ``rename(2)`` does not care that somebody has the destination open — the directory
+    entry is swapped and the reader keeps reading the old inode. Windows is not like that: unless
+    every open handle was opened with ``FILE_SHARE_DELETE`` (and CPython's ``open()`` does not),
+    ``MoveFileEx(..., REPLACE_EXISTING)`` fails with ``ERROR_ACCESS_DENIED``, which Python raises as
+    :class:`PermissionError`. So on Windows a perfectly ordinary reader makes a perfectly ordinary
+    writer fail, and the fleet has readers and writers on the same files by design: the gateway
+    authenticates against ``keys.json`` on every request while mirroring that request's counters
+    back into it, and a second terminal running ``forgeloop fleet key list`` reads it too.
+
+    Retrying is the whole fix, because the condition is transient by construction — those readers
+    hold the file for microseconds. Only :class:`PermissionError` is retried; a real
+    :class:`OSError` (a full disk, a read-only volume, a vanished directory) is not transient and is
+    raised immediately, so a genuine failure still fails fast and loudly."""
+    deadline = time.monotonic() + max(0.0, REPLACE_RETRY_S)
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(REPLACE_RETRY_INTERVAL_S)
+
+
+def write_text_atomic(path: PathLike, text: str, *, newline: Optional[str] = None,
+                      before_replace: Optional[Callable[[Path], None]] = None) -> Path:
+    """Atomically write ``text`` to ``path`` as UTF-8; create parents; return the path.
+
+    **The package's one atomic-write implementation.** Writes ``<name>.tmp-<pid>-<seq>`` alongside
+    the target and ``os.replace``\\ s it in, so a reader never observes a half-written file and a
+    crash mid-write leaves the previous version intact. The temp file is a sibling (same directory,
+    therefore same volume), which is what makes ``os.replace`` atomic on Windows as well as POSIX.
+    On failure the temp file is removed.
+
+    **Concurrent writers of the SAME path are serialized here, and the temp name is unique per
+    call.** Two separate problems, and it is worth being exact about which fixes what, because an
+    earlier version of this docstring credited the wrong one:
+
+    * *The name.* It used to be ``<name>.tmp-<pid>`` alone, which is unique per *process* and
+      therefore NOT unique per *call*: two threads of one process writing the same target both
+      opened and wrote the same temp path, so the bytes that landed could be a mixture of two
+      documents. That is the quiet failure, and ``<seq>`` is what removes it.
+    * *The replace.* Making the name unique does **not** on its own make concurrent writes succeed
+      on Windows, and measuring says so plainly. 480 threads writing one target on this machine:
+      ``.tmp-<pid>`` + plain ``os.replace`` → 480 failures; per-call name + plain ``os.replace`` →
+      458; per-call name + :func:`_replace_with_retry` → 455. ``MoveFileEx`` onto a destination
+      another thread is replacing fails with ``PermissionError`` whatever the source is called, and
+      480 threads outlast the retry window. **With the per-path lock below: 0 of 480.**
+
+    So the lock is the mechanism and the unique name is the correctness condition underneath it.
+    Both are needed: the lock only covers one process, and a second ForgeLoop process is exactly
+    what :func:`_replace_with_retry` is for.
+
+    The caller ForgeLoop actually has is :class:`forgeloop.fleet.gateway.Gateway`, which mirrors
+    per-key counters into :class:`forgeloop.fleet.keys.KeyStore` from every worker thread. That path
+    happened to be safe already because :meth:`~forgeloop.fleet.keys.KeyStore._update` holds its own
+    per-path lock around the read-modify-write — but that is a property of *that* caller, and
+    "atomic" in this function's name is a promise to every caller. The lock lives here so the
+    promise is one.
+
+    :func:`write_json` is this function plus ``json.dumps``, and
+    :func:`forgeloop.fleet.keys.write_api_key_file` is this function plus a permission tightening.
+    Both used to carry their own copy of the temp-name/replace/cleanup dance, described in their
+    own docstrings as a "line-for-line mirror" that must not drift. A comment is not a mechanism;
+    this function is.
+
+    ``newline`` is passed to :meth:`io.open`. The default (``None``) is universal-newlines
+    translation, which is what every JSON cache here has always used. ``"\\n"`` forces LF on
+    Windows too, which is what a file destined for a POSIX-style line reader needs — llama.cpp
+    reads ``--api-key-file`` with ``std::getline``, which splits on ``\\n`` and does **not** strip a
+    trailing ``\\r``, so a CRLF key file registers every key with an invisible carriage return and
+    every request then fails authentication for no diagnosable reason.
+
+    ``before_replace`` is called with the **temp** path just before the replace, for a caller that
+    must have the finished file's permissions in place from the instant it becomes visible — the
+    keystore tightens to 0600 there so its temp file is never readable by another user even for the
+    moment it exists at the process umask."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with _target_lock(p):
+        tmp = _tmp_name_for(p)
+        try:
+            with tmp.open("w", encoding="utf-8", newline=newline) as handle:
+                handle.write(text)
+            if before_replace is not None:
+                before_replace(tmp)
+            _replace_with_retry(tmp, p)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+    return p
+
+
 def write_json(path: PathLike, data: Any, indent: int = 2) -> Path:
     """Atomically write ``data`` as UTF-8 JSON to ``path``; create parents; return the path.
 
-    Writes ``<name>.tmp-<pid>`` alongside the target and ``os.replace``\\ s it in, so a reader never
-    observes a half-written file and a crash mid-write leaves the previous version intact. The temp
-    file is a sibling (same directory, therefore same volume), which is what makes ``os.replace``
-    atomic on Windows as well as POSIX. On failure the temp file is removed."""
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f"{p.name}.tmp-{os.getpid()}")
-    try:
-        tmp.write_text(json.dumps(data, indent=indent, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp, p)
-    except BaseException:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
-    return p
+    Thin over :func:`write_text_atomic`, which owns the temp-file-and-replace mechanism; this adds
+    only the serialization and the trailing newline."""
+    return write_text_atomic(path, json.dumps(data, indent=indent, ensure_ascii=False) + "\n")
 
 
 def human_duration(seconds: Optional[float]) -> str:

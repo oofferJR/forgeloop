@@ -12,9 +12,20 @@ dependencies = [
 [project.optional-dependencies]
 anthropic = ["anthropic>=0.40"]
 dev = ["pytest>=7"]
+# BUILD-TIME ONLY. PyInstaller turns the checkout into packaging/../dist/forgeloop.exe and is never
+# imported by anything ForgeLoop runs; it belongs here and nowhere near `dependencies` above, which
+# stays at pydantic + pyyaml. Nothing in `forgeloop/` may import PyInstaller — the one place it is
+# referenced is packaging/build_desktop.py, which runs it as a subprocess and, when it is absent,
+# prints this extra's install line instead of raising.
+#   pip install -e ".[build]" && python packaging/build_desktop.py
+build = ["pyinstaller>=6"]
 
 [project.scripts]
 forgeloop = "forgeloop.cli:main"
+# The full-screen terminal UI. A separate console script rather than a subcommand because wiring it
+# into forgeloop/cli.py is a later pass by someone else; this entry point works today and does not
+# touch that file. `forgeloop.tui.app:main(argv) -> int` is the whole contract.
+forgeloop-tui = "forgeloop.tui.app:main"
 
 [build-system]
 requires = ["setuptools>=68"]

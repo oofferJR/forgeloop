@@ -46,6 +46,17 @@ host on the network. The fleet will honour an explicit override because there ar
 (a container, a LAN dev box), but it emits a loud note when it does, and it never chooses a
 non-loopback host on the user's behalf.
 
+**And a lock on the server itself, as the second layer.** :func:`build_argv` will emit
+``--api-key-file`` (never ``--api-key``; see :data:`API_KEY_FLAG` for why a command line is a public
+place) so that llama-server refuses requests that carry no key. This exists because the ForgeLoop
+gateway — :mod:`forgeloop.fleet.gateway` — only guards the port *it* binds: any other process on
+this machine can dial the loopback port llama-server is listening on and, without this flag, use the
+model with no credential at all. It is explicitly the **second** lock, not the primary one, because
+llama-server reads that file exactly once at startup: revoking a key stops it at the gateway on the
+next request and does not stop it here until the server restarts. Fast lock in front, slow bolt
+behind. :func:`install_api_key_file` and :func:`remove_api_key_file` are the file's two halves and
+the caller owns both.
+
 **Honest limitations.**
 
 * Capability detection is only as good as ``--help``. A build whose help we cannot run (missing
@@ -68,6 +79,7 @@ Importing this module probes nothing.
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -104,7 +116,12 @@ from forgeloop.fleet.runtimes.base import (
     tail_lines,
 )
 from forgeloop.fleet.types import FleetError, InferenceConfig, ModelProfile, RuntimeProfile
-from forgeloop.fleet.util import probe_spawn_kwargs
+from forgeloop.fleet.util import PathLike, probe_spawn_kwargs
+
+#: Module logger. Used only for the handful of best-effort filesystem operations that must not
+#: raise (removing the key file after a stop) — everything a user needs to act on travels on a
+#: :class:`~forgeloop.fleet.runtimes.base.LaunchError` or in ``BuildResult.dropped`` instead.
+LOG = logging.getLogger("forgeloop.fleet.runtimes.llamacpp")
 
 # =============================================================================================
 # Constants
@@ -149,6 +166,42 @@ PROBE_HTTP_TIMEOUT_S: float = 2.0
 
 #: Grace period between the polite stop signal and SIGKILL/TerminateProcess.
 DEFAULT_STOP_GRACE_S: float = 10.0
+
+#: The flag that gives llama-server its own authentication, and the ONLY spelling ForgeLoop will
+#: emit for it. llama.cpp offers two: ``--api-key KEY`` and ``--api-key-file FNAME``. The first is
+#: never used here and :func:`build_argv` refuses to pass it through from ``extra`` either, because
+#: a command line is public: on Linux it is ``/proc/<pid>/cmdline``, readable by every process of
+#: the same user and printed by ``ps``; on Windows every process lister and one WMI query shows it;
+#: and it would land verbatim in the launch log this module writes for diagnostics. A 0600 file is
+#: the only defensible way to hand a secret to a child process without a pipe.
+API_KEY_FLAG: str = "--api-key-file"
+
+#: Where a launch's key file lives: ``<fleet cache>/run/``. Deliberately NOT one of
+#: :data:`forgeloop.fleet.cache.SUBDIRS` — those five are regenerable caches that a user may delete
+#: at any time, and this is a live file a running server was started against. ``run/`` says what it
+#: is: state that belongs to a process, not to a cache. :func:`forgeloop.fleet.keys.write_api_key_file`
+#: makes the directory 0700 on POSIX before it writes into it.
+API_KEY_DIR: str = "run"
+
+#: Filename prefix for that file. The suffix is the key's PUBLIC id (see
+#: :func:`forgeloop.fleet.keys.key_id_for`), which is safe to print, is derived from the digest
+#: rather than from the key, and makes the name deterministic for a given key — so a test with an
+#: injected rng gets a predictable path, and two sessions holding the same key share one file
+#: instead of racing over two.
+API_KEY_FILE_PREFIX: str = "llama-api-keys-"
+
+#: Extension. Plain ``.txt`` because that is what it is: one key per line, LF, no structure.
+API_KEY_FILE_SUFFIX: str = ".txt"
+
+#: How long a file in :data:`API_KEY_DIR` must have gone untouched before :func:`sweep_api_key_files`
+#: treats it as residue from a session that died without cleaning up. **A prior, not a measurement**,
+#: and chosen from the two failure directions rather than from a feeling: too short and a sweep
+#: deletes a live long-running session's key file, which costs that session its next *relaunch*
+#: (recovery or a tuned winner) because :meth:`LlamaCppAdapter.launch` refuses to start
+#: unauthenticated; too long and plaintext keys for dead servers sit on disk. One day is longer than
+#: any launch, recovery ladder or autotune cycle — all of which rewrite the file — and short enough
+#: that a machine that crashed yesterday is clean by the next time the fleet is used.
+STALE_API_KEY_FILE_S: float = 24.0 * 3600.0
 
 #: Directories to search after the environment variable and PATH. Ordered most-specific first.
 #: Deliberately short: a long list of guesses is a slow no-op on the machines that need it least.
@@ -329,6 +382,10 @@ _FEATURE_MAP: Dict[str, str] = {
     "--ubatch-size": "ubatch",
     "-ub": "ubatch",
     "--rpc": "rpc",
+    # Not a tuning knob: this is what lets the fleet put a lock on the upstream itself, so a
+    # caller (the CLI, `session.start(gateway=True)`) can ask `profile.supports("api_key_file")`
+    # before promising a user defence in depth this particular build cannot provide.
+    "--api-key-file": "api_key_file",
 }
 
 #: The backend names that mean "this build can put layers on an accelerator". Spelled once because
@@ -1022,6 +1079,7 @@ def build_argv(
     caps: Optional[HelpCapabilities] = None,
     *,
     binary: str = "llama-server",
+    api_key_file: Optional[PathLike] = None,
 ) -> BuildResult:
     """Translate an :class:`InferenceConfig` into a llama-server argv, gated on ``caps``. PURE.
 
@@ -1052,6 +1110,25 @@ def build_argv(
     * ``--fit`` (newer builds' automatic layer sizing) is turned **off** when the build accepts a
       value for it, because the fleet has already computed a layer count from a memory estimate and
       an auto-fitter silently overriding it would make every prediction in the plan wrong.
+
+    **``api_key_file`` — the upstream's own lock, and why it is the SECOND one.** When a path is
+    given, ``--api-key-file <path>`` is emitted (gated on ``caps`` like everything else) and
+    llama-server then refuses every request that does not present one of the keys in that file.
+    ``--api-key KEY`` is never emitted and cannot be reached through ``extra`` either — see
+    :data:`API_KEY_FLAG` for why a command line is a public place.
+
+    What this buys, stated exactly: **it protects the upstream even if the ForgeLoop gateway is
+    bypassed.** The gateway binds the port clients use; llama-server binds loopback behind it. Any
+    other process on this machine can connect to that loopback port directly, and without this flag
+    it can spend the GPU and read whatever the model is asked, with no credential at all. With it,
+    that process is refused too.
+
+    What it does **not** buy, and why the gateway remains the primary lock: llama-server reads this
+    file **once, at startup**. A key revoked in ForgeLoop's keystore stops working at the gateway on
+    the very next request and keeps working against llama-server until the server is restarted. Two
+    layers, different revocation latencies, and the fast one in front. It also cannot speak the
+    Anthropic shape, cannot report which key was used, and cannot count anything — all of which are
+    the gateway's job. Treat this as a bolt on the back door, not as the front door.
 
     Raises :class:`~forgeloop.fleet.types.FleetError` only for a config that cannot mean anything —
     an empty ``model_path``."""
@@ -1105,6 +1182,16 @@ def build_argv(
         )
     if int(config.port or 0) > 0:
         want(("--port",), int(config.port))
+
+    # -- upstream authentication ---------------------------------------------------------------
+    # Emitted here, right after the address it protects, so the argv reads in the order a reviewer
+    # asks the questions: where does this listen, and who may talk to it.
+    if api_key_file is not None:
+        want((API_KEY_FLAG,), str(api_key_file),
+             why="this llama.cpp build's --help does not list --api-key-file, so the model server "
+                 "itself cannot be locked and will answer ANY request that reaches its loopback "
+                 "port. ForgeLoop's gateway is then the only lock, and it only covers the port it "
+                 "binds — another process on this machine can still talk to llama-server directly")
 
     # -- sizing --------------------------------------------------------------------------------
     if int(config.context or 0) > 0:
@@ -1211,6 +1298,14 @@ def build_argv(
             # Already emitted by a rule above (e.g. --metrics). Emitting it twice is at best noise
             # and at worst an argument-parsing error, so the rule wins and the user is told.
             res.notes.append(f"extra key {key!r} was ignored: ForgeLoop already sets it")
+        elif _is_credential_flag(key):
+            res.dropped.append(
+                f"{key} (ForgeLoop does not put credentials on a command line: the argv of a "
+                f"running process is readable by every other process of this user, and it is also "
+                f"written verbatim into the launch log. Use install_api_key_file() and pass "
+                f"api_key_file= to LlamaCppAdapter.launch(), which puts the secret in a 0600 "
+                f"{API_KEY_FLAG} instead)"
+            )
         elif key.startswith("-"):
             want((key,), value if value else None,
                  why="this build's --help does not list this flag, which was passed through "
@@ -1231,6 +1326,162 @@ def _is_loopback(host: str) -> bool:
     if h in ("127.0.0.1", "::1", "localhost"):
         return True
     return h.startswith("127.")
+
+
+def _is_credential_flag(flag: str) -> bool:
+    """Would passing this flag through ``extra`` put a secret on the command line?
+
+    Delegates to :func:`forgeloop.fleet.security.is_credential_like`, which owns the fleet's ONE
+    list of credential-shaped names (``TOKEN``, ``SECRET``, ``API_KEY``, ``AUTH`` ... plus the
+    vendor prefixes). A second list here would drift from that one within a release, and the entry
+    that goes missing is always the interesting one.
+
+    The only work done here is spelling: that list is written for environment variables
+    (``HF_TOKEN``), so a flag is normalised to the same shape first — leading dashes stripped,
+    hyphens to underscores — which is what turns ``--api-key`` into ``API_KEY`` and gets it caught.
+
+    Deliberately over-broad in one visible way: ``--api-key-file`` is a *path*, not a secret, and it
+    matches too. That is the right answer anyway. The path must be one ForgeLoop wrote, holds for
+    the life of the launch and deletes afterwards; a path pasted into ``extra`` outlives the launch
+    inside a persisted :class:`~forgeloop.fleet.types.InferenceConfig` (the autotuner writes winners
+    to disk), and a relaunch six weeks later would point llama-server at a file that no longer
+    exists. ``api_key_file=`` on :meth:`LlamaCppAdapter.launch`, with the path from
+    :func:`install_api_key_file`, is the supported route and has an owner for the whole lifetime."""
+    from forgeloop.fleet.security import is_credential_like
+
+    normalized = str(flag or "").lstrip("-").replace("-", "_")
+    return bool(normalized) and is_credential_like(normalized)
+
+
+# =============================================================================================
+# The upstream's own key file
+# =============================================================================================
+def api_key_file_path(key_id: str, *, root: Optional[Path] = None) -> Path:
+    """Where the ``--api-key-file`` for a launch holding key ``key_id`` goes. Creates the directory.
+
+    ``key_id`` is the key's PUBLIC id (:func:`forgeloop.fleet.keys.key_id_for`) — a hash of the
+    digest, safe to print, and not usable to authenticate. Naming the file after it makes the path
+    deterministic for a given key, which is what lets a test with an injected rng assert on an exact
+    path, and it keeps two sessions that legitimately share a key on one file instead of two.
+
+    The cost of that sharing, stated because it is a real edge: if two sessions really do hold the
+    same key, the first to stop deletes the file, and a *relaunch* in the second (a recovery retry,
+    a tuned winner) then refuses to start because its key file is gone. Reaching that state needs
+    either an injected rng that returns a constant or a 2^-256 collision, so it is a footnote rather
+    than a hazard — but it is why the id and not a random suffix names the file, and it is the
+    behaviour to expect if you pin the rng in production.
+
+    Non-identifier characters are stripped rather than trusted: this function is the boundary
+    between an id (which today can only be hex, but arrives as a string) and a filesystem path, and
+    an id containing ``..`` or a separator must not be able to choose where the file lands."""
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", str(key_id or ""))[:32] or "session"
+    directory = Path(root) if root is not None else fleet_cache_dir(API_KEY_DIR)
+    return directory / f"{API_KEY_FILE_PREFIX}{safe}{API_KEY_FILE_SUFFIX}"
+
+
+def install_api_key_file(plaintexts: Sequence[str], *, key_id: str,
+                         root: Optional[Path] = None) -> Path:
+    """Write ``plaintexts`` where llama-server can read them, 0600, and return the path.
+
+    Two lines of code and a deliberate seam. The **format** and the **permissions** belong to
+    :func:`forgeloop.fleet.keys.write_api_key_file`, which knows llama.cpp's ``std::getline``
+    parser verbatim (``#`` only at column zero, LF endings, empty file means *no authentication*
+    and is therefore refused) and writes atomically at 0600 inside a 0700 directory. The **location**
+    belongs here, because ``--api-key-file`` is this runtime's flag.
+
+    Whoever calls this owns the deletion. The file holds plaintext keys, and it exists only so a
+    child process can read it once at startup; :func:`remove_api_key_file` is the other half and
+    :meth:`forgeloop.fleet.session.Session.stop` is where the pair is closed for a session.
+
+    Raises :class:`~forgeloop.fleet.keys.KeyStoreError` (a
+    :class:`~forgeloop.fleet.types.FleetError`) for an empty list or a key that cannot be written
+    one-per-line."""
+    from forgeloop.fleet.keys import write_api_key_file
+
+    return write_api_key_file(list(plaintexts), api_key_file_path(key_id, root=root))
+
+
+def remove_api_key_file(path: Optional[PathLike]) -> bool:
+    """Delete a key file. Returns whether it is gone. **Never raises** — it runs in ``finally``.
+
+    Idempotent: a file that was never written, or was already removed, is a success. The only
+    failure this can report is a real one (a lock, a permission), and it reports it as ``False``
+    plus a warning in the log rather than as an exception, because the caller is by then either
+    shutting down or handling a launch failure and must not have that replaced by a second error
+    about a temporary file.
+
+    Deleting is best-effort in a way worth stating plainly: ``unlink`` removes the directory entry,
+    it does not scrub the bytes, and on a copy-on-write or journalling filesystem (or an SSD's
+    remapped blocks) the contents may survive on the media until they are overwritten. The
+    mitigation that does not depend on the filesystem is the one the keystore already uses — the key
+    in that file is one ForgeLoop minted for this session, and revoking it makes the recovered bytes
+    worthless."""
+    if path is None:
+        return True
+    target = Path(path)
+    try:
+        target.unlink()
+    except FileNotFoundError:
+        return True
+    except OSError as exc:  # pragma: no cover - permissions / a lock on Windows
+        LOG.warning("llamacpp: could not remove the api key file %s (%s); it holds plaintext keys "
+                    "for a server that is no longer running — delete it by hand", target, exc)
+        return False
+    return True
+
+
+def sweep_api_key_files(*, keep: Optional[PathLike] = None, root: Optional[Path] = None,
+                        older_than_s: float = STALE_API_KEY_FILE_S,
+                        now: Optional[float] = None) -> List[Path]:
+    """Delete abandoned ``--api-key-file``\\ s in the run directory. Returns what went. Never raises.
+
+    **The hole this closes.** :func:`remove_api_key_file` is called from
+    :meth:`forgeloop.fleet.session.Session.stop` and from ``start()``'s failure paths, which covers
+    every *orderly* end. Nothing covers a disorderly one — ``taskkill /F``, a power cut, an OOM
+    killer, a bluescreen — and after one of those a file of **plaintext keys for a server that no
+    longer exists** stays in ``<fleet cache>/run/`` forever. Nothing swept it: it is deliberately
+    outside :data:`forgeloop.fleet.cache.SUBDIRS`, so ``fleet cache clear`` does not touch it
+    either. Verified by killing a live ``fleet serve`` process tree: the file was still there, and
+    still readable, after the model, the gateway and the CLI were all gone.
+
+    Every session mints its **own** upstream key (see
+    :func:`forgeloop.fleet.session._install_upstream_lock`), so a file here belongs to exactly one
+    launch and to no other, and one belonging to a launch that has ended is pure residue.
+
+    **Why an age threshold rather than "delete everything but mine".** Two ForgeLoop sessions can
+    legitimately run at once, and the second one's file is not garbage merely because this one did
+    not write it. There is no portable, stdlib-only way to ask which process holds a file, so the
+    conservative proxy is time: :data:`STALE_API_KEY_FILE_S` is far longer than any launch, recovery
+    ladder or autotune cycle takes to *write* its file, and a live session's file is rewritten
+    whenever it relaunches. A session that has been up longer than that and then relaunches would
+    find its file gone and refuse to start — see :meth:`LlamaCppAdapter.launch`, which refuses
+    rather than coming up unauthenticated. That is the safe direction for the one case this trades
+    away, and it is why the window is a day rather than an hour.
+
+    ``keep`` is never removed regardless of age: the caller's own file, passed so that a sweep run
+    immediately after an install cannot delete what it just wrote."""
+    directory = Path(root) if root is not None else fleet_cache_dir(API_KEY_DIR)
+    spared = str(Path(keep).resolve()) if keep is not None else ""
+    cutoff = (time.time() if now is None else float(now)) - max(0.0, float(older_than_s))
+    removed: List[Path] = []
+    try:
+        candidates = sorted(directory.glob(f"{API_KEY_FILE_PREFIX}*{API_KEY_FILE_SUFFIX}"))
+    except OSError as exc:  # pragma: no cover - unreadable cache directory
+        LOG.debug("llamacpp: could not list %s (%s); not sweeping", directory, exc)
+        return removed
+    for candidate in candidates:
+        try:
+            if spared and str(candidate.resolve()) == spared:
+                continue
+            if candidate.stat().st_mtime > cutoff:
+                continue
+        except OSError:  # pragma: no cover - vanished between glob and stat
+            continue
+        if remove_api_key_file(candidate):
+            removed.append(candidate)
+    if removed:
+        LOG.info("llamacpp: removed %d abandoned api key file(s) from %s", len(removed), directory)
+    return removed
 
 
 # =============================================================================================
@@ -1449,14 +1700,19 @@ class LlamaCppAdapter(RuntimeAdapter):
 
     # -- command ------------------------------------------------------------------------------
     def build_command(self, config: InferenceConfig,
-                      caps: Optional[HelpCapabilities] = None) -> List[str]:
+                      caps: Optional[HelpCapabilities] = None,
+                      *, api_key_file: Optional[PathLike] = None) -> List[str]:
         """The argv, gated on detected capabilities. The dropped list is available afterwards as
         ``self.last_build`` (a :class:`BuildResult`) — the ABC signature returns a plain list so the
         planner stays runtime-agnostic, while callers that want to *surface* the drops (the CLI) can
-        reach for the richer record or call :func:`build_argv` directly."""
+        reach for the richer record or call :func:`build_argv` directly.
+
+        ``api_key_file`` is passed straight through to :func:`build_argv`; it is here so a caller
+        can *preview* the command a locked launch would run without launching it."""
         caps = caps or self.capabilities()
         binary = self._binary_override or (self._profile_cache.binary if self._profile_cache else None)
-        result = build_argv(config, caps, binary=binary or BINARY_NAMES[0])
+        result = build_argv(config, caps, binary=binary or BINARY_NAMES[0],
+                            api_key_file=api_key_file)
         self.last_build = result
         return list(result.argv)
 
@@ -1472,6 +1728,7 @@ class LlamaCppAdapter(RuntimeAdapter):
         clock: Optional[Callable[[], float]] = None,
         poll_interval_s: float = READY_POLL_INTERVAL_S,
         log_dir: Optional[Path] = None,
+        api_key_file: Optional[PathLike] = None,
     ) -> RuntimeHandle:
         """Start llama-server and return only once it answers. Raises :class:`LaunchError` otherwise.
 
@@ -1493,7 +1750,22 @@ class LlamaCppAdapter(RuntimeAdapter):
         6. **On any failure, read the log tail, classify it, and raise with both.**
 
         ``spawn``/``sleep``/``clock`` are injection seams for the tests; with them supplied this
-        method runs to completion without creating a process."""
+        method runs to completion without creating a process.
+
+        ``api_key_file`` locks the server itself: the path is emitted as ``--api-key-file`` (gated
+        on this build's ``--help``, like every other flag) and llama-server then refuses any request
+        that does not present a key from that file. **This method does not create the file and does
+        not delete it** — see :func:`install_api_key_file` and :func:`remove_api_key_file`, and
+        :meth:`forgeloop.fleet.session.Session.stop` for the pair being closed in a ``finally``.
+        Ownership sits with the caller because the file must outlive this call (llama-server reads it
+        at startup, and the recovery ladder may relaunch several times against the same file) and
+        must not outlive the session. What this method does do is refuse to launch when the path is
+        not there: a missing key file means the server would come up **unauthenticated**, and
+        starting it anyway would hand the user a lock they believe is closed. That check is the one
+        place the flag is not merely best-effort.
+
+        The file's contents never reach the argv, the launch log, an exception message or a note.
+        The path does, and is meant to."""
         spawn_fn = spawn or _default_spawn
         sleep_fn = sleep or time.sleep
         clock_fn = clock or time.monotonic
@@ -1516,12 +1788,20 @@ class LlamaCppAdapter(RuntimeAdapter):
         if not model_path.exists():
             raise LaunchError(f"model file does not exist: {model_path}", kind=KIND_MODEL_MISSING)
 
+        if api_key_file is not None and not Path(api_key_file).is_file():
+            raise LaunchError(
+                f"the api key file {api_key_file} does not exist. ForgeLoop was asked to lock "
+                f"llama-server with it and will not start the server without it — the server would "
+                f"come up with no authentication at all, which is the opposite of what was asked",
+                kind=KIND_UNKNOWN,
+            )
+
         port = int(config.port or 0)
         if port <= 0:
             port = pick_port(DEFAULT_PORT, str(config.host or DEFAULT_HOST))
             config = _with_port(config, port)
 
-        built = build_argv(config, caps, binary=binary)
+        built = build_argv(config, caps, binary=binary, api_key_file=api_key_file)
         host = str(config.host or DEFAULT_HOST)
         base_url = f"http://{host}:{port}"
 
@@ -1865,13 +2145,16 @@ def _kind_hint(kind: str) -> str:
 
 
 __all__ = [
+    "API_KEY_DIR", "API_KEY_FILE_PREFIX", "API_KEY_FILE_SUFFIX", "API_KEY_FLAG",
+    "STALE_API_KEY_FILE_S",
     "BINARY_ENV_VAR", "BINARY_NAMES", "DEFAULT_HOST", "DEFAULT_PORT", "DEFAULT_READY_TIMEOUT_S",
     "DEFAULT_STOP_GRACE_S", "DEVICES_LISTED", "DEVICES_NONE", "DEVICES_UNKNOWN",
     "DEVICE_LIST_FLAG", "GPU_BACKEND_TOKENS", "NON_ACCELERATOR_DEVICE_IDS",
     "PROBE_TIMEOUT_S", "READY_POLL_INTERVAL_S", "RESERVED_EXTRA_KEYS",
     "RUNTIME_NAME",
     "BuildResult", "CommandResult", "Device", "DeviceProbe", "HelpCapabilities", "LlamaCppAdapter",
-    "build_argv", "classify_failure", "default_runner", "find_binary", "http_get",
-    "parse_backends", "parse_device_list", "parse_help", "parse_prometheus", "parse_version",
-    "pick_port", "port_is_free",
+    "api_key_file_path", "build_argv", "classify_failure", "default_runner", "find_binary",
+    "http_get", "install_api_key_file", "parse_backends", "parse_device_list", "parse_help",
+    "parse_prometheus", "parse_version", "pick_port", "port_is_free", "remove_api_key_file",
+    "sweep_api_key_files",
 ]

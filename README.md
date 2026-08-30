@@ -37,7 +37,7 @@ clean plain text otherwise (add `--plain` to force it); it never changes what an
 audit the judge → GRPO/CIPO with the anchored reward shaping → gate), the recommended
 `configs/training.24gb.full.yaml`, and a turnkey `scripts/gpu_rl_pipeline.py` (dry-run by default).
 
-## Status — Batches 1–4 DONE (proven end-to-end on real hardware), + Batch 12 (local fleet), + Batch 13 (runtime installer + setup assistant)
+## Status — Batches 1–4 DONE (proven end-to-end on real hardware), + Batch 12 (local fleet), + Batch 13 (runtime installer + setup assistant), + Batch 14 (keyed local API, OpenAI + Anthropic)
 
 What works **today**, fully offline (no Docker, no API key, no network):
 
@@ -94,6 +94,15 @@ What works **today**, fully offline (no Docker, no API key, no network):
 - **A ladder that always lands** — your configured model → your free-tier `MISTRAL_API_KEY` → `ANTHROPIC_API_KEY` → a small model already on disk → a scripted wizard needing no key, no network and no model. **Setup is never gated behind a credential or a download**
 - **`forgeloop/providers/mistral.py`** — key from the environment only, never stored, never logged, redacted out of every error, sent nowhere but Mistral
 - Full guide: **[docs/SETUP_ASSISTANT.md](./docs/SETUP_ASSISTANT.md)**
+
+**Batch 14 — the local model, behind a real API key, in both dialects** (`forgeloop/fleet/keys.py`, `forgeloop/fleet/gateway/`, all offline-verified)
+
+- **`forgeloop fleet key new | list | revoke | show`** — 256-bit keys stored as SHA-256 digests and **never** as plaintext. `new` is the only command that can ever print one; the record is a `slots=True` frozen dataclass with nowhere to hold a secret, so "shown once" is a property of the type rather than a rule someone remembers. Revocation is effective on the **next request** — no restart, no reload, nobody else dropped
+- **`forgeloop fleet serve <model> --api-key`** — an authenticated front door speaking the OpenAI shape *and* the Anthropic shape (`POST /v1/messages`, `x-api-key`, real `message_start`/`content_block_delta`/`message_stop` streaming), so tools written for a paid API work against a model on your own machine. The upstream is fixed at construction and validated loopback: "could this become an open forward proxy?" is a `frozenset` membership question, not a code review. Off by default — without the flag, `serve` is byte-for-byte what it was
+- **What does not translate is refused, not stripped** — server-side tools, the Files API and images without a multimodal projector fail with a 400 that names the feature, because a model told it can search the web and cannot is worse than an error. Prompt caching, citations, the Batch API and thinking signatures are named as absent in `UNSUPPORTED_FEATURES`, as data the CLI prints
+- **Nothing about a request is recorded but its shape** — method, path with the query string stripped, status, duration, the key's public id. Per-key usage is three integers, and `record_usage` **raises** on a non-integer instead of coercing, so "no prompt or completion text is ever stored" is enforced by there being no field to put it in
+- **`--lan` is gated four ways**, every one a refusal: it requires a key, binds one *named* address rather than every interface, re-checks the keystore at bind time, and prints who can reach it and that the key crosses the network in plaintext — before the socket exists
+- Full guide: **[docs/LOCAL_API.md](./docs/LOCAL_API.md)**
 
 > **LocalSandbox is NOT a security boundary.** It runs commands on the host (no fs/network
 > isolation). Fine for trusted, self-generated tasks. Untrusted repos need `DockerSandbox`
@@ -339,6 +348,39 @@ local worker earns its keep.
 > `forgeloop fleet serve` binds `127.0.0.1` and llama-server has no auth. The launched process runs
 > as you with your filesystem and network: the stripped environment and the repo scan are
 > defense-in-depth, **not** an isolation boundary. DockerSandbox is.
+
+### A local model behind a real API key — and both dialects
+
+That default is fine for ForgeLoop and useless for everything else you own, because every editor
+plugin, agent framework and RAG tool is built to take the two things it does not have: a **base URL
+and an API key**. `--api-key` supplies both, and adds an Anthropic-shaped `/v1/messages` route that
+llama.cpp does not have and never will:
+
+```bash
+forgeloop fleet key new --name "opencode on the laptop"   # minted once, stored as a SHA-256 hash
+forgeloop fleet serve Qwen/Qwen3-4B-GGUF --api-key        # the model, behind an authenticated door
+forgeloop fleet connect                                   # the setup, from any other terminal
+```
+
+```python
+from anthropic import Anthropic                       # a Claude-SDK tool, pointed at a local Qwen
+client = Anthropic(base_url="http://127.0.0.1:53411",  # the ROOT; the SDK appends /v1/messages
+                   api_key="fl-…")                     # what `key new` printed, once
+```
+
+The keystore holds **only a hash** — `key list` and `key show` cannot print a key, in `--json`
+either, because there is no path from a digest back to one. Revocation takes effect on the *next*
+request with no restart, which is the whole reason a ForgeLoop gateway sits in front of llama-server
+(`--api-key-file` is read once at startup, so revoking a key there means reloading the weights).
+Requests are logged as shape only — method, path with the query string stripped, status, duration,
+the key's public id — and **no prompt or completion text is ever recorded**, enforced by there being
+no field to put it in. `--lan` publishes it to your network, requires a key, names one address
+rather than every interface, and prints exactly who can reach it before the socket exists.
+
+**It is a local-network convenience, not a public-internet server** — no TLS, no rate limiting, no
+tenancy — and a correct wire format does not make a 4B model behave like a frontier model. The
+guide is blunt about both, including a precise list of what the Anthropic translation refuses,
+drops and never produces: **[docs/LOCAL_API.md](./docs/LOCAL_API.md)**.
 
 Full guide — the pipeline, the real memory formulas, the five execution modes, the estimated-vs-measured
 ledger, the recovery ladder and the roadmap: **[docs/LOCAL_FLEET.md](./docs/LOCAL_FLEET.md)**.

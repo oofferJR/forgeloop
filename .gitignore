@@ -22,6 +22,12 @@ workspaces/
 models/
 memory/lessons.jsonl
 
+# desktop build artifacts (see packaging/README.md). `packaging/forgeloop.spec` IS tracked — it is
+# the hand-written recipe, not generated output — so this must not become a blanket *.spec rule the
+# way the stock Python .gitignore template has it.
+dist/
+build/
+
 # rust / build artifacts in example crates
 examples/**/target/
 Cargo.lock

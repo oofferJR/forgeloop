@@ -1,0 +1,46 @@
+{
+  "$schema": "https://aka.ms/terminal-profiles-schema",
+  "profiles": [
+    {
+      "name": "ForgeLoop",
+      "commandline": "cmd.exe /k \"C:\\path\\to\\forgeloop\\packaging\\ForgeLoop.cmd\"",
+      "colorScheme": "ForgeLoop Tokyo Night",
+      "font": {
+        "face": "Cascadia Mono",
+        "size": 11
+      },
+      "antialiasingMode": "grayscale",
+      "cursorShape": "filledBox",
+      "padding": "12",
+      "useAcrylic": false,
+      "scrollbarState": "hidden",
+      "historySize": 4000,
+      "closeOnExit": "graceful"
+    }
+  ],
+  "schemes": [
+    {
+      "name": "ForgeLoop Tokyo Night",
+      "background": "#1a1b26",
+      "foreground": "#c0caf5",
+      "cursorColor": "#c0caf5",
+      "selectionBackground": "#283457",
+      "black": "#1a1b26",
+      "red": "#f7768e",
+      "green": "#9ece6a",
+      "yellow": "#e0af68",
+      "blue": "#7aa2f7",
+      "purple": "#7aa2f7",
+      "cyan": "#7aa2f7",
+      "white": "#565f89",
+      "brightBlack": "#3b4261",
+      "brightRed": "#f7768e",
+      "brightGreen": "#9ece6a",
+      "brightYellow": "#e0af68",
+      "brightBlue": "#7aa2f7",
+      "brightPurple": "#7aa2f7",
+      "brightCyan": "#7aa2f7",
+      "brightWhite": "#c0caf5"
+    }
+  ]
+}

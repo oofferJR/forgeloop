@@ -84,6 +84,7 @@ from forgeloop.fleet.assistant.loop import (
     Event,
     Goal,
 )
+from forgeloop.fleet import keys as _keys
 from forgeloop.fleet.security import is_credential_like
 from forgeloop.fleet.types import FleetError
 
@@ -165,6 +166,15 @@ BARE_TOKEN_PATTERNS: Tuple[re.Pattern, ...] = (
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),             # GitHub personal / OAuth / app token
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),                     # AWS access key id
     re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}"),          # Slack token
+    # ForgeLoop's own endpoint key. IMPORTED, not written here: `forgeloop.fleet.keys` mints these
+    # and therefore owns the shape, and a sixth hand-written prefix in this file is a sixth thing to
+    # remember to change. Its own module docstring named this list as the place its pattern ought to
+    # be wired in and recorded the omission as "a real, current gap"; Batch 14 shipped a keystore
+    # that hands users a `fl-` credential to paste around, so the gap is now one an assistant
+    # transcript can actually fall into. The strict (32-character-floor) pattern is the right one
+    # here: every real key is 43 characters, and a transcript is prose, where over-redaction
+    # destroys content a user needs.
+    _keys.BARE_KEY_RE,                                       # ForgeLoop fleet endpoint key
 )
 
 #: HTTP authentication schemes. A credential written as ``Authorization: Bearer <token>`` puts a
