@@ -220,6 +220,62 @@ def usable_ram_bytes(hardware: HardwareProfile) -> int:
     return max(0, base - ram_margin_bytes(hardware))
 
 
+def allocatable_ram_bytes(hardware: HardwareProfile) -> int:
+    """RAM an allocation can PHYSICALLY get: the free snapshot minus a thin OS reserve.
+
+    The distinction between this and :func:`usable_ram_bytes` is the difference between two
+    questions that this package had been answering with one number, and conflating them was a real
+    bug with a measured consequence.
+
+    :func:`usable_ram_bytes` is a RECOMMENDATION budget. Its margin — ``max(2 GiB, 10% of total)``
+    plus a Windows allowance — is deliberately generous, because a plan that leaves a machine with
+    no free memory is a bad plan even when it runs. Computing that margin from the machine's TOTAL
+    while subtracting it from the AVAILABLE snapshot is intentional in that role: it says "leave
+    roughly a tenth of this computer free", not "leave a tenth of what is free free".
+
+    This function answers the other question — *is it possible at all*. It is the same shape as
+    :func:`forgeloop.fleet.residency.allocatable_bytes`, which owns that question for the mmap
+    decision and holds it to a much thinner reserve for exactly this reason; the thin reserve
+    itself is imported from there rather than restated, so the two cannot drift apart.
+
+    **The double-count this corrects, precisely.** ``usable_ram_bytes`` computes its margin from
+    TOTAL RAM and subtracts it from the AVAILABLE snapshot. When those two are the same number —
+    an idle machine, or one that reports no usage at all — that is exactly right and this function
+    returns the identical figure. When they differ, the difference is memory *other processes are
+    already holding*, and holding it back a second time charges the same bytes twice. The margin
+    exists so the machine keeps some memory free; memory that is already somebody else's is
+    already free of us, and so it counts toward the same goal.
+
+    So the margin is reduced by what is already withheld, floored at
+    :func:`forgeloop.fleet.residency.reserve_bytes` — the thin OS working-set reserve, whose value
+    lives in :mod:`forgeloop.fleet.residency` and is not duplicated here. The result is never
+    tighter than :func:`usable_ram_bytes` and never looser than the free snapshot minus that
+    reserve.
+
+    **The measured consequence.** On the development machine — 31.8 GB of RAM with 16.0 GB free,
+    so 15.8 GB already held by other processes — the recommendation budget is 11.8 GB and this
+    figure is 15.2 GB. A Qwen3-30B-A3B under expert offload needs ~14.8 GB of host RAM. It runs; it
+    has been measured running. But ``check`` gated it on the recommendation budget and reported
+    *"ForgeLoop cannot run this model on this machine"* — a possibility claim made on a
+    preference's authority, and the single reason the planner reached for a smaller quantization of
+    a model whose Q4_K_M fits. ``check`` therefore REFUSES on this ceiling and reports tightness
+    against the other."""
+    from forgeloop.fleet import residency as _residency
+
+    total = int(hardware.memory.total_bytes)
+    if total <= 0:
+        return 0
+    available = int(hardware.memory.available_bytes)
+    base = min(available, total) if available > 0 else total
+    try:
+        floor = int(_residency.reserve_bytes(hardware))
+    except FleetError:  # pragma: no cover - reserve_bytes does not raise today
+        floor = 0
+    already_withheld = max(0, total - base)
+    margin = max(floor, ram_margin_bytes(hardware) - already_withheld)
+    return max(0, base - margin)
+
+
 def usable_disk_bytes(hardware: HardwareProfile) -> int:
     """Free bytes on the roomiest detected volume, minus :data:`DISK_MARGIN_BYTES`."""
     storage = hardware.primary_storage
@@ -408,23 +464,27 @@ def check(
         )
 
     # -- RAM -----------------------------------------------------------------------------------
-    if need_ram > usable_ram:
+    # Refused against the PHYSICAL ceiling, reported against the recommendation budget. See
+    # `allocatable_ram_bytes`: "this machine cannot run it" and "this would leave the machine with
+    # little to spare" are different claims and only the first belongs in a refusal.
+    allocatable_ram = allocatable_ram_bytes(hardware)
+    if need_ram > allocatable_ram:
         return Feasibility(
             feasible=False,
-            reason=_shortfall_reason("RAM", need_ram, usable_ram),
-            margin_bytes=usable_ram - need_ram,
+            reason=_shortfall_reason("RAM", need_ram, allocatable_ram),
+            margin_bytes=allocatable_ram - need_ram,
         )
 
     # -- unified memory: VRAM and RAM are the same physical pool --------------------------------
-    if unified and (need_vram + need_ram) > usable_ram:
+    if unified and (need_vram + need_ram) > allocatable_ram:
         need_total = need_vram + need_ram
         return Feasibility(
             feasible=False,
             reason=(
-                _shortfall_reason("unified memory", need_total, usable_ram)
+                _shortfall_reason("unified memory", need_total, allocatable_ram)
                 + " (this machine shares one pool between the GPU and the CPU)"
             ),
-            margin_bytes=usable_ram - need_total,
+            margin_bytes=allocatable_ram - need_total,
         )
 
     # -- disk ----------------------------------------------------------------------------------
@@ -449,17 +509,24 @@ def check(
         return Feasibility(feasible=False, reason=problem, margin_bytes=0)
 
     # -- it fits --------------------------------------------------------------------------------
+    # Headroom is reported against the ceilings that were actually gated on, so a feasible verdict
+    # can never carry a negative margin — `_closest_first` and the ranker both read the sign.
     headrooms: List[Tuple[str, int]] = []
     if need_vram > 0 or hardware.gpus:
         headrooms.append(("VRAM", usable_vram - need_vram))
-    headrooms.append(("RAM", usable_ram - need_ram))
+    headrooms.append(("RAM", allocatable_ram - need_ram))
     if unified:
-        headrooms.append(("unified memory", usable_ram - need_vram - need_ram))
+        headrooms.append(("unified memory", allocatable_ram - need_vram - need_ram))
     tightest = min(headrooms, key=lambda item: item[1])
     spare = ", ".join(f"{fmt_bytes(v)} {label}" for label, v in headrooms)
+    # Between the two ceilings: it runs, but it spends memory the recommendation budget would have
+    # kept back. Saying so is the whole value of keeping two numbers.
+    tight = " (tight — this leaves the machine little spare system memory)" if (
+        need_ram > usable_ram or (unified and need_vram + need_ram > usable_ram)
+    ) else ""
     return Feasibility(
         feasible=True,
-        reason=f"fits in {mode.value} with {spare} to spare",
+        reason=f"fits in {mode.value} with {spare} to spare{tight}",
         margin_bytes=tightest[1],
     )
 
@@ -581,14 +648,19 @@ def binding_pool(
     improved it. When more than one pool is over, the largest overrun wins — that is the one any
     single repair step has to move."""
     est = memory.estimate(model, config, hardware)
+    # The SAME ceilings `check` refuses on, or this function names a different pool than the
+    # refusal did. It used to use the recommendation budget for RAM while `check` refused on VRAM,
+    # so a card that was 63 MB short was reported to the user as "63.1 MB over this machine's
+    # system memory" — with the advice to close other applications, which would not have helped.
+    allocatable_ram = allocatable_ram_bytes(hardware)
     overruns = {
         POOL_VRAM: int(est.vram_bytes) - usable_vram_bytes(hardware),
-        POOL_RAM: int(est.ram_bytes) - usable_ram_bytes(hardware),
+        POOL_RAM: int(est.ram_bytes) - allocatable_ram,
         POOL_DISK: int(est.disk_bytes) - usable_disk_bytes(hardware),
     }
     if _is_unified(hardware):
         overruns[POOL_UNIFIED] = (
-            int(est.vram_bytes) + int(est.ram_bytes) - usable_ram_bytes(hardware)
+            int(est.vram_bytes) + int(est.ram_bytes) - allocatable_ram
         )
     pool, worst = max(overruns.items(), key=lambda item: item[1])
     return pool if worst > 0 else None
@@ -731,6 +803,7 @@ __all__ = [
     "repair",
     "repair_fn",
     "usable_disk_bytes",
+    "allocatable_ram_bytes",
     "usable_ram_bytes",
     "usable_vram_bytes",
     "vram_margin_bytes",

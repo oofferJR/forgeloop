@@ -115,6 +115,7 @@ from forgeloop.fleet.runtimes.base import (
     register_adapter,
     tail_lines,
 )
+from forgeloop.fleet.memory import normalize_extra_key as _normalize_extra_key
 from forgeloop.fleet.types import FleetError, InferenceConfig, ModelProfile, RuntimeProfile
 from forgeloop.fleet.util import PathLike, probe_spawn_kwargs
 
@@ -1033,6 +1034,53 @@ def find_binary(
 #: bug reports are born.
 RESERVED_EXTRA_KEYS: Tuple[str, ...] = ("alias", "split_mode", "parallel", "jinja", "fit", "webui")
 
+#: Batch-15 ``extra`` keys that :func:`build_argv` emits from an EXPLICIT rule and must therefore
+#: skip in the generic passthrough at the bottom of the function.
+#:
+#: Both spelling families appear here on purpose. The dashed ones are what
+#: :meth:`forgeloop.fleet.placement.MoePlacement.extra_flags`,
+#: :meth:`forgeloop.fleet.promptcache.PromptCacheConfig.extra_flags` and
+#: :meth:`forgeloop.fleet.speculative.SpecConfig.extra_flags` actually produce; the bare ones are
+#: the older, flag-spelling-agnostic form (``candidates._build`` has emitted ``cpu_moe`` since Batch
+#: 12) which the passthrough could only ever discard with an "unrecognised extra key" note, because
+#: a key that does not start with ``-`` is not a flag. Recognising them here is what turns that
+#: silent discard into an actual ``--cpu-moe`` on the command line.
+BATCH15_EXTRA_KEYS: Tuple[str, ...] = (
+    "cpu_moe", "cpu-moe", "cmoe", "n_cpu_moe", "n-cpu-moe", "ncmoe",
+    "override_tensor", "override-tensor", "ot", "no_kv_offload", "no-kv-offload", "nkvo",
+    "--cpu-moe", "--cmoe", "--n-cpu-moe", "--ncmoe", "-ot", "--override-tensor",
+    "--no-kv-offload", "-nkvo",
+    "--cache-reuse", "--slot-save-path",
+    "--spec-draft-n-max", "--spec-draft-n-min", "--spec-draft-p-min",
+)
+
+#: :data:`BATCH15_EXTRA_KEYS` as the normalised forms the rules above actually match, so membership
+#: is decided the same way :func:`_extra_value` decides it. The literal tuple stays because it is
+#: part of this module's published surface and the tests read it; this is what the passthrough uses.
+#:
+#: Keeping the two in step matters in one specific direction: a key an explicit rule CAN read but
+#: the passthrough does not skip is emitted twice, once correctly and once as a bare flag the build
+#: has never heard of.
+_BATCH15_NORMALISED: frozenset = frozenset(_normalize_extra_key(k) for k in BATCH15_EXTRA_KEYS)
+
+#: Speculative-decoding flag spellings from the PREVIOUS generation of llama.cpp, which this builder
+#: must never put on a command line.
+#:
+#: The verified fact behind the list: on the build installed on the ForgeLoop development machine
+#: (b10588, CUDA) ``--draft-max`` and ``--draft-min`` are GONE, and passing one is a hard argument
+#: error rather than a warning — the server does not start. The remaining entries are
+#: same-generation spellings listed for symmetry.
+#:
+#: Two guards, because one of them is untestable on its own. First, none of these appears in any
+#: spelling tuple in this module, so no rule can emit one. Second, a config that carries one in
+#: ``extra`` has it DROPPED with a reason rather than passed through — which is the case that
+#: actually happens, since ``extra`` is where a hand-written or copied configuration would put it.
+#: Mirrors :data:`forgeloop.fleet.speculative.RETIRED_SPEC_FLAGS`; the two are asserted equal by
+#: ``tests/test_fleet_batch15_wiring.py`` so they cannot drift apart.
+RETIRED_SPEC_FLAGS: Tuple[str, ...] = (
+    "--draft", "--draft-n", "--draft-max", "--draft-min", "--draft-p-min",
+)
+
 _TRUTHY = {"1", "true", "yes", "on", "enable", "enabled"}
 _FALSEY = {"0", "false", "no", "off", "disable", "disabled"}
 
@@ -1047,6 +1095,56 @@ def _as_bool(value: Optional[str], default: bool = False) -> bool:
     if v in _FALSEY:
         return False
     return default
+
+
+def _extra_value(config: InferenceConfig, *names: str) -> str:
+    """First non-empty value in ``config.extra`` under any spelling of any of ``names``.
+
+    Delegates the spelling question to :func:`forgeloop.fleet.memory.normalize_extra_key`, which is
+    the one place in the package that decides what "the same key" means (leading dashes stripped,
+    underscores folded to dashes, lowercased). Returns ``""`` when nothing matched, which is also
+    what an explicitly empty value returns — for the flags this helper serves (all of which take an
+    argument) an empty value carries no instruction, and emitting a valued flag with no value would
+    be an argument-parsing error at launch.
+
+    **Why the private spelling loop this replaced was a bug and not a style question.** It tried
+    each name with ``_``/``-`` swapped and nothing else, so it matched exactly the spellings it was
+    handed. :mod:`forgeloop.fleet.memory` reads the SAME keys through
+    :data:`~forgeloop.fleet.memory.N_CPU_MOE_KEYS` (``n_cpu_moe``, ``ncmoe``) and
+    :data:`~forgeloop.fleet.memory.CPU_MOE_KEYS` (``cpu_moe``, ``cmoe``). A configuration carrying
+    the short spelling ``ncmoe`` was therefore sized by the estimator as an expert-offload placement
+    (3.9 GB of VRAM) and launched by this function without the flag — 17 GiB of weights onto a 6 GB
+    card, an out-of-memory at load, and nothing anywhere saying the two had disagreed. Sharing the
+    normaliser is what makes that class of divergence unrepresentable."""
+    wanted = {_normalize_extra_key(n) for n in names}
+    for key, raw in config.extra.items():
+        if _normalize_extra_key(key) in wanted:
+            value = str(raw).strip()
+            if value:
+                return value
+    return ""
+
+
+def _extra_bool(config: InferenceConfig, *names: str) -> bool:
+    """Is one of these BOOLEAN switches asked for in ``config.extra``?
+
+    Present-with-an-empty-value means True: that is the convention ``extra`` already uses for a bare
+    switch (see :meth:`forgeloop.fleet.placement.MoePlacement.extra_flags`, which stores
+    ``{"--cpu-moe": ""}``). An explicitly falsey value (``0``/``false``/``no``/``off``) means False,
+    so a configuration can turn one back OFF without deleting the key — which matters because
+    ``extra`` is part of :meth:`~forgeloop.fleet.types.InferenceConfig.key` and deleting a key and
+    setting it to ``0`` are different configurations with different benchmark identities.
+
+    Deliberately the same reading as :func:`forgeloop.fleet.placement.no_kv_offload_requested` and
+    :func:`forgeloop.fleet.memory.extra_flag`, and now through the same normaliser as both — see
+    :func:`_extra_value` for the divergence that made sharing it necessary. If the three disagreed,
+    the estimator would size a KV cache the launcher did not ask for, which surfaces as an
+    out-of-memory at launch and as nothing at all before it."""
+    wanted = {_normalize_extra_key(n) for n in names}
+    for key, raw in config.extra.items():
+        if _normalize_extra_key(key) in wanted:
+            return _as_bool(str(raw).strip() or "1", default=True)
+    return False
 
 
 @dataclass
@@ -1110,6 +1208,27 @@ def build_argv(
     * ``--fit`` (newer builds' automatic layer sizing) is turned **off** when the build accepts a
       value for it, because the fleet has already computed a layer count from a memory estimate and
       an auto-fitter silently overriding it would make every prediction in the plan wrong.
+
+    **Batch 15 — five levers, all gated the same way, none of them special.** Expert placement
+    (``--cpu-moe`` / ``--n-cpu-moe`` / ``-ot``), the host-resident KV cache (``--no-kv-offload``),
+    the prompt cache (``--cache-reuse``, ``--slot-save-path``) and speculative decoding
+    (``-md``/``--spec-draft-model`` plus ``--spec-draft-n-max``/``-n-min``/``-p-min``) are read out
+    of ``extra`` — where :mod:`forgeloop.fleet.placement`, :mod:`forgeloop.fleet.promptcache` and
+    :mod:`forgeloop.fleet.speculative` put them — and emitted from explicit rules rather than
+    through the generic passthrough. The rules exist for two reasons the passthrough cannot serve:
+    a flag with several spellings needs ``caps.spelling()`` to pick the one THIS build knows
+    (``--override-tensor`` vs ``-ot``, ``--no-kv-offload`` vs ``-nkvo``), and a dropped flag here
+    deserves a message about what is lost — "a mixture-of-experts larger than this card's VRAM will
+    not start" is actionable in a way that "this build's --help does not list this flag" is not.
+    Exactly one expert-placement flag is emitted even if ``extra`` carries several, in the order the
+    solver prefers them, so a command line can never contain two contradictory placements.
+
+    **The retired speculative spellings can never come out of here.** ``--draft``, ``--draft-n``,
+    ``--draft-max``, ``--draft-min`` and ``--draft-p-min`` (:data:`RETIRED_SPEC_FLAGS`) appear in no
+    spelling tuple in this module, and one arriving through ``extra`` is DROPPED with that reason
+    rather than passed through — on current builds passing one is a hard argument error and the
+    server never starts, so "the help text did not list it" is the wrong diagnosis and silence is
+    the wrong behaviour.
 
     **``api_key_file`` — the upstream's own lock, and why it is the SECOND one.** When a path is
     given, ``--api-key-file <path>`` is emitted (gated on ``caps`` like everything else) and
@@ -1215,6 +1334,32 @@ def build_argv(
     if int(config.ubatch or 0) > 0:
         want(("--ubatch-size", "-ub"), int(config.ubatch))
 
+    # -- expert placement (Batch 15) ------------------------------------------------------------
+    # Emitted here, immediately after -ngl, because it is the same question: -ngl says how many
+    # LAYERS are on the device and these say which TENSORS inside them are not. Exactly one of the
+    # three is emitted, in the order the placement solver prefers them, so an `extra` that somehow
+    # carries two cannot produce a command line with contradictory placements. Every one is gated on
+    # the build's own --help like every other flag: on a build without them a 17 GiB mixture-of-
+    # experts on a 6 GB card is not merely slower, it does not start, so the drop message says that
+    # rather than being one more line of noise.
+    n_cpu_moe = _extra_value(config, "--n-cpu-moe", "n_cpu_moe", "ncmoe")
+    override_tensor = _extra_value(config, "-ot", "--override-tensor", "override_tensor")
+    if n_cpu_moe:
+        want(("--n-cpu-moe",), n_cpu_moe,
+             why="this llama.cpp build cannot keep the experts of only the first N layers in host "
+                 "RAM. If --cpu-moe is present ForgeLoop's planner would have chosen it instead; "
+                 "without either, a mixture-of-experts larger than this card's VRAM will not start")
+    elif override_tensor:
+        want(("--override-tensor", "-ot"), override_tensor,
+             why="this llama.cpp build has no per-tensor placement override, so the expert tensors "
+                 "cannot be pinned to host memory and the model will try to load entirely onto the "
+                 "device")
+    elif _extra_bool(config, "--cpu-moe", "cpu_moe", "cmoe"):
+        want(("--cpu-moe",),
+             why="this llama.cpp build cannot move the routed experts to host RAM. On a card too "
+                 "small for the whole model that is the difference between a server that runs and "
+                 "one that will not start at all")
+
     # -- KV cache ------------------------------------------------------------------------------
     ctk = str(config.cache_type_k or "f16").strip()
     ctv = str(config.cache_type_v or "f16").strip()
@@ -1232,6 +1377,16 @@ def build_argv(
         else:
             want(("--cache-type-v", "-ctv"), ctv,
                  why="this build cannot quantize the V cache; it will use f16")
+
+    # Whole KV cache in host RAM. A trade, not a saving: it frees VRAM that can hold weights and
+    # pays for it in attention traffic across the host bus on every token. ForgeLoop only asks for
+    # it when forgeloop.fleet.placement.kv_offload_decision proved the freed VRAM converts into more
+    # device-resident expert layers, so a build that cannot express it loses the weights, not just
+    # the flag.
+    if _extra_bool(config, "--no-kv-offload", "no_kv_offload", "nkvo"):
+        want(("--no-kv-offload", "-nkvo"),
+             why="this llama.cpp build cannot keep the KV cache in host RAM, so the VRAM the plan "
+                 "intended to spend on expert layers will be held by the cache instead")
 
     # -- attention -----------------------------------------------------------------------------
     if config.flash_attn:
@@ -1258,11 +1413,43 @@ def build_argv(
     # -- serving -------------------------------------------------------------------------------
     parallel = str(config.extra.get("parallel") or "").strip()
     if parallel:
-        want(("--parallel", "-np"), parallel)
+        want(("--parallel", "-np"), parallel,
+             why="this build has no --parallel, so it serves one sequence at a time; a plan that "
+                 "sized several slots will get one, and its aggregate --ctx-size then belongs "
+                 "entirely to that one slot")
 
+    # -- prompt cache (Batch 15) ----------------------------------------------------------------
+    # Both come from forgeloop.fleet.promptcache. --cache-reuse is a THROUGHPUT optimisation (it
+    # recovers cached KV by shifting it to a new position and re-applying the positional rotation),
+    # and --slot-save-path only EXPOSES the save/restore endpoints — a client still has to call
+    # them. Neither is emitted unless the planner asked for it, and a build without them drops the
+    # flag with a reason rather than failing to start.
+    cache_reuse = _extra_value(config, "--cache-reuse")
+    if cache_reuse:
+        want(("--cache-reuse",), cache_reuse,
+             why="this llama.cpp build cannot recover a cached prefix that has moved position, so "
+                 "a prompt whose middle changed is re-prefilled from the first difference")
+    slot_save_path = _extra_value(config, "--slot-save-path")
+    if slot_save_path:
+        want(("--slot-save-path",), slot_save_path,
+             why="this llama.cpp build exposes no slot save/restore endpoints, so a cached prefix "
+                 "cannot outlive the server and will be re-earned from zero after a restart")
+
+    # -- speculative decoding (Batch 15) --------------------------------------------------------
+    # `-md` is the spelling every generation of the flag shares and is listed first for that reason;
+    # `--spec-draft-model` is the current long form and is verified present on b10588. The RETIRED
+    # spellings are deliberately absent from this tuple and are additionally refused in the
+    # passthrough below - see RETIRED_SPEC_FLAGS.
     if config.draft_model:
-        want(("--draft-model", "--model-draft", "-md"), str(config.draft_model),
+        want(("-md", "--spec-draft-model", "--draft-model", "--model-draft"), str(config.draft_model),
              why="this build does not support speculative decoding; the draft model is ignored")
+        for flag in ("--spec-draft-n-max", "--spec-draft-n-min", "--spec-draft-p-min"):
+            value = _extra_value(config, flag)
+            if value:
+                want((flag,), value,
+                     why="this llama.cpp build does not take this speculative-decoding tuning "
+                         "flag, so the draft length is whatever the build defaults to rather than "
+                         "the length ForgeLoop solved for")
 
     if _as_bool(config.extra.get("jinja"), default=False):
         want(("--jinja",),
@@ -1291,10 +1478,22 @@ def build_argv(
 
     # -- passthrough ---------------------------------------------------------------------------
     for key in sorted(config.extra):
-        if key in RESERVED_EXTRA_KEYS:
+        if key in RESERVED_EXTRA_KEYS or _normalize_extra_key(key) in _BATCH15_NORMALISED:
             continue
         value = str(config.extra[key])
-        if key in res.argv:
+        if key in RETIRED_SPEC_FLAGS:
+            # Not "unsupported on this build" — REFUSED, on every build. On the installed b10588
+            # these are a hard argument error and the server never starts, and a capability probe
+            # cannot save a configuration that names one because a flag the help text does not list
+            # is exactly what would be dropped silently on some other build and accepted on a third.
+            res.dropped.append(
+                f"{key} (ForgeLoop never emits the retired speculative-decoding flag spellings "
+                f"{', '.join(RETIRED_SPEC_FLAGS)}: on current llama.cpp builds passing one is a "
+                f"hard argument error and the server does not start. The current spellings are "
+                f"-md/--spec-draft-model and --spec-draft-n-max/--spec-draft-n-min/"
+                f"--spec-draft-p-min)"
+            )
+        elif key in res.argv:
             # Already emitted by a rule above (e.g. --metrics). Emitting it twice is at best noise
             # and at worst an argument-parsing error, so the rule wins and the user is told.
             res.notes.append(f"extra key {key!r} was ignored: ForgeLoop already sets it")
@@ -2151,6 +2350,7 @@ __all__ = [
     "DEFAULT_STOP_GRACE_S", "DEVICES_LISTED", "DEVICES_NONE", "DEVICES_UNKNOWN",
     "DEVICE_LIST_FLAG", "GPU_BACKEND_TOKENS", "NON_ACCELERATOR_DEVICE_IDS",
     "PROBE_TIMEOUT_S", "READY_POLL_INTERVAL_S", "RESERVED_EXTRA_KEYS",
+    "BATCH15_EXTRA_KEYS", "RETIRED_SPEC_FLAGS",
     "RUNTIME_NAME",
     "BuildResult", "CommandResult", "Device", "DeviceProbe", "HelpCapabilities", "LlamaCppAdapter",
     "api_key_file_path", "build_argv", "classify_failure", "default_runner", "find_binary",

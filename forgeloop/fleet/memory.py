@@ -78,7 +78,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 from forgeloop.fleet.types import (
     ExecutionMode,
@@ -89,7 +89,7 @@ from forgeloop.fleet.types import (
     ModelProfile,
     QuantProfile,
 )
-from forgeloop.fleet.util import MIB
+from forgeloop.fleet.util import MIB, clamp
 
 # =============================================================================================
 # Bit-width tables
@@ -730,35 +730,133 @@ _TRUEISH = {"", "1", "true", "yes", "on", "y"}
 _FALSEISH = {"0", "false", "no", "off", "n"}
 
 
-def _extra_flag(config: InferenceConfig, *names: str) -> bool:
+def normalize_extra_key(name: str) -> str:
+    """The canonical form of an ``extra`` key: no leading dashes, underscores folded to dashes.
+
+    ``InferenceConfig.extra`` is written by four different producers and they do not agree on
+    spelling. :mod:`forgeloop.fleet.candidates` writes bare underscored names (``cpu_moe``,
+    ``no_kv_offload``); :mod:`forgeloop.fleet.placement` writes literal llama.cpp spellings so its
+    output can be dropped into a command line (``--n-cpu-moe``); a hand-edited config file uses
+    whichever the author typed. Folding all of them to one form here is what lets every reader see
+    every writer, and it is the fix for a real class of silent bug: before this existed,
+    ``{"--no-kv-offload": ""}`` was invisible to :func:`estimate`, which then charged the whole KV
+    cache to VRAM for a configuration that had explicitly asked for the opposite."""
+    return name.strip().lstrip("-").replace("_", "-").lower()
+
+
+def extra_value(config: InferenceConfig, *names: str) -> Optional[str]:
+    """First value in ``config.extra`` matching any of ``names``, spelling-insensitively.
+
+    ``None`` means no spelling of any name is present, which callers must distinguish from a
+    present-but-empty value: an empty value is how a boolean switch is stored."""
+    wanted = {normalize_extra_key(n) for n in names}
+    for key, value in config.extra.items():
+        if normalize_extra_key(key) in wanted:
+            return str(value)
+    return None
+
+
+def extra_flag(config: InferenceConfig, *names: str) -> bool:
     """Is one of these llama.cpp boolean flags set in ``config.extra``?
 
     ``extra`` holds runtime flags as strings, and a boolean flag is conventionally stored with an
     empty value (``{"no-kv-offload": ""}``) — so *presence* means true unless the value is
-    explicitly falsey. Both the dashed and underscored spellings are accepted because the two
-    conventions coexist in every config file that has ever been hand-edited."""
-    for name in names:
-        for key in (name, name.replace("_", "-"), name.replace("-", "_")):
-            if key in config.extra:
-                return str(config.extra[key]).strip().lower() not in _FALSEISH
-    return False
+    explicitly falsey. Every spelling of a name is accepted (see :func:`normalize_extra_key`),
+    because the dashed, undashed and underscored conventions all coexist in this package and in
+    every config file that has ever been hand-edited.
+
+    Public because :mod:`forgeloop.fleet.placement` and :mod:`forgeloop.fleet.promptcache` read the
+    same ``extra`` dict and must read it identically. They used to keep private mirrors of this
+    function with a comment explaining that the copies had to stay in sync; two of the three copies
+    had already drifted (neither accepted a leading ``--``)."""
+    value = extra_value(config, *names)
+    if value is None:
+        return False
+    return value.strip().lower() not in _FALSEISH
+
+
+#: Backwards-compatible private alias. This module's own call sites predate the public spelling.
+_extra_flag = extra_flag
+
+
+#: How a slot count is spelled in ``extra``. The KV cache scales with it, so a reader that
+#: recognised a spelling the estimator did not would size a different server.
+PARALLEL_KEYS: Tuple[str, ...] = ("parallel", "np", "n_parallel")
+
+
+def parallel_slots(config: InferenceConfig) -> Optional[int]:
+    """Concurrent sequence slots declared in ``config.extra``, or ``None`` when none is.
+
+    ``None`` rather than 1 for "not declared", because :mod:`forgeloop.fleet.promptcache` must tell
+    "the user asked for one slot" apart from "the user asked for nothing" — the first is a decision
+    to respect, the second is a default to fill in. :func:`_parallel` is the view for callers that
+    only need a number to multiply the KV cache by."""
+    value = extra_value(config, *PARALLEL_KEYS)
+    if value is None:
+        return None
+    try:
+        return max(1, int(value.strip()))
+    except (TypeError, ValueError):
+        return None
 
 
 def _parallel(config: InferenceConfig) -> int:
     """Number of concurrent sequence slots from ``config.extra`` (``parallel`` / ``np``), min 1."""
-    for name in ("parallel", "np", "n_parallel"):
-        for key in (name, name.replace("_", "-")):
-            if key in config.extra:
-                try:
-                    return max(1, int(str(config.extra[key]).strip()))
-                except (TypeError, ValueError):
-                    return 1
-    return 1
+    slots = parallel_slots(config)
+    return 1 if slots is None else slots
+
+
+#: ``extra`` spellings that mean "keep the whole KV cache in host RAM" (llama.cpp ``-nkvo``).
+NO_KV_OFFLOAD_KEYS: Tuple[str, ...] = ("no_kv_offload", "nkvo")
+
+#: ``extra`` spellings of llama.cpp's "all routed experts in host RAM" switch.
+CPU_MOE_KEYS: Tuple[str, ...] = ("cpu_moe", "cmoe")
+
+#: ``extra`` spellings of llama.cpp's "the first N layers' routed experts in host RAM" setting.
+N_CPU_MOE_KEYS: Tuple[str, ...] = ("n_cpu_moe", "ncmoe")
+
+#: ``extra`` spellings of llama.cpp's tensor-placement override.
+OVERRIDE_TENSOR_KEYS: Tuple[str, ...] = ("override_tensor", "ot")
 
 
 def _no_kv_offload(config: InferenceConfig) -> bool:
     """True when the config asks llama.cpp to keep the whole KV cache in host RAM (``-nkvo``)."""
-    return _extra_flag(config, "no_kv_offload", "nkvo")
+    return extra_flag(config, *NO_KV_OFFLOAD_KEYS)
+
+
+def cpu_moe_layers(config: InferenceConfig, layers_total: int) -> Optional[int]:
+    """How many repeating layers keep their ROUTED EXPERTS in host RAM, or ``None`` if none do.
+
+    This is the reader half of the flags :func:`forgeloop.fleet.placement.solve_cpu_moe` writes, and
+    it exists because the estimator has to charge those bytes to the right pool. Without it,
+    :func:`estimate` sizes ``-ngl 49 --n-cpu-moe 41`` on a 48-layer mixture-of-experts as "every
+    weight on the device" — 17.3 GB of VRAM demand for a configuration whose entire purpose is to
+    keep 14 GB of it in system memory — and the feasibility gate then rejects the one placement
+    that runs.
+
+    Returns, in the llama.cpp counting the flags themselves use:
+
+    * ``layers_total`` for ``--cpu-moe`` (every routed expert on the host);
+    * ``N`` clamped to ``[0, layers_total]`` for ``--n-cpu-moe N``;
+    * ``layers_total`` for an ``-ot`` override, which is the conservative reading — this function
+      does not evaluate the regex, and assuming an override moves LESS to the host than it does
+      would overstate VRAM demand and reject a placement that fits. Overstating host RAM instead
+      is the direction that fails safely.
+
+    ``None`` — meaning "no expert offload was requested" — is deliberately distinct from ``0``,
+    which is ``--n-cpu-moe 0``: an explicit "solve the placement, but nothing needed to move"."""
+    total = max(0, int(layers_total))
+    raw = extra_value(config, *N_CPU_MOE_KEYS)
+    if raw is not None and raw.strip():
+        try:
+            return int(clamp(int(raw.strip()), 0, total))
+        except (TypeError, ValueError):
+            return total
+    if extra_flag(config, *CPU_MOE_KEYS):
+        return total
+    if extra_flag(config, *OVERRIDE_TENSOR_KEYS):
+        return total
+    return None
 
 
 def _layers_total(model: ModelProfile, config: InferenceConfig) -> int:
@@ -798,6 +896,83 @@ class _Split:
     kv_cpu: int
     layers_on_gpu: int
     layers_total: int
+    #: Routed-expert bytes this configuration keeps in host RAM because an expert-offload flag
+    #: asked it to. 0 for every dense model and every MoE without such a flag, which is what makes
+    #: the term invisible to callers that predate expert offload.
+    expert_cpu: int = 0
+    #: Repeating layers whose experts were moved to the host, or -1 for "no expert offload here".
+    #: Distinct from 0, which is an explicit ``--n-cpu-moe 0``.
+    expert_cpu_layers: int = -1
+    #: Whether ``expert_cpu`` came from the model's real tensor table rather than a derivation.
+    expert_measured: bool = False
+
+
+def _expert_cpu_bytes(model: ModelProfile, config: InferenceConfig, weights_total: int,
+                      layers_total: int, on_gpu: int, header: Any = None) -> Tuple[int, int, bool]:
+    """Routed-expert bytes that an expert-offload flag pushes into host RAM.
+
+    Returns ``(bytes, layers_moved, measured)``; ``layers_moved`` is ``-1`` when no expert-offload
+    flag is present, which is the overwhelmingly common case and costs one dict lookup.
+
+    **Why this defers to** :mod:`forgeloop.fleet.placement` **instead of dividing by layer
+    fraction.** The rest of :func:`_split_for` splits weights by ``gpu_layers / layers_total``,
+    which is correct for a dense model and wrong in kind for expert offload: ``--n-cpu-moe`` cuts
+    *inside* a layer, keeping that layer's attention, norms and router on the device while its
+    routed experts sit in host RAM. On Qwen3-30B-A3B the routed experts are ~96% of the file, so a
+    layer-fraction split of the same configuration is not merely imprecise — it reports 17.3 GB of
+    VRAM demand for a placement that needs 4.6 GB.
+
+    :func:`forgeloop.fleet.placement.expert_bytes_detailed` already owns that arithmetic, including
+    the per-layer figures (which are genuinely non-uniform: some MoE architectures keep their first
+    layers dense) and the provenance flag that says whether they were read or derived. Using it here
+    is what guarantees the estimator and the placement solver cannot disagree about the same
+    configuration — they are now the same numbers, not two derivations of them.
+
+    ``header`` completes that guarantee. Calling the same function is not enough if the two callers
+    hand it different evidence: the placement solver is given the chosen file's GGUF header and
+    reads the split from its tensor table, and without this parameter the estimator was calling the
+    same function one rung further down the ladder and getting a different answer for the same
+    configuration. On Qwen3-Coder-30B-A3B-Instruct Q4_K_M the two rungs put 957 MiB and 893 MiB in
+    the non-expert trunk — 64 MiB apart, which is more than the entire headroom the plan reports on
+    a 6 GB card, and in the direction that understates VRAM.
+
+    The import is deferred because :mod:`forgeloop.fleet.placement` imports THIS module for its KV,
+    compute-buffer and non-layer arithmetic. Deferring it keeps the cycle off the import graph: by
+    the time any config is estimated both modules are fully initialised. It is a plain import of an
+    already-loaded module on every call after the first, and it does no I/O.
+    """
+    if not model.is_moe or layers_total <= 0 or weights_total <= 0:
+        return 0, -1, False
+    n_cpu = cpu_moe_layers(config, layers_total)
+    if n_cpu is None:
+        return 0, -1, False
+
+    from forgeloop.fleet import placement as _placement
+
+    try:
+        split = _placement.expert_bytes_detailed(
+            model, weights_total, layers_total=layers_total, header=header)
+    except FleetError:
+        # placement refuses to guess at a model whose expert share it cannot derive. An unsized
+        # expert offload must not silently become "no expert offload" — that is the direction that
+        # under-charges host RAM and over-charges the device. Charge nothing and record that the
+        # figure is underived; `estimate` keeps the layer-fraction split, which is the same answer
+        # this function gave before expert offload existed.
+        return 0, -1, False
+
+    per_layer = split.per_layer_expert
+    if not per_layer:
+        return 0, -1, False
+    # `--n-cpu-moe N` reserves the PREFIX [0, N) for the host; the device takes the suffix. Only
+    # layers -ngl actually covers can host experts on the device at all, so a layer above `on_gpu`
+    # is host-resident whether or not the flag names it.
+    moved = 0
+    for index in range(layers_total):
+        if index >= len(per_layer):
+            break
+        if index < n_cpu or index >= on_gpu:
+            moved += int(per_layer[index])
+    return min(moved, weights_total), int(n_cpu), bool(split.measured)
 
 
 def _split_for(
@@ -806,6 +981,7 @@ def _split_for(
     gpu_layers: int,
     weights_total: int,
     bpw: Optional[float],
+    header: Any = None,
 ) -> _Split:
     """Divide weights and KV between GPU and host for ``gpu_layers`` offloaded layers.
 
@@ -834,6 +1010,15 @@ def _split_for(
     if layers_total > 0 and on_gpu >= layers_total and offload_non_layer:
         weights_gpu = weights_total  # absorb the integer-division remainder; nothing is left behind
     weights_gpu = min(weights_gpu, weights_total)
+
+    # Expert offload cuts INSIDE a layer, so it is applied after the layer-fraction split rather
+    # than as part of it: the layers stay on the device and their routed experts move off. Clamped
+    # to what is actually on the device, so the two splits can never subtract past zero.
+    expert_cpu, expert_layers, expert_measured = _expert_cpu_bytes(
+        model, config, weights_total, layers_total, on_gpu, header)
+    expert_cpu = min(expert_cpu, weights_gpu)
+    weights_gpu -= expert_cpu
+
     weights_cpu = weights_total - weights_gpu
 
     kv_k, kv_v = kv_cache_sides(
@@ -863,6 +1048,9 @@ def _split_for(
         kv_cpu=kv_cpu,
         layers_on_gpu=on_gpu,
         layers_total=layers_total,
+        expert_cpu=expert_cpu,
+        expert_cpu_layers=expert_layers,
+        expert_measured=expert_measured,
     )
 
 
@@ -870,6 +1058,8 @@ def estimate(
     model: ModelProfile,
     config: InferenceConfig,
     hardware: HardwareProfile,
+    *,
+    header: Any = None,
 ) -> MemoryEstimate:
     """Full footprint of ``config`` for ``model`` on ``hardware``, split across VRAM / RAM / disk.
 
@@ -935,7 +1125,7 @@ def estimate(
     else:
         effective_gpu_layers = int(config.gpu_layers)
 
-    split = _split_for(model, config, effective_gpu_layers, weights_total, bpw)
+    split = _split_for(model, config, effective_gpu_layers, weights_total, bpw, header)
 
     compute_terms = compute_buffer_terms(
         model, config.batch, config.ubatch, config.context, config.flash_attn
@@ -959,10 +1149,22 @@ def estimate(
     breakdown.update(compute_terms)
     breakdown["compute_total"] = compute
     breakdown["host_process"] = HOST_PROCESS_BYTES
+    if split.expert_cpu_layers >= 0:
+        # Only present when an expert-offload flag was actually read, so a consumer can tell
+        # "no experts were moved" from "this configuration does not move experts".
+        breakdown["expert_offload_layers"] = split.expert_cpu_layers
+        breakdown["expert_weights_ram"] = split.expert_cpu
+        breakdown["expert_split_measured"] = 1 if split.expert_measured else 0
 
     vram = 0
     ram = HOST_PROCESS_BYTES
     disk = 0
+
+    # An expert-offload flag on a configuration whose -ngl covers every layer would otherwise be
+    # sized as FULL_GPU and charged the whole file to the device, which is the exact opposite of
+    # what the flag does. The split already knows better; route it through the hybrid arithmetic.
+    if mode == ExecutionMode.FULL_GPU and split.expert_cpu > 0:
+        mode = ExecutionMode.HYBRID
 
     if mode == ExecutionMode.FULL_GPU:
         vram = split.weights_total + split.kv_total + compute + runtime
@@ -1013,8 +1215,17 @@ def estimate(
         if mode == ExecutionMode.MOE_STREAM and int(model.params_total) > 0 and int(model.params_active) > 0:
             active_fraction = min(1.0, int(model.params_active) / int(model.params_total))
             resident_budget = max(resident_budget, int(split.weights_cpu * active_fraction))
-        resident = min(split.weights_cpu, resident_budget)
-        paged = split.weights_cpu - resident
+        if not config.mmap:
+            # `--no-mmap` reads the weights into anonymous memory. There is no file mapping left to
+            # evict, so NOTHING here is pageable and the resident-fraction cap does not apply: the
+            # whole host share is charged to RAM and feasibility is allowed to refuse it. Charging
+            # part of it to "disk" instead would model this configuration as comfortable when it is
+            # the one that OOMs, and would hide the case the batch exists for — an expert offload
+            # sized against a RAM ceiling it does not actually clear.
+            resident, paged = split.weights_cpu, 0
+        else:
+            resident = min(split.weights_cpu, resident_budget)
+            paged = split.weights_cpu - resident
         # A streaming plan may still keep some layers on a GPU. When it does not, the device is not
         # touched at all and must be charged nothing — not even the compute buffer.
         on_gpu = split.layers_on_gpu > 0
@@ -1210,8 +1421,18 @@ __all__ = [
     "EXTREME_RESIDENT_FRACTION",
     "CONTEXT_GRANULARITY",
     "MIN_CONTEXT",
+    "PARALLEL_KEYS",
+    "NO_KV_OFFLOAD_KEYS",
+    "CPU_MOE_KEYS",
+    "N_CPU_MOE_KEYS",
+    "OVERRIDE_TENSOR_KEYS",
     "WeightsEstimate",
     "bits_per_weight",
+    "cpu_moe_layers",
+    "extra_flag",
+    "extra_value",
+    "normalize_extra_key",
+    "parallel_slots",
     "compute_buffer_bytes",
     "compute_buffer_terms",
     "estimate",

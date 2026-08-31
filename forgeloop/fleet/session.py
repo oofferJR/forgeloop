@@ -120,6 +120,7 @@ from forgeloop.fleet import memory as memory_mod
 from forgeloop.fleet import plan as plan_mod
 from forgeloop.fleet import quant as quant_mod
 from forgeloop.fleet import recovery as recovery_mod
+from forgeloop.fleet import residency as residency_mod
 from forgeloop.fleet.plan import Plan
 from forgeloop.fleet.runtimes.base import LaunchError, RuntimeHandle
 from forgeloop.fleet.types import (
@@ -141,6 +142,8 @@ __all__ = [
     "Session",
     "SessionStatus",
     "ensure_model",
+    "recheck_residency",
+    "refresh_memory",
     "start",
 ]
 
@@ -856,6 +859,7 @@ def start(
     upstream_auth: bool = True,
     rng: Optional[Callable[[int], str]] = None,
     gateway_log: Optional[Callable[[str], None]] = None,
+    hardware_now: Optional[Any] = None,
 ) -> Session:
     """Plan if needed, make the model present, launch it, and return a live :class:`Session`.
 
@@ -910,6 +914,16 @@ def start(
     ``gateway_log``
         A ``log(message)`` callable for the gateway's access lines. Its output is scrubbed of
         anything key-shaped by the gateway itself before it is called.
+    ``hardware_now``
+        A :class:`~forgeloop.fleet.types.HardwareProfile` describing the machine **as it is at this
+        instant**, used only by :func:`recheck_residency` to re-judge the mmap decision against
+        current free memory before the model is loaded. ``None`` (the default) means ForgeLoop takes
+        its own cheap memory-only snapshot — see :func:`refresh_memory` for what that costs and what
+        it deliberately does not refresh. The recheck happens AFTER ``ensure_model``, which is the
+        point: a 17 GiB download is the longest gap between a plan and its launch, and it is exactly
+        when the memory picture moves. Any change is narrated onto :attr:`Session.notes`, in the
+        recovery ladder's register, because a launch that does not match the plan the user just read
+        has to say so.
 
     Every one of these raises :class:`~forgeloop.fleet.types.FleetError` **before the model is
     loaded** when the combination cannot mean anything — a routable host without keys, ``api_keys``
@@ -971,6 +985,12 @@ def start(
         # flag drops it with a note rather than failing — `build_argv` already gates on caps.
         config = replace(config, extra={**config.extra, "jinja": "1"})
 
+    # Here and not earlier: `ensure_model` above may have just spent minutes downloading gigabytes,
+    # and the memory picture a plan was made against is at its most stale immediately after that.
+    # Here and not later: the flag this can change is a load-time flag, so it has to be decided
+    # before the process that reads it is spawned.
+    config, residency_notes = recheck_residency(the_plan, config, hardware_now=hardware_now)
+
     key_file, upstream_key, lock_notes = _install_upstream_lock(
         launch, enabled=options.enabled and options.upstream_auth, rng=rng)
     launch = _with_api_key_file(launch, key_file)
@@ -989,6 +1009,7 @@ def start(
                       recovery_log=recovery_log, attempts=attempts, api_key_file=key_file)
     for note in handle.dropped:
         session.notes.append(f"this build does not support {note}; ForgeLoop left it out")
+    session.notes.extend(residency_notes)
     session.notes.extend(lock_notes)
     if key_file is not None and _api_key_flag_was_dropped(handle):
         # The build has no --api-key-file, so the file was written and never read. Keeping it would
@@ -1543,6 +1564,178 @@ def _download(
 
 
 # =============================================================================================
+# Launch-time residency — the one planning input that moves while nobody is looking
+# =============================================================================================
+def _silent_runner(cmd: Sequence[str], timeout: float = 0.0) -> str:
+    """A :data:`forgeloop.fleet.hardware.Runner` that runs nothing and reports nothing.
+
+    Used by :func:`refresh_memory` to reach the OS's own memory-status call without paying for the
+    subprocess probes that surround it in :func:`forgeloop.fleet.hardware.detect`. Every collector
+    in that function is individually wrapped, so a runner that returns ``""`` costs those collectors
+    their fields and nothing else — which is exactly the trade we want here, because the only field
+    being refreshed is one this runner is not involved in obtaining."""
+    return ""
+
+
+def refresh_memory(previous: Any, *, detect: Optional[Callable[[], Any]] = None) -> Optional[Any]:
+    """``previous`` with CURRENT RAM figures, or ``None`` when they could not be re-read.
+
+    **Why only the memory, and why a second detector.** Between the moment a plan is made and the
+    moment it launches, exactly one of its inputs can change: how much RAM is free. The GPU does not
+    shrink, the model file does not change size, the layer count is a property of the architecture.
+    Re-running the whole of :func:`forgeloop.fleet.hardware.detect` to learn one number costs
+    ~4.8 s on the ForgeLoop development machine (measured: a PowerShell CIM query, ``nvidia-smi``,
+    and a volume probe), which is a real tax on every launch to refresh a field none of those three
+    tools supplies.
+
+    So the default probe calls ``detect(quick=True)`` with a runner that executes nothing
+    (:func:`_silent_runner`) and with NVML disabled. On Windows the totals come from
+    ``GlobalMemoryStatusEx`` through ctypes and on Linux from ``/proc/meminfo``; neither goes through
+    the runner, so both stay accurate while every subprocess collector is skipped — 0.48 s on the
+    same machine, and the great majority of that is import time paid once.
+
+    **The honest limit.** On macOS the figures come from ``sysctl``/``vm_stat``, which the silent
+    runner does not run, so the cheap probe returns zeros there. That is detected rather than
+    believed: a probe that reports no total and no available memory returns ``None``, the caller
+    skips the recheck and says so, and nothing is decided against a fabricated snapshot. A caller on
+    such a platform (or one that wants the full picture) passes its own ``detect``.
+
+    Only :attr:`~forgeloop.fleet.types.HardwareProfile.memory` is transplanted onto ``previous``.
+    Keeping the plan's CPU, GPU, storage and interconnect records is not laziness — those fields are
+    what every OTHER number in the plan was computed against, and swapping in a half-populated
+    snapshot of them would silently re-base the estimate this function exists to re-judge."""
+    probe = detect
+    if probe is None:
+        def probe() -> Any:  # type: ignore[misc]
+            from forgeloop.fleet import hardware as hardware_mod
+
+            return hardware_mod.detect(quick=True, runner=_silent_runner, use_nvml=False)
+    try:
+        fresh = probe()
+    except Exception:  # noqa: BLE001 - a probe that fails means "we could not look", never a crash
+        return None
+    memory = getattr(fresh, "memory", None)
+    if memory is None:
+        return None
+    if int(getattr(memory, "total_bytes", 0) or 0) <= 0 \
+            and int(getattr(memory, "available_bytes", 0) or 0) <= 0:
+        # The probe ran and learned nothing (a platform whose memory figures come from a tool the
+        # silent runner did not run). Reporting zeros as "current" would classify every
+        # configuration as OVER and pass --no-mmap to a machine with 128 GiB free.
+        return None
+    if previous is None:
+        return fresh
+    try:
+        return replace(previous, memory=memory)
+    except Exception:  # noqa: BLE001 - a caller-supplied profile shape we cannot rebuild
+        return None
+
+
+def recheck_residency(
+    the_plan: Plan,
+    config: InferenceConfig,
+    *,
+    hardware_now: Any = None,
+) -> Tuple[InferenceConfig, List[str]]:
+    """Re-judge the mmap decision against memory as it is NOW. ``(config, narration)``.
+
+    **The problem, in one sentence: a plan made when 20 GiB was free may launch when 14 GiB is.**
+    Every other input to a plan is stable. Available RAM is a snapshot of what the rest of the
+    machine happens to be doing, and the gap between planning and launching — a consent prompt, a
+    17 GiB download, a runtime install — is exactly the window in which a user opens a browser,
+    starts a build, or leaves a previous model running. That gap decides one flag, and on this
+    repository's development machine that flag is worth about twenty times the PREFILL throughput:
+    same model, same flags, 11.2 tok/s with mmap against 231.6 with ``--no-mmap`` (and a smaller
+    1.24x on decode), with no error, no warning and nothing in the log to attribute it to. So the decision is made twice — once at plan
+    time so the user can see it, and once here so it is true.
+
+    The re-judgement itself is :meth:`forgeloop.fleet.residency.ResidencyVerdict.recheck`, which is
+    three comparisons against a resident set that was already computed and does not depend on free
+    memory. The expensive part is the fresh snapshot, and :func:`refresh_memory` is why that is
+    sub-second rather than five.
+
+    **Nothing happens unless the VERDICT MOVED.** A configuration whose picture is unchanged is
+    launched byte-identically, flag for flag, including a ``mmap`` setting that disagrees with the
+    verdict — this function's remit is the *change* since planning, not a second opinion on a
+    decision that was already made and printed.
+
+    **When it did move, the two directions are not symmetric, and this follows
+    :meth:`forgeloop.fleet.residency.ResidencyVerdict.recheck`'s own statement of that asymmetry.**
+    A flip *to* ``--no-mmap`` is always taken: memory got tighter, and the cost of being wrong is a
+    slower load, against a silent tenfold throughput loss for being wrong the other way. A flip *to*
+    mmap — the machine freed up, so the original caution is no longer needed — is taken only when
+    ``config.mmap`` still agrees with the PLAN-TIME verdict, i.e. when nobody has since overridden
+    the flag by hand. Turning a user's explicit ``--no-mmap`` back on because a browser closed is
+    not an adaptation, it is ignoring an instruction.
+
+    **Every change is narrated, in the recovery ladder's register**: what the memory did, which way
+    the verdict moved, and the reason in full
+    (:meth:`~forgeloop.fleet.residency.ResidencyVerdict.describe_change`). A launch that does not
+    match the plan printed two minutes ago must say so; that is the whole difference between a tool
+    that adapts and a tool that is merely inconsistent.
+
+    Returns the configuration to launch (``config`` itself when nothing changed) and a list of
+    user-facing lines, which is empty in the common case where the picture did not move. Never
+    raises: a model profile with no layer count cannot be sized, a machine whose memory cannot be
+    re-read cannot be re-judged, and both of those are answers — the launch proceeds on the plan's
+    own decision with one line saying why it was not revisited."""
+    estimate = _estimate_or_none(the_plan, config)
+    if estimate is None:
+        return config, [
+            "the load-time memory decision was not re-checked at launch: this model cannot be sized "
+            "(no layer count was read from its metadata), so there is no resident set to judge "
+            "against current memory. ForgeLoop is launching with the decision the plan made."
+        ]
+
+    try:
+        placement = residency_mod.Placement.from_estimate(estimate)
+        planned = residency_mod.decide(estimate, placement, the_plan.hardware)
+    except FleetError as exc:
+        return config, [f"the load-time memory decision was not re-checked at launch: {exc}"]
+
+    fresh_hw = hardware_now if hardware_now is not None else refresh_memory(the_plan.hardware)
+    if fresh_hw is None:
+        return config, [
+            "the load-time memory decision was not re-checked at launch: this machine's current "
+            "free memory could not be re-read, and ForgeLoop will not re-judge a plan against a "
+            "snapshot it does not have. Launching with the decision the plan made "
+            f"({'mmap' if planned.use_mmap else '--no-mmap'}, {planned.state.value})."
+        ]
+
+    try:
+        now = planned.recheck(fresh_hw)
+    except FleetError as exc:
+        return config, [f"the load-time memory decision was not re-checked at launch: {exc}"]
+
+    if now.state is planned.state:
+        return config, []
+
+    lines = [
+        "Memory moved between planning and launching, so ForgeLoop re-checked how the model will "
+        "be loaded: " + now.describe_change(planned)
+    ]
+    changed = config
+    if now.use_mmap and not bool(config.mmap) and not planned.use_mmap:
+        # The machine freed up, but this configuration was not launched with the plan's own
+        # decision — somebody chose --no-mmap deliberately. Report the change; do not undo them.
+        lines.append(
+            "    this configuration asks for --no-mmap explicitly, so ForgeLoop left it alone even "
+            "though there is now room to map the file. Remove that setting to take the faster load."
+        )
+    else:
+        changed = residency_mod.apply_to_config(config, now)
+    if changed is not config:
+        lines.append(
+            f"    loading  {'mmap' if config.mmap else '--no-mmap'} (planned)  ->  "
+            f"{'mmap' if changed.mmap else '--no-mmap'} (launching)"
+        )
+    advice = now.advice()
+    if advice:
+        lines.append(f"    {advice}")
+    return changed, lines
+
+
+# =============================================================================================
 # Launch, with the recovery ladder in the loop
 # =============================================================================================
 def _launch_with_recovery(
@@ -1618,9 +1811,16 @@ def _estimate_or_none(the_plan: Plan, config: InferenceConfig) -> Optional[Any]:
 
     ``None`` is a legitimate answer and is why this wrapper exists: a model profile that came from
     a name has no layer count, :func:`forgeloop.fleet.memory.estimate` refuses to invent one, and
-    the recovery message is still worth printing without the before/after byte figures."""
+    the recovery message is still worth printing without the before/after byte figures.
+
+    ``chosen_model``, not ``model``: the plan's repo-level profile carries the format of whichever
+    file's header was read, which on a multi-quant repo is the largest one. Sizing the launch-time
+    residency recheck against it made the 30B's resident set 53 GB instead of 16.6 GB and the
+    verdict OVER instead of TIGHT — a wrong answer about the exact configuration that was about to
+    be launched, in the one function whose whole job is to re-judge it correctly."""
+    model = getattr(the_plan, "chosen_model", None) or the_plan.model
     try:
-        return memory_mod.estimate(the_plan.model, config, the_plan.hardware)
+        return memory_mod.estimate(model, config, the_plan.hardware)
     except Exception:  # noqa: BLE001
         return None
 

@@ -94,14 +94,18 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import replace
-from typing import Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass, replace
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from forgeloop.fleet import placement as _placement
+from forgeloop.fleet import promptcache as _promptcache
 from forgeloop.fleet import quant as _quant_registry
+from forgeloop.fleet import residency as _residency
 from forgeloop.fleet.memory import KV_TYPE_BITS as _KV_TYPE_BITS
 from forgeloop.fleet.quant import strip_shard_suffix as _strip_shard_suffix
 from forgeloop.fleet.types import (
     ExecutionMode,
+    FleetError,
     HardwareProfile,
     InferenceConfig,
     MemoryEstimate,
@@ -112,7 +116,7 @@ from forgeloop.fleet.types import (
     RuntimeProfile,
     UserPreference,
 )
-from forgeloop.fleet.util import GIB, MIB, clamp
+from forgeloop.fleet.util import GIB, MIB, clamp, fmt_bytes
 
 # =================================================================================================
 # Quantization table
@@ -437,6 +441,35 @@ def vram_budget_bytes(hardware: HardwareProfile) -> int:
         # Never promise more device memory than the shared pool actually holds.
         total = min(total, ram_budget_bytes(hardware))
     return max(0, total)
+
+
+def solver_vram_budget_bytes(hardware: HardwareProfile) -> int:
+    """Device memory a SOLVER may fill: the tighter of this module's budget and the gate's.
+
+    Two VRAM budgets exist in this package and they are different on purpose.
+    :func:`vram_budget_bytes` is a GENERATION budget — a fraction of the free snapshot, used to
+    decide which configurations are worth enumerating at all.
+    :func:`forgeloop.fleet.feasibility.usable_vram_bytes` is the GATE — the free snapshot minus a
+    margin sized from the device total, plus a Windows desktop allowance — and it is what every
+    candidate is ultimately judged against.
+
+    For an enumerated candidate the difference is harmless: the generator proposes, the gate
+    disposes, and a proposal that misses is one of sixty-four. For a SOLVED placement it is not.
+    :func:`forgeloop.fleet.placement.solve_cpu_moe` fills whatever budget it is handed to the byte,
+    so handing it the looser number guarantees the single configuration it produces overshoots the
+    gate — which is exactly what happened: 4.9 GB solved, 4.3 GB enforced, the one plan that runs a
+    30B MoE on a 6 GB card refused by 455 MB.
+
+    Taking the minimum is deliberate rather than "just use the gate": a solver must not be allowed
+    to exceed EITHER limit, and the two are computed from different quantities, so which one binds
+    depends on the machine."""
+    from forgeloop.fleet import feasibility as _feasibility
+
+    generation = vram_budget_bytes(hardware)
+    gate = _feasibility.usable_vram_bytes(hardware)
+    if gate <= 0:
+        return generation
+    return max(0, min(generation, gate))
 
 
 def has_gpu(hardware: HardwareProfile) -> bool:
@@ -809,7 +842,10 @@ def _flash_attn_for(runtime: RuntimeProfile, gpu_layers: int) -> bool:
 # Generation
 # =================================================================================================
 def generate(model_files: Sequence[ModelFile], model: ModelProfile, hardware: HardwareProfile,
-             pref: UserPreference, runtime: RuntimeProfile) -> List[InferenceConfig]:
+             pref: UserPreference, runtime: RuntimeProfile, *,
+             workload: Any = None, spec: Any = None,
+             available_flags: Optional[Sequence[str]] = None, header: Any = None,
+             applied: Optional[List["Lever"]] = None) -> List[InferenceConfig]:
     """Enumerate the configurations of ``model`` worth considering on ``hardware``.
 
     Deterministic: the same five inputs always produce the same list, in the same order, with no
@@ -818,9 +854,43 @@ def generate(model_files: Sequence[ModelFile], model: ModelProfile, hardware: Ha
     at :data:`MAX_CANDIDATES` by the spine-plus-preference rule described in the module docstring.
 
     An EMPTY list is a legitimate, meaningful answer: it means no quantization in ``model_files``
-    fits this machine's pools under this preference. The caller should report the deficit (the
-    memory stage can size it exactly), not paper over it with a configuration that cannot start.
-    """
+    fits this machine's pools under this preference — **and no Batch-15 lever could change that**,
+    which is a stronger statement than it was before this batch. The caller should report the
+    deficit (the memory stage can size it exactly), not paper over it with a configuration that
+    cannot start.
+
+    **The Batch-15 tail, appended after the cap and never inside the cross product.** The five
+    levers (see :data:`LEVER_ORDER`) are chained onto the single best proposal by
+    :func:`lever_configs` and their results appended, in chain order, after the capped list. Three
+    properties are worth stating because each of them is a test:
+
+    * **Nothing applies unless its own module says so.** Expert offload is not applicable to a dense
+      model, ``--no-mmap`` is not applied to a comfortable resident set, ``--no-kv-offload`` is
+      refused unless the freed VRAM converts into device-resident expert layers, speculation
+      requires a ``spec`` the caller supplies, and the prompt cache requires an agent workload. On a
+      plain single-GPU dense model with a comfortable RAM margin this function returns EXACTLY what
+      it returned before Batch 15, in the same order.
+    * **The lever candidates are screened by their own owners, not by** :func:`screen_footprint`.
+      That is deliberate and it is the point of the batch: the screen splits a model's weights by
+      LAYER FRACTION, which cannot express the thing ``--cpu-moe`` does (cut *inside* a layer —
+      attention on the device, routed experts on the host), and on a model whose experts are ~95% of
+      the bytes a layer fraction rejects the one configuration that actually runs.
+      :func:`forgeloop.fleet.placement.solve_cpu_moe` computes the split by tensor class and refuses
+      to emit a placement it has predicted will not fit; :func:`forgeloop.fleet.residency.classify`
+      does the same for the RAM ceiling. Those are stricter and better-informed screens than this
+      module's, not a bypass of one.
+    * **A mixture-of-experts that fits NOWHERE still gets a chance.** When the cross product
+      produces nothing and the model is a MoE on a machine with an accelerator, the chain is run on
+      a minimal base configuration built here rather than skipped. That is exactly the measured case
+      this batch exists for: on the development machine a 17.28 GiB MoE on a 6 GB card produced no
+      feasible plain candidate at all, and ``--n-cpu-moe 42 --no-mmap`` runs it at 2.08 tok/s. The chance
+      is limited to that case — a dense model that does not fit is not made to fit by any flag here,
+      and inventing a candidate for it would only move the refusal later.
+
+    ``workload`` / ``spec`` / ``available_flags`` / ``header`` are the levers' inputs and every one
+    defaults to "not supplied", which is why adding them changed no existing caller. ``applied`` is
+    an optional out-parameter filled with the :class:`Lever` records — the refusals included — for a
+    caller that wants to explain the search as well as run it."""
     quants = available_quants(model_files)
     if not quants:
         # No file listing (offline catalog entry, a local file whose name we could not parse):
@@ -878,7 +948,166 @@ def generate(model_files: Sequence[ModelFile], model: ModelProfile, hardware: Ha
     # InferenceConfig.key(), because two different index tuples CAN describe the same configuration
     # once an axis collapses — e.g. the same offload count appearing at two KV types.)
     proposals.sort(key=lambda t: t[0])
-    return _select(proposals)
+    selected = _select(proposals)
+
+    # -- the Batch-15 tail ----------------------------------------------------------------------
+    base = selected[0] if selected else _lever_base(
+        model, model_files, hardware, pref, runtime, runtime_name, ordered_quants, contexts,
+        layers_total,
+    )
+    if base is None:
+        return selected
+    base_quant = _quant_from_filename(base.model_path) or normalize_quant(model.quant)
+    base_weights, _listed = weights_bytes_for_quant(model_files, model, base_quant)
+    # The chain gets a profile describing the BASE's format, never the repo-level one. Three of the
+    # five levers re-enter `memory.estimate` (residency's resident set, promptcache's slot descent,
+    # the KV-offload comparison), and `estimate` reads the weight size and the quantization off the
+    # ModelProfile — so handing it `model` sized every lever against whichever file the header came
+    # from. On `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` that is the sharded BF16, and the chain
+    # solved a 61 GB model for an 18.6 GB configuration: a 3.2x error that made residency call the
+    # only runnable placement OVER. This is exactly `plan._model_for`'s rule, applied here so a
+    # caller that never goes through `plan` gets it too.
+    lever_model = model
+    if base_quant:
+        lever_model = replace(model, quant=base_quant,
+                              weights_bytes=int(base_weights) if _listed else 0)
+    # A FleetError from here is an unparseable explicit `workload`, which is a caller error and must
+    # propagate: silently defaulting an agent workload to `chat` hands it the one profile that turns
+    # persistence off, and a search that quietly did the opposite of what was asked is worse than a
+    # search that stopped.
+    extra = lever_configs(lever_model, hardware, pref, base, base_weights,
+                          workload=workload, spec=spec, available_flags=available_flags,
+                          header=header, applied=applied)
+
+    # The chain runs once more per OTHER context rung, and only the configurations are kept (the
+    # `applied` records come from the primary base, so the explanation stays about one search).
+    #
+    # Why the context ladder specifically, when the whole point of the chain is NOT to multiply the
+    # cross product: because context is the one axis the chain's single base silently fixes, and
+    # fixing it decides the comparison. The base is `_select`'s first proposal, which on the
+    # development machine is Q4_K_M at the 8K rung; the plain candidates it then competes against
+    # span the ladder up to 16K. The ranker weighs context, so the expert-offload candidate lost to
+    # a plain hybrid by 0.018 of score on an axis it was never allowed to vary — a search that
+    # rejected the batch's own configuration for being offered at the wrong context. Every other
+    # lever is a trade at a fixed operating point; this restores the one axis that decides which
+    # operating point is being compared. It adds at most `len(contexts) - 1` chains, and
+    # `_context_points` emits three rungs.
+    rungs: List[InferenceConfig] = []
+    for context in contexts:
+        if int(context) == int(base.context):
+            continue
+        rungs.extend(lever_configs(
+            lever_model, hardware, pref, replace(base, context=int(context)), base_weights,
+            workload=workload, spec=spec, available_flags=available_flags, header=header))
+
+    # Order is part of the contract: the capped cross product, then the chain in chain order, then
+    # the same chain at the other rungs. Nothing here may evict a plain candidate.
+    seen: set = set()
+    deduped: List[InferenceConfig] = []
+    for cfg in list(selected) + list(extra) + rungs:
+        if cfg.key() in seen:
+            continue
+        seen.add(cfg.key())
+        deduped.append(cfg)
+    return _resident_loads(deduped, model, model_files, hardware)
+
+
+def _resident_loads(configs: List[InferenceConfig], model: ModelProfile,
+                    model_files: Sequence[ModelFile],
+                    hardware: HardwareProfile) -> List[InferenceConfig]:
+    """Set every candidate's ``mmap`` flag from :mod:`forgeloop.fleet.residency`'s verdict.
+
+    **Why this is a correction and not a candidate.** Every other axis in this module is a TRADE:
+    a shorter context buys memory at the cost of window, a quantized cache buys memory at the cost
+    of precision, and the ranker is the right place to weigh them because reasonable people differ.
+    mmap is not a trade. Measured on the development machine, same model, same flags, the only
+    difference being this bit: **1.68 tok/s mapped, 2.08 tok/s with ``--no-mmap`` on decode, and
+    11.2 against 231.6 on PREFILL** — an order of
+    magnitude, with no error, no warning, and nothing in the log to explain it. There is no
+    preference under which the mapped version of a tight configuration is the better answer, so
+    emitting it as a rival candidate only gives the ranker a chance to pick it.
+
+    And it did. Before this existed, the Batch-15 chain applied ``--no-mmap`` to its own candidates
+    while the sixty-four cross-product candidates kept ``mmap=True`` regardless of how much of the
+    machine's RAM they were about to fill. On a 30B MoE with 16 GB of RAM free, eighteen of the
+    twenty feasible candidates were mapped configurations with 12 GB resident;
+    :mod:`forgeloop.fleet.predict` scores them at ~15 tok/s because it explicitly does not model
+    memory pressure (it says so, and defers to :mod:`forgeloop.fleet.residency`), so one of them
+    won — and the plan ForgeLoop printed was a configuration measured at a tenth of the speed of
+    the one it had already solved. The lever ordering comment in :data:`LEVER_ORDER` says the mmap
+    decision must never be left one step behind expert offload "because any other position would
+    leave a window in which a configuration is emitted with the known-bad combination". This closes
+    the same window on the other side of the search.
+
+    A configuration whose resident set is COMFORTABLE keeps mmap, which is the pre-Batch-15
+    behaviour and the reason a small model on a large machine is untouched here: mapping the file
+    genuinely is cheaper when there is room for it.
+
+    Failures are absorbed. :func:`forgeloop.fleet.residency.decide` raises when the profile reports
+    no RAM at all; a candidate list is not the place to turn a detection gap into a crash, and the
+    unchanged flag is the pre-existing behaviour."""
+    out: List[InferenceConfig] = []
+    cache: Dict[str, Tuple[int, bool]] = {}
+    for cfg in configs:
+        if not cfg.mmap:
+            out.append(cfg)
+            continue
+        quant = _quant_from_filename(cfg.model_path) or normalize_quant(model.quant)
+        if quant not in cache:
+            cache[quant] = weights_bytes_for_quant(model_files, model, quant)
+        weights, _listed = cache[quant]
+        try:
+            estimate = screen_footprint(cfg, model, weights)
+            where = _residency.Placement.from_host_weight_bytes(
+                _host_weight_bytes(cfg, model, weights), max(0, int(weights)),
+                label="this configuration", mode=cfg.mode,
+            )
+            verdict = _residency.decide(estimate, where, hardware)
+            out.append(_residency.apply_to_config(cfg, verdict))
+        except FleetError:
+            out.append(cfg)
+    return out
+
+
+def _lever_base(model: ModelProfile, model_files: Sequence[ModelFile], hardware: HardwareProfile,
+                pref: UserPreference, runtime: RuntimeProfile, runtime_name: str,
+                ordered_quants: Sequence[str], contexts: Sequence[int],
+                layers_total: int) -> Optional[InferenceConfig]:
+    """A minimal configuration for the lever chain to start from when the cross product found none.
+
+    Returns ``None`` — meaning "no chance is offered" — for everything except a mixture-of-experts
+    on a machine with an accelerator, which is the single case where a lever can turn "nothing fits"
+    into "this runs". A dense model that overflows both pools overflows them with any flag in
+    :data:`LEVER_ORDER` too, and manufacturing a candidate for it would replace an honest refusal at
+    plan time with a failed launch later.
+
+    Everything about the base is chosen to give the levers the most room and the least to undo: the
+    SHORTEST context on the ladder (the KV cache is the term the user can most easily shrink and the
+    one most likely to be what blocked the cross product), the smaller of the two
+    :data:`BATCH_PAIRS` (a smaller compute buffer), full-precision KV (a quantized cache is a
+    quality trade nobody asked for, and this path is about feasibility) and ``gpu_layers=0``.
+
+    That last one looks wrong and is not: :func:`_lever_expert_offload` re-probes at
+    ``layers_total + 1`` regardless, because keeping the whole non-expert trunk on the device is the
+    *point* of expert offload, so the base's own offload depth never reaches the placement solver.
+    What it does control is what the chain falls back to if expert offload does NOT apply — and
+    ``0`` is the honest answer there, since a machine that could hold layers on the device would
+    have produced a plain candidate above."""
+    if not model.is_moe or not has_gpu(hardware):
+        return None
+    if layers_total <= 0:
+        return None
+    for quant in ordered_quants:
+        weights, _listed = weights_bytes_for_quant(model_files, model, quant)
+        if weights <= 0:
+            continue
+        context = min(int(c) for c in contexts) if contexts else CONTEXT_FALLBACK
+        batch, ubatch = BATCH_PAIRS[-1]
+        threads = _thread_points(hardware, False)[0]
+        return _build(runtime_name, model, quant, model_files, context, 0, layers_total,
+                      "f16", "f16", batch, ubatch, threads,
+                      _flash_attn_for(runtime, 0), "base")
+    return None
 
 
 def _variants(model: ModelProfile, runtime: RuntimeProfile, pref: UserPreference, gpu_layers: int,
@@ -1029,6 +1258,570 @@ def _select(proposals: Sequence[Tuple[Tuple[int, ...], str, InferenceConfig]]) -
 
 
 # =================================================================================================
+# Batch 15 — the five levers, each emitted only where its own module says it applies
+#
+# These do NOT go into the cross product. Every one of them is a decision another module already
+# owns and has already refused in most circumstances (placement.solve_cpu_moe returns
+# `applicable=False` for a dense model; residency.classify returns COMFORTABLE for anything that
+# fits; placement.kv_offload_decision returns False unless the freed VRAM converts into resident
+# weights; speculative.should_speculate says no by default). Multiplying five such switches into the
+# existing eight axes would turn a 64-candidate search into a 2,048-candidate one to explore a space
+# that is empty on almost every machine.
+#
+# So the levers are applied as a CHAIN on top of the single best proposal, in a fixed order, and one
+# candidate is emitted after each lever that applies. On a plain single-GPU dense model with a
+# comfortable RAM margin, no draft and no declared agent workload, NOTHING applies and the emitted
+# list is byte-identical to what it was before Batch 15 — which is the property
+# `tests/test_fleet_batch15_wiring.py` pins first, because it is the one that could rot silently.
+# =================================================================================================
+
+#: Hard ceiling on how many extra configurations the levers may add to a search. One per lever plus
+#: slack; the chain cannot produce more than :data:`LEVER_ORDER` entries anyway, so this is a
+#: belt-and-braces bound rather than a live constraint. It is separate from
+#: :data:`MAX_CANDIDATES` because these are appended AFTER the cap has been applied to the cross
+#: product: a lever candidate must never be able to evict the best plain configuration of a quant.
+LEVER_MAX: int = 8
+
+#: The chain order. It is not arbitrary and the sequence matters twice over:
+#:
+#: 1. **Expert offload first**, because on a card too small for the model it is the difference
+#:    between a server that runs and one that does not start. Everything after it is tuning a
+#:    configuration that exists.
+#: 2. **mmap immediately after it**, because expert offload is what puts many gigabytes in host RAM
+#:    and mmap is what silently loses a factor of ten when those gigabytes approach the RAM ceiling.
+#:    Measured on the development machine, same model and same flags: 1.68/11.2 tok/s
+#:    (decode/prefill) with mmap against 2.08/231.6
+#:    without. Any other position in this list would leave a window in which a configuration is
+#:    emitted with the known-bad combination.
+#: 3. Then the three genuine TRADES — a host-resident KV cache, a second model drafting tokens, and
+#:    a prompt cache — each of which buys something at a cost, and each of which therefore leaves
+#:    the configuration WITHOUT it in the search so the benchmark can disagree.
+LEVER_ORDER: Tuple[str, ...] = (
+    "expert_offload", "no_mmap", "no_kv_offload", "speculative", "prompt_cache",
+)
+
+
+@dataclass(frozen=True)
+class Lever:
+    """One Batch-15 decision: whether it applies here, what it costs, and how to say so twice.
+
+    Three text fields because there are three audiences and conflating them is how a tool ends up
+    speaking jargon at a beginner:
+
+    * ``plain`` — the DEFAULT CLI view. No flag names, no ``VRAM``, no ``KV``. "Keeping the expert
+      layers in system memory so the graphics card can hold the rest" is this field; ``--n-cpu-moe
+      30`` is not.
+    * ``detail`` — the ``--advanced`` view. The literal flags and the literal numbers.
+    * ``reason`` — why the answer is what it is, in either direction. Populated for levers that do
+      NOT apply as well, because "ForgeLoop is not using speculative decoding" is only useful next
+      to the reason, and the reason is what tells a user whether they can change it.
+
+    ``config`` is the cumulative configuration *after* this lever was applied — ``None`` when the
+    lever did not apply. ``notes`` carries whatever the owning module wanted said (a split that was
+    estimated rather than read, an acceptance rate that is a prior, a cache with no measured hit
+    rate) and is reproduced verbatim rather than summarised.
+
+    ``data`` is the OWNING MODULE's own decision object, passed through untouched — a
+    :class:`~forgeloop.fleet.placement.MoePlacement`, a
+    :class:`~forgeloop.fleet.residency.ResidencyVerdict`, a
+    :class:`~forgeloop.fleet.placement.KvOffloadDecision`, a
+    :class:`~forgeloop.fleet.speculative.SpecConfig` or a
+    :class:`~forgeloop.fleet.promptcache.PromptCacheConfig`, and ``None`` for a lever that never got
+    far enough to produce one. It is present for two consumers and no others: a ``--json`` renderer
+    that wants the arithmetic rather than the prose, and a caller that needs one lever's answer as
+    an *input* to another (the CLI sizes a draft model against the expert placement this chain
+    already solved, rather than solving a second one that could disagree with it). Deliberately
+    typed ``Any``: :mod:`forgeloop.fleet.speculative` imports :mod:`forgeloop.fleet.predict` which
+    imports this module, so naming those classes here would be an import cycle. Nothing in this
+    module ever reads ``data`` back, so it cannot become a hidden channel between levers."""
+
+    name: str
+    applies: bool
+    reason: str
+    plain: str = ""
+    detail: str = ""
+    config: Optional[InferenceConfig] = None
+    notes: Tuple[str, ...] = ()
+    data: Any = None
+
+
+def _workload_for(pref: UserPreference, workload: Any) -> Optional["_promptcache.Workload"]:
+    """Resolve the prompt-cache workload, or ``None`` for "do not touch the prompt cache".
+
+    An EXPLICIT ``workload`` (the CLI's ``--workload``) always wins and is parsed strictly — an
+    unrecognised name raises rather than defaulting, because silently defaulting an agent workload
+    to ``chat`` hands it the one profile that turns persistence off.
+
+    With nothing explicit, the only thing that switches the lever on is a use-case label that
+    :meth:`forgeloop.fleet.promptcache.Workload.parse` recognises as an AGENT workload — ``tools``,
+    ``agent``, ``assistant``. ``code`` does not count and neither does ``chat``: the prompt cache
+    earns its keep on a long stable prefix resent every turn, and inferring that from "the user
+    mentioned code" would be inventing an intent. Returning ``None`` (rather than ``CHAT``) is what
+    keeps the default search identical to its pre-Batch-15 shape."""
+    if workload is not None:
+        return _promptcache.Workload.parse(workload)
+    for label in pref.normalized_use_cases():
+        try:
+            parsed = _promptcache.Workload.parse(label)
+        except FleetError:
+            continue
+        if parsed is _promptcache.Workload.AGENT:
+            return parsed
+    return None
+
+
+def _host_weight_bytes(config: InferenceConfig, model: ModelProfile, weights: int) -> int:
+    """Weight bytes this configuration leaves in system RAM — the only figure mmap cares about.
+
+    Deliberately mirrors :func:`screen_footprint`'s own split rather than re-deriving one, so the
+    residency verdict and the feasibility screen can never disagree about the same configuration.
+    Under ``MOE_STREAM`` the routed experts are host-resident regardless of ``-ngl`` (that is what
+    the flag means); under every other mode the split is the layer fraction.
+
+    Known coarseness, stated because it moves the verdict: this is the SCREEN's arithmetic, which
+    smears the embedding/output tensors across the layers and, under ``MOE_STREAM``, splits by
+    ``moe_split``'s active-parameter share rather than by the ``--n-cpu-moe N`` the placement
+    actually solved. :mod:`forgeloop.fleet.placement` computes the same quantity exactly, and
+    :func:`forgeloop.fleet.memory.estimate` now does too — but neither is used here, on purpose:
+    generation must not depend on the authoritative estimator (see :func:`screen_footprint`), and
+    the mmap verdict is a three-band classification whose boundaries this approximation does not
+    reach. Expect the sentence a lever prints to name a slightly larger resident set than the
+    memory stage reports for the same configuration; the BAND is what the decision rests on, and
+    the two agree on that."""
+    layers_total = int(config.layers_total) or int(model.n_layers)
+    gpu_layers = int(clamp(int(config.gpu_layers), 0, max(0, layers_total)))
+    frac = (gpu_layers / layers_total) if layers_total > 0 else 0.0
+    w = max(0, int(weights))
+    if config.mode == ExecutionMode.MOE_STREAM:
+        non_expert_frac, _active = moe_split(model)
+        trunk = w * non_expert_frac
+        return int(trunk * (1.0 - frac)) + int(w - trunk)
+    return int(w * (1.0 - frac))
+
+
+def _lever_expert_offload(model: ModelProfile, hardware: HardwareProfile, config: InferenceConfig,
+                          weights: int, *, available_flags: Optional[Sequence[str]],
+                          header: Any) -> Lever:
+    """``--cpu-moe`` / ``--n-cpu-moe`` / ``-ot`` — a mixture-of-experts on a card too small for it.
+
+    The whole decision belongs to :func:`forgeloop.fleet.placement.solve_cpu_moe`, which returns
+    ``applicable=False`` (with a sentence) for a dense model, a model with no expert bytes, and a
+    machine with no accelerator — so this function contributes no policy of its own beyond "ask, and
+    emit the flag it chose". The one thing decided here is the ``-ngl`` the placement is solved
+    against: full depth plus one, which is llama.cpp's own counting for "every layer AND the
+    embedding/output pair", because keeping the entire non-expert trunk on the device is the point
+    of expert offload and solving against a shallower ``-ngl`` would make whole layers ineligible.
+
+    The VRAM budget is :func:`solver_vram_budget_bytes` — the TIGHTER of this module's generation
+    budget and the budget :mod:`forgeloop.fleet.feasibility` actually enforces. Using this module's
+    own number alone was a real bug and it defeated the whole batch: on the development machine
+    ``vram_budget_bytes`` says 4.9 GB (85% of the free snapshot) and
+    :func:`forgeloop.fleet.feasibility.usable_vram_bytes` says 4.3 GB (the free snapshot minus a
+    margin computed from the device total, plus the Windows allowance). ``solve_cpu_moe`` filled the
+    larger one exactly, reported ``fits=True``, and the gate then rejected the only configuration
+    that runs by 455 MB — a placement refused for a reason the placement was never shown."""
+    layers_total = int(config.layers_total) or int(model.n_layers)
+    probe = replace(config, gpu_layers=max(1, layers_total + 1), mode=ExecutionMode.MOE_STREAM)
+    budget = solver_vram_budget_bytes(hardware)
+    try:
+        solved = _placement.solve_cpu_moe(
+            model, hardware, probe, budget,
+            header=header, available_flags=available_flags, quant_or_file_size=weights or None,
+        )
+    except FleetError as exc:
+        # placement.solve_cpu_moe refuses to guess at a model whose geometry it cannot read. That is
+        # a missing measurement, not a reason to abandon the whole search, so it becomes a lever
+        # that does not apply and says exactly what was missing.
+        return Lever(name="expert_offload", applies=False,
+                     reason=f"expert offload could not be sized for this model: {exc}")
+    if not solved.applicable:
+        return Lever(name="expert_offload", applies=False, reason=solved.sentence,
+                     notes=tuple(solved.notes), data=solved)
+    flags = solved.extra_flags()
+    if not flags:
+        return Lever(
+            name="expert_offload", applies=False,
+            reason=(f"{solved.sentence} No expert-offload flag is needed or expressible here, so "
+                    f"ForgeLoop adds none."),
+            notes=tuple(solved.notes), data=solved,
+        )
+    if not solved.fits:
+        return Lever(
+            name="expert_offload", applies=False,
+            reason=(f"{solved.sentence} ForgeLoop does not emit a placement it has already "
+                    f"predicted will not fit; the remaining levers are the context, the cache type "
+                    f"and a smaller version of the model."),
+            notes=tuple(solved.notes), data=solved,
+        )
+    merged = dict(probe.extra)
+    merged.update(flags)
+    out = replace(probe, extra=merged)
+    return Lever(
+        name="expert_offload", applies=True, reason=solved.sentence,
+        plain=(f"Keeping the expert layers in system memory so the graphics card can hold the rest "
+               f"— {fmt_bytes(solved.expert_bytes_cpu)} of the model stays in ordinary memory and "
+               f"{fmt_bytes(solved.vram_bytes)} goes on the card. Without this, a model this size "
+               f"would not start on this card at all."),
+        detail=(f"{solved.flag} {solved.flag_value}".strip()
+                + f"  (n_cpu_moe={solved.n_cpu_moe}, {solved.gpu_expert_layers} of "
+                  f"{solved.layers_total} expert layers on the device, split basis "
+                  f"{solved.split_basis!r}, measured={solved.split_measured})"),
+        config=out, notes=tuple(solved.notes), data=solved,
+    )
+
+
+def _lever_no_mmap(model: ModelProfile, hardware: HardwareProfile, config: InferenceConfig,
+                   weights: int) -> Lever:
+    """``--no-mmap`` — the silent ten-fold loss when the resident set approaches available RAM.
+
+    This is the lever with the best evidence behind it and the worst failure mode without it.
+    Measured on the development machine, same model and the same flags:
+    **1.68 tok/s decode and 11.2 tok/s prefill with mmap, 2.08 and 231.6 with ``--no-mmap``** — no
+    error, no warning, nothing in the
+    log. mmap lets a file that does not fit be "loaded" anyway and then thrashes the page cache.
+
+    The verdict is :func:`forgeloop.fleet.residency.classify`'s, computed against the configuration
+    as it stands after expert offload (which is what put the gigabytes in host RAM in the first
+    place). It applies when that verdict is TIGHT or OVER; a COMFORTABLE configuration keeps mmap,
+    because mapping the file genuinely is cheaper when there is room for it.
+
+    OVER is included on purpose, and it is not a typo: a configuration that cannot fit should fail
+    at startup with an allocation error rather than start successfully and run at a tenth of its
+    speed with nothing to explain why."""
+    if not config.mmap:
+        return Lever(name="no_mmap", applies=False,
+                     reason="this configuration already loads without mmap")
+    host_weights = _host_weight_bytes(config, model, weights)
+    estimate = screen_footprint(config, model, weights)
+    where = _residency.Placement.from_host_weight_bytes(
+        host_weights, max(0, int(weights)), label="this configuration", mode=config.mode,
+    )
+    try:
+        verdict = _residency.decide(estimate, where, hardware)
+    except FleetError as exc:
+        # residency.classify raises rather than guess when the machine reported no RAM at all. The
+        # honest answer here is "we cannot judge", not "mmap is fine" and not a crash that takes the
+        # whole candidate search down with it.
+        return Lever(name="no_mmap", applies=False,
+                     reason=(f"how this model should be loaded could not be judged on this "
+                             f"machine: {exc}"))
+    if verdict.use_mmap:
+        return Lever(name="no_mmap", applies=False, reason=verdict.sentence, data=verdict)
+    return Lever(
+        name="no_mmap", applies=True, reason=verdict.sentence,
+        plain=("Reading the model into memory instead of mapping the file. When a model nearly "
+               "fills the memory this machine has free, mapping it makes the system shuffle pages "
+               "in and out constantly — on this machine that measured ten times slower, with no "
+               "error message of any kind. Loading takes longer; running is far faster."),
+        detail=verdict.explain(),
+        config=replace(config, mmap=False),
+        notes=(verdict.advice(),) if verdict.advice() else (), data=verdict,
+    )
+
+
+def _ram_shortfall(model: ModelProfile, config: InferenceConfig,
+                   hardware: HardwareProfile) -> int:
+    """Bytes by which ``config``'s RAM demand exceeds what this machine can allocate. 0 when it fits.
+
+    The ceiling is :func:`forgeloop.fleet.feasibility.allocatable_ram_bytes` — **the one
+    :func:`forgeloop.fleet.feasibility.check` actually REFUSES on**, not
+    :func:`~forgeloop.fleet.feasibility.usable_ram_bytes`, which is a recommendation budget that
+    computes its margin from total RAM and subtracts it from the available snapshot. Using the
+    recommendation budget here would refuse the lever on every expert-offload placement on this
+    machine, including ones the gate passes and the benchmark has watched run; that is the same
+    double-count ``allocatable_ram_bytes`` was added to undo, and it is worth stating because this
+    function and :func:`forgeloop.fleet.promptcache.solve_slots` both got it wrong in the same way.
+
+    Returns 0 — "no shortfall" — when the configuration cannot be sized at all. A lever must not
+    refuse itself because a model profile is missing a field; the plan's own screen will reject an
+    unsizeable configuration with a better message than this function could write."""
+    from forgeloop.fleet import feasibility as _feasibility
+    from forgeloop.fleet import memory as _memory
+
+    budget = _feasibility.allocatable_ram_bytes(hardware)
+    if budget <= 0:
+        return 0
+    try:
+        est = _memory.estimate(model, config, hardware)
+    except FleetError:
+        return 0
+    return max(0, int(est.ram_bytes) - int(budget))
+
+
+def _lever_no_kv_offload(model: ModelProfile, hardware: HardwareProfile, config: InferenceConfig,
+                         weights: int, *, available_flags: Optional[Sequence[str]],
+                         header: Any) -> Lever:
+    """``--no-kv-offload`` — VRAM better spent on weights than on the conversation cache.
+
+    Entirely :func:`forgeloop.fleet.placement.kv_offload_decision`'s call, and that function answers
+    it by SOLVING THE PLACEMENT BOTH WAYS and comparing: the flag is recommended only when the VRAM
+    the cache stops occupying converts into at least one more device-resident expert layer. Freeing
+    memory you then leave empty is a pure loss — every byte the cache gives up is attention traffic
+    that now crosses the host bus on every token.
+
+    ForgeLoop has not measured that cost on this machine or any other and does not model it, which
+    is exactly why this stays a separate candidate rather than being folded into the one above: the
+    configuration without it remains in the search, and ``fleet bench`` settles which is faster."""
+    if _placement.no_kv_offload_requested(config):
+        return Lever(name="no_kv_offload", applies=False,
+                     reason="this configuration already keeps the whole cache in system memory")
+    try:
+        decision = _placement.kv_offload_decision(
+            model, config, hardware, vram_budget=solver_vram_budget_bytes(hardware),
+            header=header, available_flags=available_flags, quant_or_file_size=weights or None,
+        )
+    except FleetError as exc:
+        return Lever(name="no_kv_offload", applies=False,
+                     reason=(f"whether the conversation cache belongs in system memory could not "
+                             f"be decided for this model: {exc}"))
+    if not decision:
+        return Lever(name="no_kv_offload", applies=False, reason=decision.reason,
+                     notes=tuple(decision.notes), data=decision)
+    merged = dict(config.extra)
+    # The UNDERSCORED spelling, and this is not cosmetic. `memory._no_kv_offload` and
+    # `placement.no_kv_offload_requested` both look for `no_kv_offload`/`nkvo` (dashed or
+    # underscored, never with the leading dashes); `llamacpp.build_argv` accepts all of those and
+    # emits whichever spelling this build's --help lists. Writing the flag-shaped `--no-kv-offload`
+    # here would put the flag on the command line while leaving the estimator sizing a KV cache in
+    # VRAM that the server is not going to allocate there — an estimate and a placement describing
+    # two different servers, which surfaces as an out-of-memory at launch and as nothing before it.
+    merged["no_kv_offload"] = "1"
+    out = replace(config, extra=merged)
+    # The other half of the trade, which `kv_offload_decision` cannot see. That function is handed a
+    # VRAM budget and answers a VRAM question — does the freed device memory convert into more
+    # resident expert layers — and the bytes it frees do not evaporate: they land in host RAM, on
+    # top of a resident set that expert offload has usually already pushed close to the ceiling.
+    # Without this check the chain emitted, on the development machine, `--n-cpu-moe 43
+    # --no-kv-offload` needing 16.2 GB of RAM against 15.6 GB usable: a configuration the plan's own
+    # gate rejects, produced by a lever that had only ever been asked about the card.
+    over = _ram_shortfall(model, out, hardware)
+    if over > 0:
+        return Lever(
+            name="no_kv_offload", applies=False,
+            reason=(f"moving the cache to system memory would buy {decision.layers_gained} more "
+                    f"device-resident expert layer(s), but the {fmt_bytes(decision.kv_bytes_freed)} "
+                    f"it frees on the card has to land in RAM, and that would put the resident set "
+                    f"{fmt_bytes(over)} OVER what this machine can allocate. ForgeLoop does not "
+                    f"trade a VRAM problem for a larger RAM one"),
+            notes=tuple(decision.notes), data=decision,
+        )
+    return Lever(
+        name="no_kv_offload", applies=True, reason=decision.reason,
+        plain=(f"Keeping the conversation cache in ordinary memory so the graphics card can hold "
+               f"{decision.layers_gained} more of the model instead. The card is better spent on "
+               f"the model than on the conversation, but this is a trade and ForgeLoop has not "
+               f"measured what it costs — the alternative is still in the list to be tried."),
+        detail=(f"--no-kv-offload  (frees {fmt_bytes(decision.kv_bytes_freed)} of VRAM, "
+                f"{decision.expert_layers_without} -> {decision.expert_layers_with} device-resident "
+                f"expert layers)"),
+        config=replace(config, extra=merged), notes=tuple(decision.notes), data=decision,
+    )
+
+
+def _lever_speculative(config: InferenceConfig, spec: Any,
+                       available_flags: Optional[Sequence[str]]) -> Lever:
+    """``-md`` + ``--spec-draft-n-max`` — a small model proposing tokens for a big one.
+
+    **This lever never searches for a draft and never decides to speculate.** Both of those belong
+    to :mod:`forgeloop.fleet.speculative`, which needs the local model cache and the hub to answer
+    them, and this module is pure. The caller passes an already-decided
+    :class:`~forgeloop.fleet.speculative.SpecConfig` (the CLI's ``--draft MODEL``, or whatever
+    :func:`~forgeloop.fleet.speculative.should_speculate` agreed to) and this turns it into a
+    configuration. With nothing passed, the lever does not apply — which is the correct default,
+    because on a fresh machine there is no compatible draft and speculating without one is not a
+    thing that can be done.
+
+    The object is duck-typed on ``enabled`` / ``describe()`` / ``apply_to_config(config, caps)``
+    rather than imported, and that is a real constraint rather than a style choice:
+    ``speculative`` imports ``predict`` which imports THIS module, so an import here would be a
+    cycle."""
+    if spec is None:
+        return Lever(name="speculative", applies=False,
+                     reason=("no draft model was offered to the generator, so there is nothing to "
+                             "speculate with. Pass --draft MODEL to force one"))
+    if not bool(getattr(spec, "enabled", False)):
+        return Lever(name="speculative", applies=False,
+                     reason=str(getattr(spec, "reason", "") or "speculative decoding is off"),
+                     notes=tuple(getattr(spec, "notes", ()) or ()), data=spec)
+    out = spec.apply_to_config(config, available_flags)
+    if out.key() == config.key():
+        return Lever(name="speculative", applies=False,
+                     reason=("the speculative configuration is identical to the plain one, so "
+                             "there is nothing to add to the search"),
+                     notes=tuple(getattr(spec, "notes", ()) or ()), data=spec)
+    prior = getattr(spec, "acceptance", None)
+    label = str(getattr(prior, "label", "") or "not measured")
+    return Lever(
+        name="speculative", applies=True,
+        reason=str(getattr(spec, "describe", lambda: "speculative decoding is on")()),
+        plain=("Trying a second, much smaller model that guesses the next few words so the big one "
+               "can check several at once. How often those guesses are right decides whether this "
+               "helps at all, and ForgeLoop has not measured that on this machine — so the "
+               "configuration without it stays in the list too."),
+        detail=(f"-md {getattr(spec, 'draft_path', '') or getattr(spec, 'draft_repo', '')}  "
+                f"--spec-draft-n-max {int(getattr(spec, 'n_max', 0) or 0)}  "
+                f"(acceptance {label}; draft/target cost ratio "
+                f"{float(getattr(spec, 'cost_ratio', 0.0) or 0.0):.3f})"),
+        config=out, notes=tuple(getattr(spec, "notes", ()) or ()), data=spec,
+    )
+
+
+def _lever_prompt_cache(model: ModelProfile, hardware: HardwareProfile, config: InferenceConfig,
+                        workload: Any, *, available_flags: Optional[Sequence[str]]) -> Lever:
+    """``--cache-reuse`` / ``--slot-save-path`` / ``--parallel`` — the agent workload's long prefix.
+
+    Only the AGENT workload gets this, and the asymmetry is the point rather than an oversight. A
+    chat is one conversation in one slot whose prefix is already resident for free; a batch run
+    shares a header, not a tail, and wants its slots spent on continuous batching instead. An agent
+    resends instructions, tool schemas and repository context on every single turn, which on a box
+    whose prefill is slow is the difference between a usable endpoint and an unusable one. How slow
+    is a fact about the machine and this module does not assume one: prefill on the development box
+    measured 231.6 tok/s under the placement ForgeLoop plans, so the saving there is seconds per
+    turn rather than the hours an earlier revision of this docstring claimed.
+
+    :func:`forgeloop.fleet.promptcache.cache_config` owns every number, including the refusal to
+    grant more slots than memory allows and the refusal to enable persistence into a disk budget
+    that cannot hold one entry. Its ``prefix_tokens`` is a NAMED PRIOR until somebody passes a real
+    tokenized count, and no cache hit rate has been measured by this repository — both facts travel
+    on ``notes`` and both must reach the user."""
+    if workload is None:
+        return Lever(name="prompt_cache", applies=False,
+                     reason=("no agent workload was declared, so ForgeLoop leaves the prompt cache "
+                             "alone. Pass --workload agent to turn it on"))
+    if workload is not _promptcache.Workload.AGENT:
+        return Lever(
+            name="prompt_cache", applies=False,
+            reason=(f"the {getattr(workload, 'value', workload)} workload does not want prefix "
+                    f"persistence: "
+                    f"{_promptcache.WORKLOADS[workload].why}"),
+        )
+    try:
+        plan = _promptcache.cache_config(model, config, hardware, workload,
+                                         available_flags=available_flags)
+    except FleetError as exc:
+        return Lever(name="prompt_cache", applies=False,
+                     reason=f"the prompt cache could not be sized for this configuration: {exc}")
+    out = _promptcache.apply_to_config(config, plan)
+    if out.key() == config.key():
+        return Lever(name="prompt_cache", applies=False,
+                     reason="the prompt-cache plan changes nothing about this configuration",
+                     notes=tuple(plan.notes), data=plan)
+    if not bool(getattr(plan.slots, "single_slot_fits", True)):
+        # `solve_slots` descends to one slot and then reports whether even that fits. When it does
+        # not, the plan it returns is a description of an impossible server, and applying it put
+        # ForgeLoop in the position of saying "a second slot is requested so an interleaved request
+        # cannot evict the prefix" in the same paragraph as "--parallel 1" and "even ONE slot does
+        # not fit". The flags themselves are cheap, but a lever that reports APPLIED while its own
+        # arithmetic says the configuration is out of memory is the kind of contradiction that
+        # teaches a reader to stop believing the rest of the output.
+        return Lever(
+            name="prompt_cache", applies=False,
+            reason=(f"the prompt cache was not turned on because this configuration does not fit "
+                    f"as it stands: {plan.slots.reason}"),
+            notes=tuple(plan.notes) + tuple(plan.limits), data=plan,
+        )
+    return Lever(
+        name="prompt_cache", applies=True,
+        reason="; ".join(plan.reasons),
+        plain=(f"Remembering the unchanging start of each request — the instructions and tool "
+               f"descriptions an agent resends every turn — so it does not have to be re-read every "
+               f"time. On this machine re-reading it is the slowest thing that happens. ForgeLoop "
+               f"has not measured how often the saved copy is actually reusable."),
+        detail=(f"--cache-reuse {plan.cache_reuse}  --parallel {plan.parallel}  "
+                + (f"--slot-save-path {plan.slot_save_path}  " if plan.slot_save else "")
+                + f"(aggregate context {plan.aggregate_context}, prefix {plan.prefix_tokens} tokens "
+                  f"{'measured' if plan.prefix_tokens_measured else 'PRIOR'})"),
+        config=out, notes=tuple(plan.notes) + tuple(plan.limits), data=plan,
+    )
+
+
+def levers(model: ModelProfile, hardware: HardwareProfile, pref: UserPreference,
+           base: InferenceConfig, weights_bytes: int, *,
+           workload: Any = None, spec: Any = None,
+           available_flags: Optional[Sequence[str]] = None,
+           header: Any = None) -> List[Lever]:
+    """Every Batch-15 lever evaluated against ``base``, in :data:`LEVER_ORDER`, WITH the refusals.
+
+    Returns one :class:`Lever` per entry in :data:`LEVER_ORDER`, applicable or not, because "why is
+    ForgeLoop not using speculative decoding" is a question the CLI has to be able to answer and it
+    cannot answer it from a filtered list. Each applicable lever's ``config`` is CUMULATIVE — it
+    contains every earlier lever that applied — so the last applicable entry's config is the fully
+    levered configuration.
+
+    Deterministic and pure: no clock, no randomness, no filesystem. The prompt-cache lever computes
+    a slot *path* (a string) but creates nothing, and every other lever is arithmetic over the three
+    profiles it was given.
+
+    Raises :class:`~forgeloop.fleet.types.FleetError` only for an unparseable explicit ``workload``,
+    which is a caller error and must not be silently defaulted."""
+    resolved_workload = _workload_for(pref, workload)
+    out: List[Lever] = []
+    current = base
+    for name in LEVER_ORDER:
+        if name == "expert_offload":
+            lever = _lever_expert_offload(model, hardware, current, weights_bytes,
+                                          available_flags=available_flags, header=header)
+        elif name == "no_mmap":
+            lever = _lever_no_mmap(model, hardware, current, weights_bytes)
+        elif name == "no_kv_offload":
+            lever = _lever_no_kv_offload(model, hardware, current, weights_bytes,
+                                         available_flags=available_flags, header=header)
+        elif name == "speculative":
+            lever = _lever_speculative(current, spec, available_flags)
+        else:
+            lever = _lever_prompt_cache(model, hardware, current, resolved_workload,
+                                        available_flags=available_flags)
+        out.append(lever)
+        if lever.applies and lever.config is not None:
+            current = lever.config
+    return out
+
+
+def lever_configs(model: ModelProfile, hardware: HardwareProfile, pref: UserPreference,
+                  base: InferenceConfig, weights_bytes: int, *,
+                  workload: Any = None, spec: Any = None,
+                  available_flags: Optional[Sequence[str]] = None,
+                  header: Any = None,
+                  applied: Optional[List[Lever]] = None) -> List[InferenceConfig]:
+    """The configurations :func:`levers` produces, in chain order, deduplicated and bounded.
+
+    **The one intermediate that is deliberately withheld.** Expert offload with mmap still on, when
+    the mmap lever went on to fire, is a configuration ForgeLoop has measured at a tenth of the
+    prefill speed of the very next entry in the chain (11.2 vs 231.6 tok/s, same model, same flags,
+    and 1.68 vs 2.08 on decode). Emitting
+    it would spend a candidate slot and a benchmark run on a point whose answer is already known and
+    whose only possible contribution to a search is to win by accident on a noisy run. Every other
+    intermediate IS emitted, because the three levers after mmap are trades whose value ForgeLoop
+    has not measured and whose alternative therefore has to remain in the list.
+
+    ``applied`` is an optional out-parameter: pass a list and it is filled with the
+    :class:`Lever` records, so a caller that wants both the configurations and the reasoning does
+    not have to run the chain twice."""
+    records = levers(model, hardware, pref, base, weights_bytes,
+                     workload=workload, spec=spec, available_flags=available_flags, header=header)
+    if applied is not None:
+        applied.extend(records)
+    by_name = {lever.name: lever for lever in records}
+    mmap_fired = by_name["no_mmap"].applies
+
+    out: List[InferenceConfig] = []
+    seen = {base.key()}
+    for lever in records:
+        if not lever.applies or lever.config is None:
+            continue
+        if lever.name == "expert_offload" and mmap_fired:
+            continue  # see the docstring: the known-bad intermediate
+        key = lever.config.key()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(lever.config)
+        if len(out) >= LEVER_MAX:
+            break
+    return out
+
+
+# =================================================================================================
 # Autotuner neighbourhood
 # =================================================================================================
 #: Offload deltas the autotuner explores around a measured configuration. +-2 catches the case where
@@ -1146,8 +1939,9 @@ __all__ = [
     "MAX_CANDIDATES", "SPINE_MAX", "CONTEXT_LADDER", "CONTEXT_FALLBACK", "USE_CASE_CONTEXT_PRIOR",
     "BATCH_PAIRS", "BATCH_LADDER", "KV_ELEMENT_BYTES", "QUANT_PRIORS",
     "OFFLOAD_DELTAS", "THREAD_DELTAS",
+    "LEVER_MAX", "LEVER_ORDER", "Lever", "lever_configs", "levers",
     "available_quants", "compute_bytes", "expand_around", "generate", "has_gpu", "kv_bytes",
     "max_gpu_layers", "moe_split", "normalize_quant", "quant_profile", "ram_budget_bytes",
     "screen_footprint",
-    "vram_budget_bytes", "weights_bytes_for_quant",
+    "solver_vram_budget_bytes", "vram_budget_bytes", "weights_bytes_for_quant",
 ]

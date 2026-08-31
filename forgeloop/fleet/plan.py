@@ -102,6 +102,9 @@ __all__ = [
     "MAX_ALTERNATIVES",
     "MAX_REJECTED",
     "Plan",
+    "adopt",
+    "chosen_header",
+    "header_for",
     "plan",
 ]
 
@@ -207,6 +210,28 @@ class Plan:
     def estimate(self) -> MemoryEstimate:
         """The chosen candidate's memory estimate (an empty one on a failed plan)."""
         return self.chosen.estimate if self.chosen is not None else MemoryEstimate()
+
+    @property
+    def chosen_model(self) -> ModelProfile:
+        """The model profile **of the format that was chosen** — not the repo-level one.
+
+        ``self.model`` describes the repo through whichever file's header was read, and for a repo
+        that publishes many quantizations that is normally the LARGEST one: on
+        ``unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF`` it carries ``quant="BF16"`` and
+        ``weights_bytes=61.1 GB`` while the chosen configuration is a 18.6 GB Q4_K_M. Every
+        candidate is sized against its own profile inside :func:`_screen` (see :func:`_model_for`),
+        so the plan's printed arithmetic has always been right; what was NOT right was every caller
+        outside this module that reached for ``plan.model`` and handed it to
+        :func:`forgeloop.fleet.memory.estimate`. On the 30B that produced a 53 GB resident set for a
+        configuration whose real one is 16.6 GB — a 3.2x error, in the direction that makes
+        :mod:`forgeloop.fleet.residency` call a launchable placement impossible and
+        :mod:`forgeloop.fleet.promptcache` refuse a slot that fits.
+
+        Falls back to ``self.model`` on a failed plan, where there is no chosen format to describe.
+        """
+        if self.chosen is not None and self.chosen.model is not None:
+            return self.chosen.model
+        return self.model
 
     @property
     def prediction(self) -> PerfPrediction:
@@ -326,9 +351,21 @@ class Plan:
         )
         lines = [headline, ""]
         lines.append(f"  Where it runs     {_placement_words(cfg, self.hardware)}")
+        # "(estimated, not yet measured)" states the PROVENANCE of the number. For an
+        # expert-offload placement it is not enough, because ForgeLoop knows the MAGNITUDE of its
+        # own error there and it is large: measured 2.08 tok/s where this arithmetic predicted
+        # about 15. Printing "about 14 tokens a second" to somebody who will get two, with only a
+        # provenance label between them, sets an expectation the machine cannot meet — and this is
+        # the view a non-expert reads. The `--advanced` view has carried the caveat all along; the
+        # default one now carries a short version of it.
+        speed_note = (
+            "" if cfg.mode != ExecutionMode.MOE_STREAM else
+            " - but for this kind of split ForgeLoop's estimate has measured several times too "
+            "optimistic, so expect noticeably less"
+        )
         lines.append(
             f"  How fast          {_speed_words(pred.decode_tps)} once it starts answering "
-            f"(estimated, not yet measured)"
+            f"(estimated, not yet measured{speed_note})"
         )
         lines.append(
             f"  How much it       {cfg.context:,} tokens of conversation at a time"
@@ -393,6 +430,9 @@ class Plan:
         quants = candidates_mod.available_quants(self.model_files)
         out.append(f"quantizations    {', '.join(quants) if quants else '-'} "
                    f"({len(self.model_files)} whole-model GGUF file(s) listed)")
+        scheme = _quant_scheme_line(self)
+        if scheme:
+            out.append(scheme)
 
         if self.error:
             out += ["", f"ERROR ({self.stage})   {self.error}"]
@@ -420,9 +460,13 @@ class Plan:
             out += ["", "-- rejected (closest first) --------------------------------------------"]
             for cand in self.rejected:
                 short = max(0, -int(cand.feasibility.margin_bytes))
-                gap = f" short by {fmt_bytes(short)}" if short else ""
+                reason = cand.feasibility.reason or "rejected"
+                # `feasibility._shortfall_reason` already ends in "short by N" for every memory
+                # refusal, so appending it here printed "short by 63.1 MB short by 63.1 MB". The
+                # suffix is for the refusals that do NOT state a size (a runtime or format rule).
+                gap = "" if (not short or "short by" in reason) else f" short by {fmt_bytes(short)}"
                 out.append(f"  x {_candidate_line(cand, with_score=False)}")
-                out.append(f"      {cand.feasibility.reason or 'rejected'}{gap}")
+                out.append(f"      {reason}{gap}")
 
         if self.notes:
             out += ["", "-- notes ---------------------------------------------------------------"]
@@ -549,6 +593,7 @@ def _run(
 
     # -- 8. predict + 9. rank -----------------------------------------------------------------
     p.stage = "rank"
+    feasible = _drop_dominated_moe_hybrids(feasible, p)
     scored = rank_mod.rank(feasible, p.pref)
     p.chosen = scored[0]
     p.alternatives = list(scored[1:1 + MAX_ALTERNATIVES])
@@ -696,8 +741,32 @@ def _resolve_repo(p: Plan, *, hub: Optional[Any],
             f"{ref.repo_id} has no GGUF files — ForgeLoop's local fleet can only serve GGUF today"
         )
     files = _restrict(files, ref, p)
-    head = files[0]
+    head = _header_file(files)
     return files, (ref.repo_id, head.filename, rev)
+
+
+def _header_file(files: Sequence[ModelFile]) -> ModelFile:
+    """Which listed file's header to read for the repo-level profile: prefer an UNSHARDED one.
+
+    ``group_files`` collapses a shard set to one entry pointing at shard 1 with the SUM of the shard
+    sizes, which is exactly right for sizing and exactly wrong for reading a header: shard 1's tensor
+    table lists only shard 1's tensors. Taking ``files[0]`` therefore paired a whole-model byte count
+    with a partial parameter count, and on
+    ``unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF`` — whose first listed file is a two-shard BF16 —
+    that produced ``params_total = 24.8B`` for a 30.5B model, an 19% undercount, plus a
+    bits-per-weight of 19.7 for a format that is 16 by definition. Everything derived from the
+    parameter count inherited it: the MoE active/total share the predictor prints, the
+    active-parameter algebra the expert split falls back to, and the size ceiling
+    :mod:`forgeloop.fleet.speculative` screens draft models against.
+
+    So: the first entry that is not part of a shard set, and ``files[0]`` only when every candidate
+    is sharded (in which case the undercount is unavoidable from a header alone and the other rungs
+    of each ladder take over). Order is otherwise preserved, so this changes nothing for the
+    single-file repos that are the common case."""
+    for f in files:
+        if int(getattr(f, "shard_total", 0) or 0) <= 1:
+            return f
+    return files[0]
 
 
 def _restrict(files: List[ModelFile], ref: HubRef, p: Plan) -> List[ModelFile]:
@@ -937,10 +1006,17 @@ def _screen(configs: Sequence[InferenceConfig], p: Plan) -> Tuple[List[Candidate
     is wasted arithmetic, and a predicted tok/s next to "does not fit" reads as a promise."""
     feasible: List[Candidate] = []
     rejected: List[Candidate] = []
+    # One header read per distinct model file, reused across the candidates that share it. When the
+    # file is already downloaded this turns the expert/non-expert split from an estimate over
+    # parameter counts into a sum over the file's own tensor table — the difference between 893 MiB
+    # and 957 MiB of GPU-resident trunk on the 30B, against plans whose stated headroom is smaller
+    # than that gap.
+    headers: Dict[str, Any] = {}
     for cfg in configs:
         model = _model_for(cfg, p)
         try:
-            est = memory_mod.estimate(model, cfg, p.hardware)
+            est = memory_mod.estimate(model, cfg, p.hardware,
+                                      header=header_for(cfg, p, headers))
         except FleetError as exc:
             rejected.append(Candidate(
                 config=cfg, model=model, estimate=MemoryEstimate(),
@@ -962,6 +1038,83 @@ def _screen(configs: Sequence[InferenceConfig], p: Plan) -> Tuple[List[Candidate
             cand.reasons = [verdict.reason] if verdict.reason else ["does not fit"]
             rejected.append(cand)
     return feasible, rejected
+
+
+def _drop_dominated_moe_hybrids(feasible: List[Candidate], p: Plan) -> List[Candidate]:
+    """Remove layer-fraction hybrids for a MoE when an expert-offload candidate is also feasible.
+
+    **The measurement this exists for.** Qwen3-Coder-30B-A3B-Instruct Q4_K_M on an RTX 2060, one
+    binary, one file, back-to-back, read from llama-server's own ``timings`` block (ctx 8192,
+    KV f16, flash-attn on, a 1072-token prompt):
+
+    ============================================  ==============  ===============
+    placement                                     decode (tok/s)  prefill (tok/s)
+    ============================================  ==============  ===============
+    ``--n-cpu-moe 42 --no-mmap`` (expert offload)  2.08            231.6
+    ``-ngl 11/48`` layer-fraction hybrid, mapped   0.489           0.57
+    ============================================  ==============  ===============
+
+    **4.3x on decode and 400x on prefill**, in favour of expert offload — and the layer-fraction
+    hybrid's ``--no-mmap`` form is not in that table because it does not load at all here (it asks
+    the host for one contiguous multi-gigabyte buffer). :mod:`forgeloop.fleet.predict` scored the
+    two within 1% of each other and preferred the slower one, because it models neither llama.cpp's
+    CPU expert path nor memory pressure — it says so itself, and defers the second to
+    :mod:`forgeloop.fleet.residency`. So the ranker was choosing, reproducibly, the configuration
+    that is four times slower to generate and hundreds of times slower to read a prompt.
+
+    **Why this is a dominance rule and not a fitted constant.** The two placements spend the same
+    VRAM; what differs is WHICH bytes they spend it on. Expert offload keeps the entire non-expert
+    trunk — every layer's attention, norms and router — on the device and moves only routed
+    experts to the host. A layer fraction moves whole layers, attention included, and on a MoE the
+    attention is the part that is read on every token for every layer, while any individual expert
+    is read only when it is routed to. At equal device occupancy the expert-offload split therefore
+    puts strictly more per-token-critical weight on the GPU. That is an architectural statement
+    about the two placements, not a coefficient chosen to fit the table above; the measurement
+    tells us the size of the effect, not its direction.
+
+    Deliberately narrow, because a dominance claim that is wrong costs the user their best option:
+
+    * MoE targets only — for a dense model there is no expert/trunk distinction and ``-ngl`` is the
+      only lever there is.
+    * Only when an expert-offload candidate is ACTUALLY FEASIBLE. If none survived the screen the
+      hybrids are the whole search and every one of them is kept.
+    * Only ``HYBRID`` candidates that leave layers on the host are dropped. A full-GPU candidate is
+      untouched (it is strictly better than both), and so is ``CPU_RAM`` on a machine with no card.
+    * Never returns empty.
+
+    The dropped candidates stay out of ``rejected``: they are not infeasible, they are dominated,
+    and listing them under "did not fit" would say something false about them."""
+    if not p.model.is_moe or len(feasible) <= 1:
+        return feasible
+    # `cpu_moe_layers` returns None for "no expert-offload flag" and an int for one — including 0,
+    # which is an explicit `--n-cpu-moe 0` ("solve the placement; nothing needed to move"). Testing
+    # truthiness instead of `is not None` would read that 0 as "no expert offload" and is exactly
+    # the confusion the function's own docstring warns about.
+    def _offloads(cand: Candidate) -> bool:
+        layers = int(cand.config.layers_total) or int(p.model.n_layers)
+        return memory_mod.cpu_moe_layers(cand.config, layers) is not None
+
+    if not any(_offloads(c) for c in feasible):
+        return feasible
+    kept = [
+        c for c in feasible
+        if not (
+            c.config.mode == ExecutionMode.HYBRID
+            and int(c.config.gpu_layers) < (int(c.config.layers_total) or int(p.model.n_layers))
+            and not _offloads(c)
+        )
+    ]
+    if not kept:
+        return feasible
+    if len(kept) < len(feasible):
+        p.notes.append(
+            f"{len(feasible) - len(kept)} configuration(s) that split this mixture-of-experts by "
+            "whole layers were set aside: keeping the experts in system memory and the rest of "
+            "the model on the card uses the same graphics memory for the part that is read on "
+            "every token, and measured 4x faster at generating and far faster at reading a "
+            "prompt on the machine this was developed on"
+        )
+    return kept
 
 
 def _gate_runtime(p: Plan) -> Optional[RuntimeProfile]:
@@ -1106,6 +1259,183 @@ def _quant_of(filename: str, model: Optional[ModelProfile], declared: Optional[s
     return ""
 
 
+def _quant_scheme_line(p: "Plan") -> str:
+    """``--advanced``'s line about which quantization RECIPE the chosen file appears to use.
+
+    The one production call path into :mod:`forgeloop.fleet.quantpref`, and it is deliberately a
+    narrow one: the module's **detection** is surfaced, its **quality multiplier is not applied to
+    anything**. Those are two different claims and only the first is supportable today.
+
+    * Detection is evidence-based and conservative — filename markers, then an ``imatrix.dat``
+      sibling in the repo listing, then the model card, in that precedence, with contradictory
+      evidence at the winning level resolving to ``unknown`` rather than to the flattering reading.
+      Telling a user "this file's name says it is an unsloth dynamic quant" is repeating a fact
+      about the filename, and the line says exactly that much.
+    * The multiplier is a PRIOR (:data:`forgeloop.fleet.quantpref.SCHEME_GAIN`) that this repository
+      has never evaluated a single quantization pair against. Feeding it to the ranker would let an
+      unevaluated prior decide which multi-gigabyte file a user downloads, which is a bigger claim
+      than the evidence carries. So the line names the multiplier that WOULD apply and says it is
+      not applied, which is both the honest report and the thing that makes it obvious the day
+      somebody does measure it.
+
+    Returns ``""`` — the line is omitted entirely — when there is no chosen file, when detection
+    comes back ``unknown`` (the common case, and printing "we could not tell" as its own line is
+    noise), or when anything at all goes wrong. Never raises: this is a decoration on a debug view.
+    """
+    if p.chosen is None:
+        return ""
+    try:
+        from forgeloop.fleet import quantpref as quantpref_mod
+
+        name = Path(str(p.chosen.config.model_path or "")).name
+        if not name:
+            return ""
+        detection = quantpref_mod.detect_scheme_detail(name, list(p.model_files))
+        if detection.scheme is quantpref_mod.QuantScheme.UNKNOWN:
+            return ""
+        quant = _quant_of(p.chosen.config.model_path, p.chosen.model)
+        try:
+            _multiplier, sentence = quantpref_mod.quality_adjustment(quant, detection.scheme)
+        except KeyError:
+            # `quality_adjustment` refuses a quantization name that is not in `quant.py`'s ladder,
+            # deliberately, rather than degrading to 1.0. That refusal is reachable in production
+            # and this is where it lands: publisher mixes such as unsloth's `UD-Q4_K_XL` — exactly
+            # the files whose scheme this module exists to recognise — are not rungs of the ladder,
+            # so their bits per weight is unknown and no adjustment can be computed for them. The
+            # detection is still worth printing; the missing half is named rather than hidden.
+            sentence = (
+                f"no multiplier can be computed: {quant or 'this file'} is a publisher mix rather "
+                f"than a rung of ForgeLoop's quantization ladder, so its bits per weight — which "
+                f"the adjustment scales by — is not known."
+            )
+    except Exception:  # noqa: BLE001 - a decoration must never break the view it decorates
+        return ""
+    why = "; ".join(str(r) for r in detection.reasons if str(r).strip())
+    return (
+        f"quant scheme     {detection.scheme.value} (from the {detection.basis}"
+        + (f": {why}" if why else "")
+        + f") -- {sentence} NOT APPLIED to ranking: candidates are still ordered by bits per "
+          f"weight alone, because no quantization pair has been evaluated by this repository"
+    )
+
+
+def adopt(p: "Plan", config: InferenceConfig) -> List[str]:
+    """Make ``config`` the plan's chosen configuration, **re-sized, re-gated and re-predicted**.
+
+    Returns lines the caller should show; empty when nothing changed.
+
+    **The defect this closes.** ``fleet serve`` replaces the planned configuration with the Batch-15
+    lever chain's output immediately before launching (``made.chosen.config = chain.config``), and
+    ``fleet plan`` did not — so the two commands disagreed about what would run. On the development
+    machine ``fleet plan`` printed ``--n-cpu-moe 42`` with the KV cache on the card while the lever
+    block underneath it said ``no_kv_offload APPLIED``, and ``fleet serve`` then launched
+    ``--n-cpu-moe 40 --no-kv-offload``: a different placement, a different VRAM split, and a
+    different memory table from the one the user had just read and consented to. Assigning the
+    config alone was also not enough on either path, because ``estimate``, ``feasibility`` and
+    ``prediction`` all hang off the same :class:`Candidate` and would have kept describing the
+    configuration that was replaced.
+
+    Re-running the screen for one configuration is the whole implementation, and it is deliberately
+    the SAME screen: :func:`_model_for`, :func:`forgeloop.fleet.memory.estimate`,
+    :func:`forgeloop.fleet.feasibility.check` and :func:`forgeloop.fleet.predict.predict`, in that
+    order, so an adopted configuration cannot be sized by a path the ranked ones were not.
+
+    **An adopted configuration that does not fit is refused, not launched.** The lever modules
+    screen their own output and are stricter than :func:`_screen`, so this is a belt-and-braces
+    check rather than an expected outcome — but "the lever chain proposed something infeasible"
+    must end with the plan's own configuration intact and a line saying so, never with a launch."""
+    if p.chosen is None or config is None:
+        return []
+    if config.key() == p.chosen.config.key():
+        return []
+    model = _model_for(config, p)
+    try:
+        est = memory_mod.estimate(model, config, p.hardware, header=header_for(config, p))
+    except FleetError as exc:
+        return [f"ForgeLoop kept the planned configuration: the adjusted one could not be "
+                f"sized ({exc})"]
+    verdict = feasibility_mod.check(model, config, p.hardware, est, runtime=_gate_runtime(p))
+    if not verdict.feasible:
+        return [f"ForgeLoop kept the planned configuration: the adjusted one does not fit "
+                f"({verdict.reason or 'does not fit'})"]
+    cand = Candidate(
+        config=config, model=model, estimate=est, feasibility=verdict,
+        quality_prior=candidates_mod.quant_profile(model.quant).quality_prior,
+    )
+    cand.prediction = predict_mod.predict(
+        model, config, p.hardware, est, prompt_tokens=PLAN_PROMPT_TOKENS
+    )
+    p.chosen = cand
+    return []
+
+
+def chosen_header(p: "Plan") -> Optional[Any]:
+    """The GGUF header **of the file this plan will actually launch**, when it is already on disk.
+
+    ``None`` for anything else, and every one of the ways it can be ``None`` is ordinary: the plan
+    failed, the model has not been downloaded yet, the file is not GGUF, the header will not parse.
+    Callers treat it as a bonus, never as a requirement — :func:`forgeloop.fleet.placement.
+    expert_bytes_detailed` has three rungs below the tensor table and says which one it used.
+
+    **Why this is not ``p.model``'s header.** :func:`_resolve_files` reads ONE header per reference,
+    from ``files[0]`` — the first entry the hub listed, which on a multi-quant repo is normally the
+    largest file and on ``unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF`` is a *sharded BF16*. Its
+    tensor table describes neither the right format nor (being shard 1 of 2) the whole model. That
+    header is the right input for architecture questions — layer count, head counts, vocabulary,
+    which do not vary between a repo's files — and the wrong input for the one question
+    :mod:`forgeloop.fleet.placement` asks, which is how many BYTES of this exact file are routed
+    experts. Reading the chosen file's own header is what turns that estimate into a measurement:
+    on the 30B it moves the non-expert trunk from 754 MB (estimated) to 997 MB (read), and the trunk
+    is the part that has to fit in VRAM.
+
+    :func:`forgeloop.fleet.placement._header_describes` is a second, independent guard on the same
+    hazard, so a caller that hands the wrong header to the splitter anyway still gets the estimated
+    ladder rather than a nonsense split.
+
+    Never networks: :func:`forgeloop.fleet.cache.find_local_model` is a two-directory lookup, and a
+    local reference is used verbatim."""
+    if p.chosen is None:
+        return None
+    return header_for(p.chosen.config, p)
+
+
+def header_for(config: InferenceConfig, p: "Plan",
+               memo: Optional[Dict[str, Any]] = None) -> Optional[Any]:
+    """The GGUF header of ``config``'s own model file when it is on this disk, else ``None``.
+
+    ``memo`` is an optional ``{model_path: header-or-None}`` cache. :func:`_screen` passes one
+    because it calls this once per candidate and a plan's candidates share a handful of files
+    between them; without it the same header would be re-read up to sixty times.
+
+    See :func:`chosen_header` for why the header must be the CANDIDATE's file rather than the one
+    the repo-level profile came from."""
+    from forgeloop.fleet import cache as cache_mod
+
+    raw = str(getattr(config, "model_path", "") or "").strip()
+    if not raw:
+        return None
+    if memo is not None and raw in memo:
+        return memo[raw]
+
+    header = None
+    path = Path(raw)
+    if not path.is_file():
+        repo_id = str((p.ref.repo_id if p.ref is not None else "") or p.model.repo_id or "")
+        try:
+            found = cache_mod.find_local_model(repo_id, path.name)
+        except Exception:  # noqa: BLE001 - an unreadable cache is a miss, never a failure
+            found = None
+        path = Path(found) if found is not None else None
+    if path is not None:
+        try:
+            header = gguf_mod.read_header(path, file_size=path.stat().st_size)
+        except Exception:  # noqa: BLE001 - a header that will not parse is simply not available
+            header = None
+    if memo is not None:
+        memo[raw] = header
+    return header
+
+
 def _display_name(model: ModelProfile, ref: Optional[HubRef], reference: str) -> str:
     """A model name with the acronyms and the format tag removed. Cosmetic, lossy, on purpose."""
     raw = model.name or ""
@@ -1144,6 +1474,17 @@ def _placement_words(cfg: InferenceConfig, hardware: HardwareProfile) -> str:
         share = pct(min(1.0, max(0.0, int(cfg.gpu_layers) / total)))
         return f"mostly on {card} ({share} of it), the rest on the processor"
     if mode == ExecutionMode.MOE_STREAM:
+        # MOE_STREAM covers two genuinely different arrangements and this sentence used to
+        # describe only the older one. With an expert-placement flag the specialist layers are
+        # RESIDENT in system memory — nothing is read from disk at all — and telling the user
+        # their model is streaming off the drive when it is not is both alarming and false. The
+        # flag is what distinguishes them, so the flag is what this reads.
+        layers_total = int(cfg.layers_total or 0)
+        if memory_mod.cpu_moe_layers(cfg, layers_total) is not None:
+            return (
+                f"on {card} for the parts every word needs, with the model's specialist "
+                "sections kept in system memory"
+            )
         return (
             f"on {card} for the parts used every time, reading the rest from disk as needed — "
             "this is the slow-but-it-runs case"
@@ -1214,6 +1555,15 @@ def _plain_reasons(cand: Candidate, hardware: HardwareProfile) -> List[str]:
             if not hardware.gpus else
             "the model is too big for the graphics card, so it runs on the processor instead"
         )
+    elif mode == ExecutionMode.MOE_STREAM and memory_mod.cpu_moe_layers(
+            cand.config, int(cand.config.layers_total or 0)) is not None:
+        # This is now a chosen arrangement rather than a last resort, and saying "nothing else
+        # fitted" about it is wrong twice over: other things did fit, and this one was picked
+        # because it is faster, not because it was all that was left.
+        out.append(
+            "the parts of the model that every word needs are on the graphics card, and the "
+            "specialist sections that only some words need are in system memory — which is what "
+            "lets a model this size run on a card this size")
     else:
         out.append("nothing else fitted, so ForgeLoop chose the option that runs at all")
 
@@ -1315,10 +1665,21 @@ def _candidate_line(cand: Candidate, *, with_score: bool = True) -> str:
     cfg = cand.config
     mode = cfg.mode if isinstance(cfg.mode, ExecutionMode) else ExecutionMode(str(cfg.mode))
     quant = _quant_of(cfg.model_path, cand.model) or "?"
+    # `threads` and the expert-placement flag are both part of a candidate's identity, and leaving
+    # them out made the advanced view print rows that were byte-identical but described different
+    # servers: the thread ladder proposes `physical` and `physical - 1` (a difference neither the
+    # predictor nor the ranker models, so the two score the same and sort adjacently), and expert
+    # offload lives entirely in `extra`. A list with visually duplicated lines reads as a bug in
+    # the search rather than as two configurations for the benchmark to separate.
+    placement = "".join(
+        f" {k}={v}" if v else f" {k}"
+        for k, v in sorted(cfg.extra.items())
+    )
     head = (
         f"{quant:<8} ctx={cfg.context:<6} ngl={cfg.gpu_layers}/{cfg.layers_total or '?'} "
         f"kv={cfg.cache_type_k}/{cfg.cache_type_v} b={cfg.batch}/{cfg.ubatch} "
-        f"mode={mode.value}"
+        f"th={cfg.threads} mmap={'y' if cfg.mmap else 'n'} "
+        f"mode={mode.value}{placement}"
     )
     if not with_score:
         return head

@@ -136,6 +136,21 @@ HIDDEN_IMPORTS = [
     "forgeloop.fleet.runtimes",
     "forgeloop.fleet.runtimes.base",
     "forgeloop.fleet.session",
+    # Batch 15, the two modules reached only through FUNCTION-LOCAL imports.
+    #
+    # `speculative`: `cli._forced_draft` / `cli._spec_for` import it inside the function to resolve
+    # `--draft MODEL` and to run the speculative-decoding gate. It cannot be imported at module
+    # scope anywhere on this path -- `speculative` imports `predict`, which imports `candidates`, so
+    # a top-level import here would be one edge of a cycle.
+    #
+    # `quantpref`: `plan._quant_scheme_line` imports it inside the function to name the quantization
+    # recipe of the chosen file in the `--advanced` view. That is its ONLY caller in the package, so
+    # nothing else can pull it in if this scan misses the local import.
+    #
+    # `placement`, `residency` and `promptcache` are NOT listed: they are reached through ordinary
+    # module-level imports in `candidates`, which PyInstaller's own scan follows.
+    "forgeloop.fleet.quantpref",
+    "forgeloop.fleet.speculative",
     "forgeloop.fleet.types",
     "forgeloop.fleet.util",
     # -- group 2: forgeloop/providers/registry.py --------------------------------------------

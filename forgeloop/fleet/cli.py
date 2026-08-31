@@ -173,6 +173,7 @@ __all__ = [
     "SETUP_OPENING",
     "TOOL_NOTES",
     "TOOL_SENTENCES",
+    "WORKLOAD_CHOICES",
     "Check",
     "Deps",
     "Endpoint",
@@ -2563,6 +2564,430 @@ def _shortfall_lines(the_plan: Any) -> List[str]:
 # =============================================================================================
 # plan
 # =============================================================================================
+# =============================================================================================
+# Batch 15 — the five levers, on the command line
+#
+# The five decisions (expert offload, --no-mmap, --no-kv-offload, speculative decoding, the prompt
+# cache) are owned by forgeloop.fleet.{placement,residency,speculative,promptcache} and chained by
+# forgeloop.fleet.candidates.levers. NOTHING here re-decides any of them. This section does three
+# jobs and no others:
+#
+#   1. turn `--workload` / `--draft` / `--no-draft` into the two inputs that chain takes;
+#   2. render the result twice — jargon-free by default, flags-and-numbers under `--advanced`;
+#   3. hand BOTH `plan` and `serve` the levered configuration, so the flags reach the command
+#      line and the configuration a user reads is the configuration that launches.
+#
+# The rendering split is a contract, not a preference. PLAIN_BANNED_TERMS already forbids "mmap",
+# "vram", "kv" and "ngl" in the default view, and every lever carries its own `plain` sentence
+# written for a reader who does not know any of them: "keeping the expert layers in system memory so
+# the graphics card can hold the rest", never "--n-cpu-moe 30". The default view prints only the
+# levers that APPLY, so on a machine where none of them does — a dense model on a card big enough
+# for it — this section adds not one character to the output.
+# =============================================================================================
+
+#: What ``--workload`` accepts. Spelled out rather than read from
+#: :class:`forgeloop.fleet.promptcache.Workload` because :func:`build_parser` must stay import-free —
+#: ``forgeloop fleet cache --path`` builds the whole subparser tree and has no business loading the
+#: memory estimator to do it. The duplication is guarded instead of avoided:
+#: ``tests/test_fleet_batch15_wiring.py`` asserts this tuple equals the enum's values, so a workload
+#: added there and not here fails a test rather than being silently unreachable.
+WORKLOAD_CHOICES: Tuple[str, ...] = ("chat", "agent", "batch")
+
+
+def _levers_args(parser: argparse.ArgumentParser) -> None:
+    """``--workload`` / ``--draft`` / ``--no-draft`` — the two Batch-15 inputs a user can supply.
+
+    Everything else about the five levers is decided from the machine and the model. These two are
+    here because neither is derivable: what the endpoint is going to be ASKED to do is a fact about
+    the user's intent, and which second model may be used as a draft is a fact about what the user
+    is willing to load. Guessing either would be inventing an intention."""
+    parser.add_argument(
+        "--workload", default=None, choices=list(WORKLOAD_CHOICES), metavar="KIND",
+        help="what this endpoint is for: chat (one conversation), agent (a long fixed prompt "
+             "resent every turn — tools, instructions, project context), or batch (many "
+             "independent prompts). Changes how the start of each request is remembered")
+    draft = parser.add_mutually_exclusive_group()
+    draft.add_argument(
+        "--draft", default=None, metavar="MODEL",
+        help="use this second, much smaller model to guess the next few words for the big one. "
+             "A hub repo you have already downloaded, or a path to a file")
+    draft.add_argument(
+        "--no-draft", action="store_true",
+        help="never use a second model to guess ahead, even if a suitable one is present")
+
+
+@dataclass(frozen=True)
+class _Levers:
+    """The rendered-and-launchable result of one Batch-15 lever chain.
+
+    ``records`` is every lever :func:`forgeloop.fleet.candidates.levers` evaluated, applicable or
+    not — the refusals are the point, because "why is ForgeLoop not using a draft model" is a
+    question ``--advanced`` has to be able to answer and it cannot answer it from a filtered list.
+
+    ``config`` is the fully levered configuration (the last applying lever's cumulative config), or
+    ``None`` when nothing applied. BOTH commands adopt it through
+    :func:`forgeloop.fleet.plan.adopt` — ``serve`` launches it and ``plan`` describes it — and they
+    must, because for a while only ``serve`` did: ``plan`` printed the pre-lever configuration with
+    the lever block underneath saying flags that configuration did not carry, and the memory table a
+    user read was not the one that would run.
+
+    ``notes`` are the CLI's OWN notes — a ``--draft`` that could not be resolved, a build whose
+    ``--help`` could not be read — as distinct from the notes the owning modules produced, which
+    travel on the individual records."""
+
+    records: Tuple[Any, ...] = ()
+    config: Optional[InferenceConfig] = None
+    notes: Tuple[str, ...] = ()
+
+    @property
+    def applied(self) -> List[Any]:
+        return [r for r in self.records if getattr(r, "applies", False)]
+
+
+def _runtime_flags(the_plan: Any, deps: Deps) -> Optional[Any]:
+    """The literal flag vocabulary of the build that will actually run, or ``None``.
+
+    ``None`` means "we could not read this build's ``--help``", which every consumer treats as a
+    different answer from "the build has no flags": :mod:`forgeloop.fleet.placement` assumes the
+    expert-offload flags exist and says so in a note, :mod:`forgeloop.fleet.speculative` refuses to
+    gamble and emits no tuning knobs, and
+    :func:`forgeloop.fleet.runtimes.llamacpp.build_argv` gates every flag against the real help text
+    at launch regardless. So the worst case of a miss here is a reported drop, never a failed launch.
+
+    Every failure is a miss: an adapter that is a test double with no ``capabilities``, a binary that
+    is not installed yet, a probe that timed out."""
+    try:
+        adapter = deps.get_adapter(str(getattr(getattr(the_plan, "runtime", None), "name", "")
+                                       or DEFAULT_RUNTIME))
+        caps = adapter.capabilities()
+    except Exception:  # noqa: BLE001 - a build we cannot interrogate is a miss, never a failure
+        return None
+    flags = getattr(caps, "flags", None)
+    if not flags:
+        return None
+    return caps
+
+
+def _forced_draft(target: Any, name: str) -> Tuple[Optional[Any], str]:
+    """Build a :class:`~forgeloop.fleet.speculative.DraftCandidate` for the model ``--draft`` named.
+
+    ``name`` is either a path to a GGUF on this disk or a hub repo id that has already been
+    downloaded. **Nothing here reaches the network**: verifying a draft's tokenizer means reading its
+    header, and a planning command that silently makes HTTP requests is one that hangs offline.
+
+    The tokenizer check is NOT skipped just because the user asked for this draft by name, and that
+    is the one place ``--draft`` is not a force. A mismatched pairing does not fail loudly — it
+    produces wrong tokens, which is the hardest failure in this whole feature to attribute — so an
+    unverifiable draft comes back with ``compatible=False`` and :func:`forgeloop.fleet.speculative.
+    size_draft` refuses it. What ``--draft`` does override is the POLICY gates (already fast enough,
+    the acceptance prior is low, the arithmetic does not clear the bar); those are ForgeLoop's
+    opinions and the user is entitled to a different one."""
+    from forgeloop.fleet import speculative as spec_mod
+
+    raw = str(name or "").strip()
+    if not raw:
+        return None, "no draft model was named"
+    path = raw if Path(raw).is_file() else (spec_mod.default_local_lookup(raw) or "")
+    if not path:
+        return None, (
+            f"ForgeLoop could not find {raw} on this machine. A draft model has to be present "
+            f"before it can be verified — its tokenizer is read from the file itself — so download "
+            f"it first, or pass the path to a file you already have"
+        )
+    facts = spec_mod.ModelFacts.from_gguf_path(path, repo_id=raw)
+    if facts is None:
+        return None, f"ForgeLoop could not read {path} as a model file, so it cannot be used"
+    ok, reason = spec_mod.compatible(target, facts.profile, draft_tokenizer=facts.tokenizer)
+    profile = facts.profile
+    try:
+        size = Path(path).stat().st_size
+    except OSError:  # pragma: no cover - the file was readable one line ago
+        size = 0
+    candidate = spec_mod.DraftCandidate(
+        repo_id=raw,
+        filename=Path(path).name,
+        local_path=path,
+        params_total=int(getattr(profile, "params_total", 0) or 0),
+        params_active=int(getattr(profile, "params_active", 0) or 0),
+        weights_bytes=int(size),
+        publisher=spec_mod.publisher_of(raw),
+        family=spec_mod.family_key(raw),
+        lineage=spec_mod.lineage_key(raw),
+        role=spec_mod.role_of(raw),
+        variant=spec_mod.variant_of(raw),
+        tokenizer=facts.tokenizer,
+        compatible=bool(ok),
+        reason=str(reason),
+        source="requested",
+        profile=profile,
+    )
+    return candidate, str(reason)
+
+
+def _spec_for(args: argparse.Namespace, the_plan: Any, caps: Any,
+              placement: Any) -> Tuple[Any, List[str]]:
+    """The :class:`~forgeloop.fleet.speculative.SpecConfig` the lever chain should be given.
+
+    Three paths, and the difference between them is who decided:
+
+    * ``--no-draft`` — a disabled config whose ``reason`` names the flag. Returned rather than
+      ``None`` so the ``--advanced`` view can say "off because you asked", which is a different
+      sentence from "off because nothing suitable was found".
+    * ``--draft MODEL`` — that model, verified (:func:`_forced_draft`) and sized
+      (:func:`forgeloop.fleet.speculative.size_draft`). ForgeLoop's own policy verdict is still
+      computed and still reported, but it does not veto: the user named the draft.
+    * neither — a LOCAL-ONLY search (:func:`forgeloop.fleet.speculative.find_draft`), then
+      :func:`forgeloop.fleet.speculative.should_speculate`, which says no by default and names which
+      of its six documented losing cases applied. No hub search: planning must not network.
+
+    The acceptance rate behind every one of these is a PRIOR — see
+    :class:`forgeloop.fleet.speculative.AcceptancePrior`. Nothing on this path has been measured on
+    this machine, the modules say so in their own notes, and those notes are rendered verbatim."""
+    from forgeloop.fleet import speculative as spec_mod
+
+    notes: List[str] = []
+    if bool(getattr(args, "no_draft", False)):
+        return spec_mod.SpecConfig(enabled=False, reason=(
+            "you passed --no-draft, so ForgeLoop is not using a second model to guess ahead")), notes
+
+    target = the_plan.model
+    config = the_plan.config
+    hardware = the_plan.hardware
+    context = int(getattr(config, "context", 0) or 4096)
+    requested = str(getattr(args, "draft", "") or "").strip()
+
+    if requested:
+        draft, reason = _forced_draft(target, requested)
+        if draft is None:
+            return spec_mod.SpecConfig(enabled=False, reason=reason), notes
+    else:
+        try:
+            from forgeloop.fleet.catalog import load as load_catalog
+
+            catalog: Any = load_catalog()
+        except Exception:  # noqa: BLE001 - an unreadable catalog costs candidates, not the plan
+            catalog = None
+        try:
+            found = spec_mod.find_draft(target, catalog=catalog, local_only=True)
+        except Exception:  # noqa: BLE001
+            found = []
+        if not found:
+            # Two different things reach here and the difference is what the user can DO about it.
+            # `find_draft` proposes siblings from the catalog and then keeps the ones already
+            # downloaded, so an empty result means either "nothing suitable is downloaded" or
+            # "ForgeLoop's catalog lists no model small enough to draft for this one" — and for
+            # every Qwen3 model at or below 4B it is the second, because the shipped catalog's
+            # smallest Qwen3 entry IS the 4B. Saying "no draft is on this machine" in that case is
+            # wrong in the way that wastes a user's afternoon: they go and download one, ForgeLoop
+            # still does not see it, and nothing explains why.
+            try:
+                surveyed = spec_mod.survey_drafts(target, catalog=catalog, local_only=True)
+            except Exception:  # noqa: BLE001
+                surveyed = []
+            if not surveyed:
+                reason = (
+                    "ForgeLoop knows of no model small enough to draft for this one. A draft has "
+                    "to be a smaller model of the same lineage, and candidates come from "
+                    "ForgeLoop's catalog — which lists none below this size for this family, so "
+                    "there is nothing to look for on disk. Name one yourself with --draft MODEL")
+            else:
+                # The candidates are mostly the same handful of models republished by several
+                # people, and they are refused for the same reason each time. Naming all 23 and
+                # repeating the sentence is how a helpful explanation becomes an unreadable one:
+                # name a few, give the reason once, keep it to a line a person will actually read.
+                unique = list(dict.fromkeys(
+                    str(getattr(c, "repo_id", "?")) for c in surveyed))
+                shown = ", ".join(unique[:3])
+                more = f" and {len(unique) - 3} more" if len(unique) > 3 else ""
+                first = next((str(getattr(c, "reason", "")) for c in surveyed
+                              if getattr(c, "reason", "")), "none was usable as a draft")
+                # The owning module's reason ends in a paragraph of caveat; the first sentence is
+                # the finding and the rest is background that belongs in `--advanced` prose, not
+                # in a one-line refusal.
+                headline = first.split(". ")[0].rstrip(".")
+                reason = (
+                    f"ForgeLoop considered {len(unique)} candidate draft model(s) "
+                    f"({shown}{more}) and could not use any of them — {headline}. "
+                    "Name one yourself with --draft MODEL")
+            return spec_mod.SpecConfig(enabled=False, reason=reason), notes
+        draft = found[0]
+
+    spec = spec_mod.size_draft(target, draft, hardware, placement, context=context)
+    try:
+        ok, reason = spec_mod.should_speculate(
+            target, draft, hardware, placement, spec=spec, context=context,
+            parallel=int(str(getattr(config, "extra", {}).get("parallel", "") or 1) or 1),
+            caps=caps if caps is not None else None,
+        )
+    except Exception:  # noqa: BLE001 - a gate that cannot run is not a licence to speculate
+        ok, reason = False, "ForgeLoop could not evaluate this draft pairing"
+
+    if requested:
+        if not spec.enabled:
+            return spec, notes
+        if not ok:
+            notes.append(
+                "you named a draft model explicitly, so ForgeLoop is using it even though its own "
+                f"reading was against it: {reason}"
+            )
+        return spec, notes
+    if not ok:
+        return spec_mod.SpecConfig(enabled=False, reason=reason,
+                                   draft_repo=getattr(draft, "repo_id", ""),
+                                   draft_path=getattr(draft, "local_path", "")), notes
+    return spec, notes
+
+
+def _levers_for(the_plan: Any, args: argparse.Namespace, deps: Deps) -> _Levers:
+    """Run the Batch-15 lever chain for a successful plan. Never raises, never networks.
+
+    Two passes over :func:`forgeloop.fleet.candidates.levers`, and the reason is a real dependency
+    rather than an oversight: sizing a draft model requires knowing what the TARGET already occupies
+    on the device, and that is the expert placement the first lever solves. Solving a second
+    placement here to feed the draft would risk two answers to one question. So pass one runs with
+    no draft and is read only for :attr:`forgeloop.fleet.candidates.Lever.data`; pass two runs with
+    the draft that placement produced. Both passes are pure arithmetic over three profiles — no
+    clock, no filesystem, no randomness — so running the chain twice costs nothing observable.
+
+    A failed plan, a plan with no configuration, or any exception at all yields an empty result: the
+    levers are an enhancement to a plan, and a plan the user can read is worth more than a traceback
+    about a lever they never asked for."""
+    if not getattr(the_plan, "ok", False) or the_plan.config is None:
+        return _Levers()
+    try:
+        from forgeloop.fleet import candidates as candidates_mod
+        from forgeloop.fleet import plan as plan_mod
+    except Exception:  # noqa: BLE001 - pragma: no cover
+        return _Levers()
+
+    caps = _runtime_flags(the_plan, deps)
+    flags = getattr(caps, "flags", None)
+    available = sorted(str(f) for f in flags) if flags else None
+    notes: List[str] = []
+    if available is None:
+        notes.append(
+            "ForgeLoop could not read this server build's own list of accepted settings, so the "
+            "decisions below assume the usual ones are available. Anything the build turns out not "
+            "to accept is dropped at launch with a message, never passed blindly")
+
+    weights = int(getattr(the_plan.estimate, "weights_bytes", 0) or 0)
+    base = the_plan.config
+    workload = getattr(args, "workload", None)
+    # `chosen_model`, never `model`: the repo-level profile carries the format of whichever file's
+    # header was read (the sharded BF16 on the 30B repo), and every lever that re-estimates memory
+    # would then size a 61 GB model for an 18.6 GB configuration. `chosen_header` is the same fix
+    # one rung better — the tensor table of the exact file about to be launched, when it is already
+    # on disk, which turns the expert/non-expert split from an estimate into a measurement.
+    model = getattr(the_plan, "chosen_model", None) or the_plan.model
+    try:
+        header = plan_mod.chosen_header(the_plan)
+    except Exception:  # noqa: BLE001 - a header is an optimisation; its absence is a lower rung
+        header = None
+
+    def _chain(spec: Any) -> List[Any]:
+        return candidates_mod.levers(
+            model, the_plan.hardware, the_plan.pref, base, weights,
+            workload=workload, spec=spec, available_flags=available, header=header,
+        )
+
+    try:
+        first = _chain(None)
+    except FleetError as exc:
+        return _Levers(notes=(str(exc),))
+    except Exception:  # noqa: BLE001
+        return _Levers()
+
+    placement = next((r.data for r in first if r.name == "expert_offload"), None)
+    if placement is not None and not getattr(placement, "applicable", False):
+        # A dense model, or a MoE whose experts all fit: there is no MoE placement to size a draft
+        # against. `None` is what speculative.size_draft documents as "the target's device usage is
+        # unknown", which keeps the draft off the GPU — the conservative direction.
+        placement = None
+
+    try:
+        spec, spec_notes = _spec_for(args, the_plan, caps, placement)
+        notes.extend(spec_notes)
+    except FleetError as exc:
+        spec = None
+        notes.append(str(exc))
+    except Exception:  # noqa: BLE001
+        spec = None
+
+    try:
+        records = _chain(spec)
+    except FleetError as exc:
+        return _Levers(records=tuple(first), notes=tuple(notes) + (str(exc),))
+    except Exception:  # noqa: BLE001
+        records = first
+
+    levered = None
+    for record in records:
+        if record.applies and record.config is not None:
+            levered = record.config
+    return _Levers(records=tuple(records), config=levered, notes=tuple(notes))
+
+
+def _levers_block(result: _Levers, *, advanced: bool) -> str:
+    """The lever chain rendered for a human. Empty string when there is nothing to say.
+
+    **Default view.** Only the levers that APPLY, each as its own ``plain`` sentence — no flag
+    names, no ``VRAM``, no ``KV``, nothing on :data:`PLAIN_BANNED_TERMS`. When none applies the
+    result is the empty string and the command prints exactly what it printed before this feature
+    existed, which is the regression the test suite pins.
+
+    **``--advanced``.** Every lever, applicable or not, with the literal flags, the arithmetic, the
+    owning module's reason and every note it produced. The refusals are the valuable half: a user
+    asking why their 30B model is not using a draft model needs the reason, and the reason is what
+    tells them whether they can change it."""
+    if not result.records and not result.notes:
+        return ""
+    lines: List[str] = []
+    if advanced:
+        lines.append("Machine-specific settings (Batch 15 levers), in the order they are applied:")
+        for record in result.records:
+            verdict = "APPLIED" if record.applies else "not applied"
+            lines.append(f"  {record.name:<16} {verdict}")
+            if record.detail:
+                lines.append(f"      flags   {record.detail}")
+            lines.append(f"      why     {record.reason}")
+            for note in record.notes:
+                if str(note).strip():
+                    lines.append(f"      note    {note}")
+        for note in result.notes:
+            lines.append(f"  note  {note}")
+        return "\n".join(lines)
+
+    applied = result.applied
+    if not applied:
+        return ""
+    lines.append("  Fitting it to this machine:")
+    for record in applied:
+        text = str(record.plain or "").strip()
+        if not text:
+            continue
+        lines.append(textwrap.fill(text, width=78, initial_indent="    - ",
+                                   subsequent_indent="      "))
+    if len(lines) == 1:
+        return ""
+    return "\n".join(lines)
+
+
+def _levers_payload(result: _Levers) -> List[Dict[str, Any]]:
+    """The lever chain as plain JSON data. Every field, applicable or not, refusals included."""
+    return [
+        {
+            "name": record.name,
+            "applies": bool(record.applies),
+            "reason": record.reason,
+            "plain": record.plain,
+            "detail": record.detail,
+            "notes": list(record.notes),
+            "config": record.config.to_dict() if record.config is not None else None,
+        }
+        for record in result.records
+    ]
+
+
 def _cmd_plan(args: argparse.Namespace, out: Out, deps: Deps) -> int:
     """``forgeloop fleet plan <ref>`` — the decision, before anything is downloaded or started.
 
@@ -2574,19 +2999,56 @@ def _cmd_plan(args: argparse.Namespace, out: Out, deps: Deps) -> int:
     This command never downloads and never launches, which is exactly why it exists: it is the
     thing you read before agreeing to either.
 
-    ``--version`` names one of the rows ``fleet model`` printed (``v2``, or the exact format tag)."""
+    ``--version`` names one of the rows ``fleet model`` printed (``v2``, or the exact format tag).
+
+    Batch 15 adds a ``levers`` key to the JSON (one entry per decision, refusals included) and,
+    when any of them applies, a short jargon-free paragraph to the human view saying what ForgeLoop
+    is doing about this machine's limits. ``--advanced`` prints all five with their flags and their
+    reasons. On a machine where none applies the output is unchanged, to the character.
+
+    **The configuration printed here is the one ``serve`` will launch.** The lever chain runs first
+    and :func:`forgeloop.fleet.plan.adopt` installs its result — re-sized, re-gated and
+    re-predicted — before anything is rendered, so ``config``, the memory table and the prediction
+    all describe the same server. They did not always: ``serve`` adopted the chain and ``plan`` did
+    not, and the two commands disagreed about which flags would be passed."""
     the_plan, refusal = _apply_version(args, out, deps, "plan")
     if refusal is not None:
         return refusal
+    levers = _levers_for(the_plan, args, deps)
+    # Adopt before rendering, for the reason `plan.adopt` documents at length: `fleet serve` runs
+    # the same chain and launches its configuration, so a `fleet plan` that printed the pre-lever
+    # one was describing something that would never run. Everything below — the memory table, the
+    # prediction, the JSON `config` — now comes from the configuration `serve` will launch.
+    adopt_notes: List[str] = []
+    if levers.config is not None:
+        from forgeloop.fleet import plan as plan_mod
+
+        adopt_notes = plan_mod.adopt(the_plan, levers.config)
     if out.json_mode:
-        out.json_obj({"command": "plan", **the_plan.to_dict()})
+        payload = {"command": "plan", **the_plan.to_dict(),
+                   "levers": _levers_payload(levers)}
+        if adopt_notes:
+            payload["notes"] = list(payload.get("notes") or []) + adopt_notes
+        out.json_obj(payload)
         return EXIT_OK if the_plan.ok else EXIT_FAILED
 
     if out.advanced:
         out.block(the_plan.advanced())
+        block = _levers_block(levers, advanced=True)
+        if block:
+            out.line()
+            out.block(block)
+        for note in adopt_notes:
+            out.line(f"  {note}")
         return EXIT_OK if the_plan.ok else EXIT_FAILED
 
     out.block(_condense_runtime_note(the_plan.summary(), the_plan))
+    block = _levers_block(levers, advanced=False)
+    if block:
+        out.line()
+        out.block(block)
+    for note in adopt_notes:
+        out.line(f"  {note}")
     if the_plan.ok:
         out.line()
         out.line(f"  Start it with:  forgeloop fleet serve {the_plan.reference}")
@@ -2929,6 +3391,11 @@ def _cmd_serve(args: argparse.Namespace, out: Out, deps: Deps) -> int:
     if refusal is not None:
         return refusal
 
+    #: The Batch-15 lever chain for whichever plan `_prepare` last produced. A cell rather than a
+    #: return value because `_prepare` runs twice (a runtime install re-plans) and only the second
+    #: run's chain describes the configuration that will actually launch.
+    chain_box: List[_Levers] = [_Levers()]
+
     def _prepare() -> Tuple[Optional[Any], Optional[int]]:
         """Plan, honour ``--version``, apply ``--port``, and show it. Used twice: once normally, and
         again after an install, because a plan made against a runtime that did not exist has to be
@@ -2943,8 +3410,36 @@ def _cmd_serve(args: argparse.Namespace, out: Out, deps: Deps) -> int:
         # the port the planner picked, on loopback, behind it.
         if args.port and not auth.gateway and made.chosen is not None:
             made.chosen.config = replace(made.chosen.config, port=int(args.port))
+        # The lever chain is computed AFTER --version and --port have settled, because both change
+        # the configuration it is solved against, and BEFORE the plan is printed, because what is
+        # printed has to be what launches. Adopting it first and rendering second is the whole fix
+        # for a real divergence: the chain's configuration went onto `made.chosen` *after*
+        # `advanced()` had already printed the pre-lever one, so the memory table, the prediction
+        # and the flag list a user read and consented to described a configuration the launcher
+        # then replaced. `adopt` also re-sizes and re-gates, so those three agree with the flags.
+        chain = _levers_for(made, args, deps)
+        chain_box[0] = chain
+        adopt_notes: List[str] = []
+        if chain.config is not None and made.chosen is not None:
+            # This is what puts --cpu-moe / --no-mmap / --no-kv-offload / -md / --cache-reuse on the
+            # actual command line: `build_argv` reads them off the config's `extra` (and its `mmap`
+            # and `draft_model` fields), gates each against this build's own --help, and drops with
+            # a reason anything the build does not accept.
+            # Imported here, in this scope, like every other `plan_mod` use in this module: the two
+            # sibling call sites each carry their own local import and this one was written without
+            # it, so `fleet serve` raised NameError at the moment it went to launch — after the plan
+            # had been computed and printed, which is the most expensive place to fail.
+            from forgeloop.fleet import plan as plan_mod
+
+            adopt_notes = plan_mod.adopt(made, chain.config)
         out.block(made.advanced() if out.advanced
                   else _condense_runtime_note(made.summary(), made))
+        block = _levers_block(chain, advanced=out.advanced)
+        if block:
+            out.line()
+            out.block(block)
+        for note in adopt_notes:
+            out.line(f"  {note}")
         out.line()
         return made, None
 
@@ -3040,6 +3535,7 @@ def _cmd_serve(args: argparse.Namespace, out: Out, deps: Deps) -> int:
                 "measured": dc_to_dict(measured) if measured is not None else None,
                 "recovery": list(getattr(session, "recovery_log", [])),
                 "notes": list(getattr(session, "notes", [])),
+                "levers": _levers_payload(chain_box[0]),
                 "connect": {
                     "endpoint": redacted.to_dict(),
                     "recipes": [r.to_dict()
@@ -5228,6 +5724,7 @@ def build_parser() -> argparse.ArgumentParser:
     _version_arg(plan)
     plan.add_argument("--context", type=int, default=None,
                       help="how many tokens it should keep in view")
+    _levers_args(plan)
     plan.set_defaults(func=_cmd_plan)
 
     serve = sub.add_parser("serve", parents=[common],
@@ -5237,6 +5734,7 @@ def build_parser() -> argparse.ArgumentParser:
     _version_arg(serve)
     serve.add_argument("--context", type=int, default=None,
                        help="how many tokens it should keep in view")
+    _levers_args(serve)
     serve.add_argument("--make-it-run", action="store_true",
                        help="feasibility over everything — accept a slow option rather than none")
     serve.add_argument("--no-bench", action="store_true",
