@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "forgeloop-main",
+  "description": "Everything the ForgeLoop window is allowed to do, listed one line at a time. Two core permissions, both for receiving events Rust pushes; nothing else is granted. The commands the screens actually call are APPLICATION commands (src/commands.rs), which Tauri v2 does not gate behind the ACL -- so this file is not the list of what the UI can invoke, it is the list of platform capabilities the webview is handed, and that list is meant to stay short enough to read. core:default is deliberately not used: it bundles nine permission sets covering the filesystem-adjacent asset protocol, menus, trays, windowing and webview control, none of which this page touches, and adopting it because a scaffold generated it is how a desktop application ends up shipping reach it never asked for.",
+  "local": true,
+  "windows": ["main"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

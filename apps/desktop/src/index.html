@@ -1,0 +1,144 @@
+<!doctype html>
+<!--
+  index.html — the window's frame.
+
+  Everything in this document is chrome that is true on every screen: the title strip, the sidebar,
+  the screen header, the outlet, the status bar. It is static markup on purpose. A sidebar built by
+  JavaScript is a sidebar that is absent for the first frame and absent forever if a screen module
+  throws while loading; a sidebar in the document is visible before a single line of script runs and
+  cannot be blanked by a bug in a screen. router.js only sets `aria-current` on the links — it does
+  not build them.
+
+  There is no bundler and no build step. The <script> is a real ES module and the browser resolves
+  the import graph itself, which means what ships is what you read, and the devtools Sources panel
+  shows the same files that are in the repository. That is a deliberate trade: it costs a few
+  round-trips off a local disk and buys the removal of an entire class of toolchain failure.
+
+  The stylesheets load in dependency order and must stay in it: tokens.css defines the custom
+  properties (it is GENERATED from forgeloop/tui/theme.py — see apps/desktop/tools/gen_theme.py),
+  layout.css derives the surfaces and scales from them, components.css styles the shared vocabulary.
+-->
+<html lang="en" data-theme="tokyonight">
+  <head>
+    <meta charset="utf-8" />
+    <!--
+      **`src-tauri/tauri.conf.json`'s `app.security.csp` is the authority for the packaged app.**
+      This meta copy exists for the other case: the frontend opened directly in a browser for design
+      work, where Tauri is not there to inject a header and nothing would otherwise be enforced. It
+      is deliberately no looser than the conf's, so a page that works here works there — if the two
+      ever disagree, the browser is the permissive one and the mistake surfaces in the window
+      instead, which is the wrong way round. The one directive the conf has and this does not is
+      `frame-ancestors`, which a browser ignores in a meta element and warns about; the Tauri header
+      still carries it, and a console warning nobody can act on is how people learn to stop reading
+      the console.
+
+      No remote origin is reachable either way. If a screen ever needs to talk to the local model
+      server, it goes through a Rust command rather than `fetch` — that is what keeps the one
+      process holding the API key the only process holding it.
+
+      `style-src 'self'` has no `'unsafe-inline'`, which means the `style="..."` ATTRIBUTE is
+      blocked — a webview drops it with a console warning and renders the element unstyled. That is
+      a real constraint on the components, not a theoretical one, and it is why `components.el()`
+      takes `style` as an object and applies it through CSSOM (which the directive does not cover).
+      Keeping the exception out is worth the small awkwardness: a model name or an error string
+      that reaches the DOM cannot restyle this window, and there is no "except for" in that
+      sentence.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; object-src 'none'; media-src 'none'; worker-src 'none'; frame-src 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- One palette, dark. See the note at the top of layout.css for why there is no light variant. -->
+    <meta name="color-scheme" content="dark" />
+    <title>ForgeLoop</title>
+    <link rel="stylesheet" href="./styles/tokens.css" />
+    <link rel="stylesheet" href="./styles/layout.css" />
+    <link rel="stylesheet" href="./styles/components.css" />
+  </head>
+  <body>
+    <div class="fl-app">
+      <!--
+        The title strip. Not a fake title bar: the OS still draws the window decorations and owns
+        dragging and the close button. This is an application header inside the client area.
+      -->
+      <header class="fl-titlebar">
+        <span class="fl-wordmark"><span class="fl-wordmark__mark">Forge</span>Loop</span>
+        <span class="fl-titlebar__spacer"></span>
+        <span class="fl-server-state" data-server-state data-state="unknown">
+          <span class="fl-server-state__dot" data-server-dot aria-hidden="true"></span>
+          <span data-server-label>checking…</span>
+        </span>
+      </header>
+
+      <!--
+        The sidebar. Real anchors with real hrefs, in reading order, so Tab order is correct without
+        a single tabindex and middle-click and Back both behave. The Alt+N hints are shown because a
+        keyboard-first app that hides its shortcuts is a mouse-first app.
+
+        This list is duplicated in main.js's ROUTES table. That duplication is checked at start-up
+        by assertNavMatchesRoutes() rather than trusted — a link to a route that does not exist is
+        otherwise a dead click with no error anywhere.
+      -->
+      <nav class="fl-sidebar" data-nav aria-label="Screens">
+        <span class="fl-nav__group-label">Machine</span>
+        <a class="fl-nav__item" data-route="home" href="#/home">
+          Home <span class="fl-nav__key">alt 1</span>
+        </a>
+        <a class="fl-nav__item" data-route="models" href="#/models">
+          Models <span class="fl-nav__key">alt 2</span>
+        </a>
+
+        <span class="fl-nav__group-label">Run</span>
+        <a class="fl-nav__item" data-route="run" href="#/run">
+          Run <span class="fl-nav__key">alt 3</span>
+        </a>
+        <a class="fl-nav__item" data-route="chat" href="#/chat">
+          Chat <span class="fl-nav__key">alt 4</span>
+        </a>
+        <a class="fl-nav__item" data-route="connect" href="#/connect">
+          Connect <span class="fl-nav__key">alt 5</span>
+        </a>
+
+        <span class="fl-nav__group-label">Everything else</span>
+        <a class="fl-nav__item" data-route="advanced" href="#/advanced">
+          Advanced <span class="fl-nav__key">alt 6</span>
+        </a>
+        <a class="fl-nav__item" data-route="styleguide" href="#/styleguide">
+          Styleguide <span class="fl-nav__key">alt 9</span>
+        </a>
+
+        <div class="fl-sidebar__foot">
+          Models, keys and caches live in <code>~/.forgeloop/</code>. Nothing leaves this machine
+          unless you point something at it.
+        </div>
+      </nav>
+
+      <!--
+        The screen. The header is filled by the router from the route table, so it is correct during
+        the gap between navigating and the screen having any data to show. Only .fl-screen__body
+        scrolls — the frame never does.
+      -->
+      <main class="fl-screen">
+        <div class="fl-screen__header">
+          <div>
+            <h1 class="fl-screen__title" data-screen-title>ForgeLoop</h1>
+            <p class="fl-screen__subtitle" data-screen-subtitle></p>
+          </div>
+          <div class="fl-screen__actions" data-screen-actions></div>
+        </div>
+        <div class="fl-screen__body" data-screen-body>
+          <div class="fl-screen__inner" data-outlet></div>
+        </div>
+      </main>
+
+      <footer class="fl-statusbar">
+        <span><kbd>alt</kbd> + a number switches screens</span>
+        <span class="fl-statusbar__spacer"></span>
+        <span data-status-model></span>
+      </footer>
+    </div>
+
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

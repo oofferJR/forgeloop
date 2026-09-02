@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The ForgeLoop mark. THIS FILE IS THE SOURCE; every PNG, the .ico and the .icns beside it are
+  generated from it and must never be edited by hand:
+
+      cd apps/desktop && npm run icons        # -> cargo tauri icon src-tauri/icons/forgeloop.svg
+
+  Why a vector source at all. An icon set is nine or twenty raster files that all have to say the
+  same thing, and the moment one of them is touched with an image editor the set has two authors.
+  Keeping one editable source and regenerating the rest makes "the icon changed" a one-line diff in
+  a text file plus a deterministic rebuild, and makes a new size free.
+
+  Why `cargo tauri icon` and not Pillow, ImageMagick or cairosvg. It is the same CLI you already
+  need in order to build this application at all (`cargo install tauri-cli` at version 2), so
+  regenerating the icons adds exactly zero prerequisites; it rasterises SVG through resvg, produces
+  every name Tauri's bundler looks for including the Windows .ico and the macOS .icns, and it is the
+  tool whose expectations about that set are authoritative. A second imaging dependency would be a
+  second opinion about what "the icon set" means.
+
+  THE MARK. A loop with a break in it, and the result sitting in the break.
+
+  ForgeLoop is a loop that *stops* — it runs a candidate, verifies it by execution, and reports.
+  A closed ring would say the opposite (spin forever), and a closed ring is also what turns into an
+  indistinct blob at 32 pixels, which is the size Windows actually shows in the taskbar and the
+  Explorer list. The break does double duty: it is the idea and it is what keeps the silhouette
+  readable when the stroke is three pixels wide.
+
+  The colours are the product's, taken from forgeloop/tui/theme.py's TOKYONIGHT — the same palette
+  as the terminal UI and, through apps/desktop/tools/gen_theme.py, the same one as the window's own
+  stylesheet. Blue `#7aa2f7` is `accent`, the colour this project uses for the thing you are meant
+  to look at. Green `#9ece6a` is `success`: the dot is a verified result, not decoration. Ground
+  `#1a1b26` is `background` and the hairline `#3b4261` is `border`, so the tile matches the window
+  it launches.
+
+  GEOMETRY, so a future edit can keep it consistent rather than nudging numbers until it looks
+  right. The canvas is 512 units square. The ring is centred at (256, 256) with radius 123 and a
+  stroke of 54 (about a tenth of the canvas — thinner disappears at 32px, thicker closes the break).
+  The arc runs clockwise from 310 degrees round to 210, leaving a 100-degree gap at the top; angles
+  are measured the SVG way, clockwise from three o'clock, because y grows downward. The dot sits at
+  260 degrees — the middle of the gap — at radius 123, so it is on the ring's own circle rather than
+  floating near it, and its 34-unit radius leaves roughly 43 units of clear ground on either side.
+  That gap is what survives the reduction to 32 pixels, where it is worth about two and a half
+  pixels of background; close it and the mark reads as a solid ring again.
+
+  Everything is a presentation attribute rather than CSS. resvg supports a stylesheet, but an icon
+  rasterised by four different tools over its life should not depend on any of them agreeing about
+  cascade, and there is nothing here that a class would shorten.
+-->
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="512" height="512" viewBox="0 0 512 512"
+     role="img" aria-label="ForgeLoop">
+  <title>ForgeLoop</title>
+
+  <!-- The tile. Inset by half the stroke width so the border is not clipped by the canvas edge,
+       and rounded at 112 units (~22%), which is close enough to the Windows 11 app-icon idiom to
+       sit correctly beside other applications without imitating any one of them. -->
+  <rect x="4" y="4" width="504" height="504" rx="112" ry="112"
+        fill="#1a1b26" stroke="#3b4261" stroke-width="8" />
+
+  <!-- The loop: 260 degrees of arc, clockwise from 310 to 210, round caps.
+       Endpoints are (256 + 123*cos a, 256 + 123*sin a) for a = 310 and a = 210. -->
+  <path d="M 335.06 161.78 A 123 123 0 1 1 149.48 194.50"
+        fill="none" stroke="#7aa2f7" stroke-width="54" stroke-linecap="round" />
+
+  <!-- The result, in the break: (256 + 123*cos 260, 256 + 123*sin 260). -->
+  <circle cx="234.64" cy="134.87" r="34" fill="#9ece6a" />
+</svg>

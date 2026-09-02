@@ -1,0 +1,92 @@
+[package]
+name = "forgeloop-desktop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+description = "ForgeLoop — the desktop bridge to the fleet CLI"
+license = "MIT"
+publish = false
+
+[lib]
+name = "forgeloop_desktop"
+path = "src/lib.rs"
+
+# The application binary. `required-features` and not a plain target: without `tauri-app` there is
+# no `tauri` crate to build it against, and Cargo skips a target whose required features are absent
+# instead of failing. That is what lets `cargo test` exercise the bridge — `cli.rs`, `python.rs` —
+# with no webview, no WebView2, and no `tauri-build` step, while `cargo tauri build` (which turns
+# the feature on) gets the whole application.
+[[bin]]
+name = "ForgeLoop"
+path = "src/main.rs"
+required-features = ["tauri-app"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "process",
+    "io-util",
+    "sync",
+    "time",
+] }
+
+# NO TLS BACKEND, ON PURPOSE.
+#
+# `default-features = false` drops both `default-tls` (native-tls/schannel) and any rustls stack,
+# which means this binary is physically incapable of making an HTTPS request. That is a property
+# worth having rather than a corner cut. Everything this bridge talks to is the fleet gateway on
+# 127.0.0.1 over plaintext HTTP — see forgeloop/fleet/gateway/server.py, which explains why there
+# is no TLS on the listening side either ("a process that can read your loopback traffic can read
+# your process memory"). A chat client that holds the user's API key and *could* reach the open
+# internet is a chat client that could exfiltrate it; one that cannot resolve an `https://` scheme
+# at all cannot, no matter what a model or a malformed base URL asks it to do. It also removes the
+# single largest chunk of this crate's build time.
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+# Signals, for the one thing std cannot express: sending SIGINT to a process GROUP. That is the
+# polite shutdown on Unix — `forgeloop fleet serve` turns it into a KeyboardInterrupt, which lets
+# its `finally: session.stop()` run and take llama-server down in an orderly way. Windows has no
+# equivalent (measured; see `session::guard`), which is why the two platforms need different
+# mechanisms rather than one abstraction.
+#
+# UNTESTED. This machine is Windows. The Unix path type-checks under
+# `cargo check --target x86_64-unknown-linux-gnu` and nothing more than that is claimed for it.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["signal"] }
+
+[target.'cfg(windows)'.dependencies]
+# A safe wrapper over Win32 job objects. It exists here so this crate can keep
+# `#![forbid(unsafe_code)]` while still using the only Windows mechanism that reliably kills a
+# process tree when the parent dies unexpectedly. See `session::guard` for the measurements that
+# made a job object non-optional rather than a nicety.
+win32job = "2"
+
+[features]
+# Tauri is OPTIONAL and OFF by default, so `cargo test` exercises this bridge without building the
+# whole webview stack. Nothing in `session`, `chat` or `events` imports Tauri: the backend pushes
+# through the `events::EventSink` trait, and the `tauri_glue` modules behind this feature are the
+# only place `AppHandle` is named. Turn it on for the app build (`--features tauri-app`); the
+# binary target and `tauri-build` belong to whoever owns `main.rs`.
+tauri-app = ["dep:tauri"]
+
+[dependencies.tauri]
+version = "2"
+optional = true
+features = []
+
+# `tauri-build` reads tauri.conf.json, resolves the capability files into the ACL, and on Windows
+# compiles the icon and version info into the executable. `build.rs` calls it ONLY when the
+# `tauri-app` feature is on, so a plain `cargo test` neither needs `tauri.conf.json` to be valid nor
+# pays for the resource compiler. A build script cannot see `cfg(feature = ...)`, so the switch is
+# the `CARGO_FEATURE_TAURI_APP` environment variable Cargo sets for it.
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "net", "process"] }

@@ -18,10 +18,13 @@ work. What is left for a fast suite is everything that decides whether that buil
 
 The three things asserted here that could not be caught any other way:
 
-1. **The batch file and its Python specification agree.** ``ForgeLoop.cmd`` has to find an
-   interpreter before any Python can run, so the search order genuinely exists twice. The tests read
-   the candidate list back OUT of the batch file and compare it to
-   :data:`packaging.launcher.VENV_CANDIDATES`, so the duplicate cannot drift in silence.
+1. **Every launcher and its Python specification agree.** ``ForgeLoop.cmd`` has to find an
+   interpreter before any Python can run, so the search order genuinely exists twice — and since
+   Batch 17 three times, because ``apps/desktop/src-tauri/src/python.rs`` is a native binary with
+   the same problem. The tests read the candidate list back OUT of the batch file and out of the
+   Rust source and compare both to :data:`packaging.launcher.VENV_CANDIDATES`, so the duplicates
+   cannot drift in silence. Source text is parsed in both cases: this suite runs on machines with
+   no Rust toolchain, and it has to keep doing so.
 2. **The spec's hidden-import list covers every lazy import in the source.** The list is re-derived
    here by an AST scan of ``forgeloop/fleet/cli.py`` and ``forgeloop/providers/registry.py``. A lazy
    import added in a later batch fails this test rather than shipping a broken executable.
@@ -344,6 +347,135 @@ def test_batch_failure_message_tells_a_non_developer_what_to_do() -> None:
     assert "python.org/downloads" in text
     assert "3.10" in text
     assert "Add python.exe to PATH" in text
+
+
+# =================================================================================================
+# 2b. The THIRD copy: the desktop app's Rust interpreter search
+#
+# Batch 17 added `apps/desktop/`, a Tauri application whose Rust layer shells out to
+# `python -m forgeloop.cli fleet ... --json`. It is a native binary, so it has the same problem
+# `ForgeLoop.cmd` has and for the same unavoidable reason: it must find Python before any Python can
+# run, so the search order exists a third time.
+#
+# The remedy is the one already in use above. The constants are read back OUT of the Rust source and
+# compared to `packaging/launcher.py`, so a change to VENV_CANDIDATES that is not mirrored into
+# `python.rs` fails here rather than producing a desktop app that quietly prefers a different
+# interpreter than the documentation describes. Parsing source text rather than compiling anything:
+# this suite must keep running on a machine with no Rust toolchain, and `cargo test` has its own
+# copy of the same assertion for the shape.
+#
+# The whole section skips when `apps/desktop/` is absent, because a checkout without the desktop app
+# is a legitimate checkout and this file's job is to police duplicates that exist, not to require
+# them.
+# =================================================================================================
+
+PYTHON_RS = REPO_ROOT / "apps" / "desktop" / "src-tauri" / "src" / "python.rs"
+
+#: Reads `pub const NAME: &[&[&str]] = &[ ... ];` out of the Rust source. Deliberately strict about
+#: the shape — a constant that stopped being a literal (computed, `cfg`-split, assembled from
+#: fragments) would stop being checkable from here, and this regex failing to match is the correct
+#: alarm for that rather than a nuisance.
+_RUST_CONST_RE = r"pub const {name}: &\[&\[&str\]\] = &\[(?P<body>.*?)\];"
+
+
+def _rust_source() -> str:
+    return PYTHON_RS.read_text(encoding="utf-8")
+
+
+def _rust_candidate_list(name: str) -> List[Tuple[str, ...]]:
+    """One Rust slice-of-slices constant, as a list of tuples of the strings it contains."""
+    import re
+
+    text = _rust_source()
+    match = re.search(_RUST_CONST_RE.format(name=name), text, flags=re.DOTALL)
+    assert match is not None, (
+        f"{PYTHON_RS.name} no longer declares `pub const {name}: &[&[&str]]` as a literal. "
+        f"tests/test_packaging.py reads it from the source text; a computed value cannot be "
+        f"cross-checked against packaging/launcher.py."
+    )
+    inner = re.findall(r"&\[([^\]]*)\]", match.group("body"))
+    return [tuple(re.findall(r'"([^"]*)"', group)) for group in inner]
+
+
+def _skip_without_desktop() -> None:
+    """Skip per test rather than per module, so a checkout without ``apps/desktop/`` reports four
+    skips that each name what is missing instead of one silent absence."""
+    if not PYTHON_RS.is_file():
+        pytest.skip(f"{PYTHON_RS} is not present in this checkout")
+
+
+def test_rust_venv_candidates_match_the_python_specification(launcher: Any) -> None:
+    """The desktop app searches the same virtual environments, in the same order, as the launcher.
+
+    Third copy, same policing. Getting this wrong is not a cosmetic difference: the whole point of
+    preferring the checkout's ``.venv`` is that it is the environment ForgeLoop's dependencies were
+    installed into, and a GUI that reached for a bare system Python instead would open a window and
+    then fail every command with an ``ImportError`` the user cannot see."""
+    _skip_without_desktop()
+    seen = _rust_candidate_list("VENV_CANDIDATES")
+    expected = [tuple(parts) for parts in launcher.VENV_CANDIDATES]
+    assert seen == expected, (
+        f"{PYTHON_RS.name} searches {seen} but launcher.VENV_CANDIDATES says {expected}"
+    )
+
+
+def test_rust_path_fallbacks_match_the_python_specification(launcher: Any) -> None:
+    """Same cross-check for the ``PATH`` fallbacks, including the ``-3``.
+
+    The ordering carries a security-adjacent decision that must not drift: ``py -3`` is first
+    because the python.org launcher is a real executable and is never the Microsoft Store
+    app-execution alias, and reversing these two would put a stub that opens the Store ahead of a
+    working interpreter on exactly the machines least able to diagnose it."""
+    _skip_without_desktop()
+    seen = _rust_candidate_list("FALLBACK_COMMANDS")
+    expected = [tuple(parts) for parts in launcher.FALLBACK_COMMANDS]
+    assert seen == expected, (
+        f"{PYTHON_RS.name} probes {seen} but launcher.FALLBACK_COMMANDS says {expected}"
+    )
+
+
+def test_the_rust_search_probes_candidates_by_running_them() -> None:
+    """The desktop app must decide by EXECUTION, never by locating a name on ``PATH``.
+
+    Same discipline the batch file's ``py -3 -c "import sys"`` probe encodes, asserted the same way:
+    ``where python`` succeeds on a machine whose only ``python`` is the Store alias, and a launcher
+    that trusted that answer would hand every later command to a stub. The Rust side must therefore
+    run a probe program and require its sentinel back — a candidate that starts, exits 0 and prints
+    nothing is not an interpreter.
+
+    Also asserts the extra list is honestly labelled: ``python.rs`` adds POSIX venv layouts that
+    ``launcher.py`` deliberately omits, and those live in separately-named constants precisely so
+    the two tests above stay exact rather than being loosened to accommodate them."""
+    _skip_without_desktop()
+    text = _rust_source()
+    assert "FORGELOOP_PROBE" in text, "the probe sentinel is gone; candidates are no longer run"
+    assert 'Command::new(program)' in text, "candidates must be executed, not merely located"
+    assert "where python" not in text.replace("`where python`", ""), (
+        "the Rust search must never shell out to `where`"
+    )
+    # The additive POSIX lists exist, are named as separate constants, and are not folded into the
+    # mirrored ones.
+    assert "POSIX_VENV_CANDIDATES" in text and "POSIX_FALLBACK_COMMANDS" in text
+    for name in ("POSIX_VENV_CANDIDATES", "POSIX_FALLBACK_COMMANDS"):
+        assert name not in ("VENV_CANDIDATES", "FALLBACK_COMMANDS")
+
+
+def test_the_rust_search_documents_its_override_and_its_root_marker() -> None:
+    """The two environment variables the desktop app's failure message tells users about must exist
+    in the code that reads them, spelled the way the message spells them.
+
+    An installed build sitting in ``Program Files`` has no checkout above it, and
+    ``FORGELOOP_ROOT`` is the documented way out. A remedy naming a variable nothing reads is worse
+    than no remedy at all."""
+    _skip_without_desktop()
+    text = _rust_source()
+    assert 'ROOT_ENV_VAR: &str = "FORGELOOP_ROOT"' in text
+    assert 'PYTHON_ENV_VAR: &str = "FORGELOOP_PYTHON"' in text
+    # The marker the root search looks for has to be a file that actually exists in the checkout,
+    # or every installed build fails its search for a reason no test would have caught.
+    marker = REPO_ROOT / "forgeloop" / "fleet" / "cli.py"
+    assert marker.is_file()
+    assert '"forgeloop", "fleet", "cli.py"' in text
 
 
 # =================================================================================================

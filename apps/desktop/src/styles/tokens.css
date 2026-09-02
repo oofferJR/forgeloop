@@ -1,0 +1,55 @@
+/* GENERATED FILE — DO NOT EDIT BY HAND.
+ *
+ * Written by apps/desktop/tools/gen_theme.py from forgeloop/tui/theme.py's `TOKYONIGHT`
+ * theme, which is the single owner of ForgeLoop's palette. The terminal UI and this window are the
+ * same colours because one of them is downstream of the other, not because two files agree today.
+ *
+ * To change a colour: edit forgeloop/tui/theme.py, then run
+ *
+ *     python apps/desktop/tools/gen_theme.py
+ *
+ * tests/test_desktop_theme.py asserts this file still matches the generator, so a hand edit here
+ * fails the Python suite rather than quietly forking the palette.
+ *
+ * 8 of these are published tokyonight "night" values and 2 are role assignments of
+ * those same values under a second name; 1 is a stated prior, chosen by eye. Each line says
+ * which it is. That distinction is not decoration — anyone checking ForgeLoop against upstream
+ * tokyonight needs to know which values they should expect to find there.
+ *
+ * ONE PALETTE, DARK. theme.py carries the "night" variant and no other, so there is nothing to
+ * generate a light variant from. The app declares `color-scheme: dark` and does not react to
+ * `prefers-color-scheme`; see the note in layout.css. A light mode built by inverting these
+ * numbers would be a palette nobody designed, which is worse than not having one.
+ *
+ * Palette + the same values as `r g b` channel triples for alpha compositing. Everything else the
+ * UI needs — surfaces, hovers, borders-on-hover — is DERIVED from these in layout.css with
+ * color-mix(), so there is exactly one place where a colour literal exists, and it is upstream.
+ */
+:root {
+  --fl-theme-name: "tokyonight";
+
+  --fl-background: #1a1b26; /* tokyonight bg */
+  --fl-foreground: #c0caf5; /* tokyonight fg */
+  --fl-dim: #565f89; /* tokyonight comment */
+  --fl-accent: #7aa2f7; /* tokyonight blue */
+  --fl-border: #3b4261; /* tokyonight fg_gutter */
+  --fl-prompt: #7aa2f7; /* tokyonight blue, same value as --fl-accent */
+  --fl-cursor: #c0caf5; /* tokyonight fg, same value as --fl-foreground */
+  --fl-success: #9ece6a; /* tokyonight green */
+  --fl-warning: #e0af68; /* tokyonight yellow */
+  --fl-error: #f7768e; /* tokyonight red */
+  --fl-selection: #283457; /* PRIOR: chosen by eye, not a published tokyonight value */
+
+  /* Same colours, channel-separated, for rgb(... / alpha). */
+  --fl-rgb-background: 26 27 38;
+  --fl-rgb-foreground: 192 202 245;
+  --fl-rgb-dim: 86 95 137;
+  --fl-rgb-accent: 122 162 247;
+  --fl-rgb-border: 59 66 97;
+  --fl-rgb-prompt: 122 162 247;
+  --fl-rgb-cursor: 192 202 245;
+  --fl-rgb-success: 158 206 106;
+  --fl-rgb-warning: 224 175 104;
+  --fl-rgb-error: 247 118 142;
+  --fl-rgb-selection: 40 52 87;
+}

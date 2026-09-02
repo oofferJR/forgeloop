@@ -1,0 +1,544 @@
+/* layout.css — the app shell: derived design tokens, the window frame, and the six-screen chrome.
+ *
+ * ================================================================================================
+ * WHAT THIS FILE OWNS, AND WHAT IT MUST NOT
+ * ================================================================================================
+ *
+ * tokens.css is GENERATED from forgeloop/tui/theme.py and holds eleven colours and nothing else.
+ * This file owns everything derived from them — surfaces, hovers, focus rings — plus the scales
+ * (space, type, radius, motion) that are design decisions rather than palette data.
+ *
+ * **There is not one hex colour in this file, and there must never be.** Every shade is a
+ * color-mix() over a generated token, so the whole window re-themes when theme.py changes and a
+ * reviewer can see at a glance that no colour was smuggled in. The single exception is `#000`,
+ * used only in shadows and the dialog scrim: black is not a palette entry, it is the absence of
+ * light, and mixing a hue into a shadow tints everything the shadow falls on.
+ *
+ * ================================================================================================
+ * ONE PALETTE, DARK — AND WE DO NOT PRETEND OTHERWISE
+ * ================================================================================================
+ *
+ * theme.py carries the tokyonight "night" variant and no other, so ForgeLoop has exactly one
+ * palette and this app has exactly one appearance. `color-scheme: dark` is declared so the platform
+ * paints scrollbars, form controls and the window's own background correctly; `prefers-color-scheme`
+ * is deliberately NOT consulted, because there is nothing to switch to. A light variant built here
+ * by inverting lightness would be a palette nobody designed — and would be a second palette, which
+ * is the exact thing tokens.css is generated to prevent. If ForgeLoop wants a light mode, it starts
+ * as a second Theme in theme.py, the TUI gets it too, and gen_theme.py emits both.
+ *
+ * ================================================================================================
+ * THE LOOK: A DESKTOP APPLICATION
+ * ================================================================================================
+ *
+ * - **The document does not scroll.** html/body are fixed to the window and exactly one region —
+ *   the screen body — scrolls. This is the single largest difference between an app and a web page:
+ *   the chrome stays put, the content moves under it, and nothing ever reflows the sidebar.
+ * - **No scroll-jacking, anywhere.** No `scroll-behavior: smooth`, no wheel handlers, no scroll-
+ *   linked animation, no "reveal on scroll". The wheel moves the pane by the amount the OS says it
+ *   should. `overscroll-behavior: contain` stops a pane that has hit its end from passing the
+ *   scroll to whatever is behind it, which is the one scroll behaviour a desktop app does have.
+ * - **No transition lasts longer than 120 ms, and nothing animates position.** Motion is confined
+ *   to colour and opacity on hover and focus. A control that slides into place is a control you
+ *   cannot click yet, and this app is meant to be driven fast.
+ *
+ *   Two things loop rather than transition, and the distinction is the point: the indeterminate
+ *   progress shimmer (1.4 s) and the busy dot (1.1 s). A transition is a change finishing, and a
+ *   long one makes the app feel slow. A loop is a claim that something is still alive, and it has
+ *   to be slow enough to read as calm — a 120 ms pulse is a strobe. Both stop entirely under
+ *   `prefers-reduced-motion`, and neither ever appears next to a number.
+ * - **Dense.** 13px base, 4px spacing grid, small radii. The TUI fits a machine profile in 24 rows;
+ *   the window should not need three screens for the same facts.
+ * - **Keyboard-first.** Focus is always visible (`:focus-visible`, 2px accent ring), every control
+ *   is a real focusable element, and the sidebar is a list of real links so Tab order matches
+ *   reading order without a single tabindex.
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* --------------------------------------------------------------------------------------------
+   * Surfaces, derived from the generated palette.
+   *
+   * The window is not one flat colour: a sidebar, a content field and a panel need to be
+   * distinguishable without borders everywhere. Each step mixes the background toward `border`
+   * (the palette's own structural grey-blue), so the elevation ladder stays inside the theme's hue
+   * instead of drifting grey. The percentages are the design decision; the colours are not.
+   * ----------------------------------------------------------------------------------------- */
+  --fl-bg: var(--fl-background);
+  --fl-bg-sunken: color-mix(in srgb, var(--fl-background) 82%, #000);
+  --fl-bg-chrome: color-mix(in srgb, var(--fl-background) 88%, var(--fl-border));
+  --fl-bg-panel: color-mix(in srgb, var(--fl-background) 93%, var(--fl-border));
+  --fl-bg-raised: color-mix(in srgb, var(--fl-background) 84%, var(--fl-border));
+  --fl-bg-hover: color-mix(in srgb, var(--fl-background) 80%, var(--fl-border));
+  --fl-bg-active: var(--fl-selection);
+
+  /* Lines. `hairline` is for dividing things that are already distinguishable; `line` is a real
+   * edge. Two weights, not five — a UI with five border strengths reads as noise. */
+  --fl-line: var(--fl-border);
+  --fl-line-hairline: color-mix(in srgb, var(--fl-border) 55%, var(--fl-background));
+  --fl-line-strong: color-mix(in srgb, var(--fl-border) 70%, var(--fl-foreground));
+
+  /* Text. Three weights: primary, secondary, and the dim role from the palette. */
+  --fl-text: var(--fl-foreground);
+  --fl-text-muted: color-mix(in srgb, var(--fl-foreground) 62%, var(--fl-background));
+  --fl-text-dim: var(--fl-dim);
+
+  /* Tints: a state colour at low alpha, for the fill behind a pill or a notice. Built from the
+   * rgb triples that gen_theme.py emits for exactly this purpose — no tenth hex value. */
+  --fl-tint-accent: rgb(var(--fl-rgb-accent) / 0.14);
+  --fl-tint-success: rgb(var(--fl-rgb-success) / 0.13);
+  --fl-tint-warning: rgb(var(--fl-rgb-warning) / 0.13);
+  --fl-tint-error: rgb(var(--fl-rgb-error) / 0.13);
+  --fl-tint-dim: rgb(var(--fl-rgb-dim) / 0.18);
+  --fl-ring: rgb(var(--fl-rgb-accent) / 0.45);
+
+  /* --------------------------------------------------------------------------------------------
+   * Scales
+   * ----------------------------------------------------------------------------------------- */
+  --fl-space-1: 4px;
+  --fl-space-2: 8px;
+  --fl-space-3: 12px;
+  --fl-space-4: 16px;
+  --fl-space-5: 24px;
+  --fl-space-6: 32px;
+
+  --fl-radius-sm: 3px;
+  --fl-radius: 5px;
+  --fl-radius-lg: 8px;
+
+  /* Segoe UI first: this is a Windows app before it is anything else. `system-ui` catches the
+   * platforms we have not tested on rather than falling all the way to a serif. */
+  --fl-font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Inter", sans-serif;
+  --fl-font-mono: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, "SF Mono", monospace;
+
+  --fl-fs-xs: 11px;
+  --fl-fs-sm: 12px;
+  --fl-fs: 13px;
+  --fl-fs-md: 14px;
+  --fl-fs-lg: 17px;
+  --fl-fs-xl: 24px;
+  --fl-lh: 1.45;
+
+  /* 120 ms is the ceiling for everything in this app. Long enough to read as a transition rather
+   * than a jump; short enough that a fast operator never waits for it. */
+  --fl-dur: 120ms;
+  --fl-dur-fast: 80ms;
+  --fl-ease: cubic-bezier(0.2, 0.6, 0.3, 1);
+
+  --fl-sidebar-w: 196px;
+  --fl-titlebar-h: 34px;
+  --fl-statusbar-h: 24px;
+  --fl-content-max: 1080px;
+}
+
+/* Someone who has asked their OS to stop moving things gets a UI that does not move. The
+ * transitions here are 120 ms of colour, so removing them costs nothing and honours the request
+ * completely rather than partially. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+  }
+}
+
+/* ================================================================================================
+ * Base
+ * ============================================================================================= */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  /* The window frame never scrolls. Exactly one region does; see .fl-screen__body. */
+  overflow: hidden;
+}
+
+body {
+  background: var(--fl-bg);
+  color: var(--fl-text);
+  font-family: var(--fl-font);
+  font-size: var(--fl-fs);
+  line-height: var(--fl-lh);
+  -webkit-font-smoothing: antialiased;
+  /* A desktop app does not have selectable chrome. Text inside content panes opts back in below —
+   * the point is that dragging across a sidebar should not paint it blue, but a model id must
+   * still be selectable with the mouse by someone who does not trust a copy button. */
+  user-select: none;
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 2px solid var(--fl-accent);
+  outline-offset: 1px;
+  border-radius: var(--fl-radius-sm);
+}
+
+/* Focus that is not keyboard focus gets no ring: a clicked button showing a focus ring is the
+ * single most common reason people add `outline: none` and break keyboard use entirely. */
+:focus:not(:focus-visible) {
+  outline: none;
+}
+
+::selection {
+  background: var(--fl-selection);
+  color: var(--fl-foreground);
+}
+
+/* Thin, palette-coloured scrollbars. Native metrics, our colours — a custom-drawn scrollbar is a
+ * scrollbar that behaves differently from every other window on the machine. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--fl-line-strong) transparent;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+/* Lists keep their markers — a bulleted list with the bullets removed is a paragraph with odd line
+ * breaks — but lose the browser's 40px indent, which is sized for a document and not for a pane. */
+ul,
+ol {
+  margin: var(--fl-space-2) 0;
+  padding-inline-start: var(--fl-space-4);
+}
+
+li {
+  margin-bottom: 2px;
+}
+
+code {
+  font-family: var(--fl-font-mono);
+  font-size: 0.92em;
+}
+
+.fl-mono {
+  font-family: var(--fl-font-mono);
+  font-size: var(--fl-fs-sm);
+  font-variant-ligatures: none;
+}
+
+/* Tabular figures so a column of sizes lines up digit for digit. Without this, `18.3 GB` and
+ * `1.1 GB` have different widths and a table of them reads as ragged. */
+.fl-num,
+.fl-stat__number,
+.fl-value__text {
+  font-variant-numeric: tabular-nums;
+}
+
+.fl-muted {
+  color: var(--fl-text-muted);
+}
+
+.fl-dim {
+  color: var(--fl-text-dim);
+}
+
+.fl-tone--ok {
+  color: var(--fl-success);
+}
+.fl-tone--warn {
+  color: var(--fl-warning);
+}
+.fl-tone--bad {
+  color: var(--fl-error);
+}
+.fl-tone--muted {
+  color: var(--fl-text-dim);
+}
+
+/* ================================================================================================
+ * The window frame
+ *
+ * A three-row grid: title strip across the top, sidebar + screen in the middle, status bar at the
+ * bottom. The middle row is the only one that can grow, and inside it only .fl-screen__body
+ * scrolls. This is what makes the sidebar and the screen header immovable.
+ * ============================================================================================= */
+
+.fl-app {
+  display: grid;
+  grid-template-columns: var(--fl-sidebar-w) minmax(0, 1fr);
+  grid-template-rows: var(--fl-titlebar-h) minmax(0, 1fr) var(--fl-statusbar-h);
+  grid-template-areas:
+    "title  title"
+    "side   screen"
+    "status status";
+  height: 100vh;
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Title strip
+ *
+ * Not a fake title bar: the OS still draws the window's own decorations and owns dragging, close
+ * and the system menu. This is an application header inside the client area — a place for the
+ * wordmark and the one fact that is true on every screen (is a model serving right now).
+ * --------------------------------------------------------------------------------------------- */
+
+.fl-titlebar {
+  grid-area: title;
+  display: flex;
+  align-items: center;
+  gap: var(--fl-space-3);
+  padding: 0 var(--fl-space-3);
+  background: var(--fl-bg-chrome);
+  border-bottom: 1px solid var(--fl-line-hairline);
+}
+
+.fl-wordmark {
+  font-size: var(--fl-fs-sm);
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--fl-foreground);
+}
+
+.fl-wordmark__mark {
+  color: var(--fl-accent);
+}
+
+.fl-titlebar__spacer {
+  flex: 1;
+}
+
+/* The server indicator. A dot plus words — never a dot alone: a colour-only status is unreadable
+ * to a colourblind user and ambiguous to everyone else ("is green good, or is green idle?"). */
+.fl-server-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fl-space-2);
+  font-size: var(--fl-fs-sm);
+  color: var(--fl-text-muted);
+}
+
+.fl-server-state__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fl-text-dim);
+  flex: none;
+}
+
+/* The states are `SessionState` from src-tauri/src/events.rs, verbatim. The dim default above
+ * covers idle / stopping / unknown, which is right: those are all "there is nothing serving", and
+ * only the three below are worth a colour. `stopped` gets the warning colour rather than the dim
+ * default because it means the server died on its own, which is a thing to look into — and it is
+ * exactly the state a dim dot would let someone walk past. */
+.fl-server-state[data-state="ready"] .fl-server-state__dot {
+  background: var(--fl-success);
+}
+.fl-server-state[data-state="starting"] .fl-server-state__dot {
+  background: var(--fl-warning);
+}
+.fl-server-state[data-state="stopped"] .fl-server-state__dot {
+  background: var(--fl-warning);
+}
+.fl-server-state[data-state="failed"] .fl-server-state__dot {
+  background: var(--fl-error);
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Sidebar — persistent, and made of real links
+ * --------------------------------------------------------------------------------------------- */
+
+.fl-sidebar {
+  grid-area: side;
+  background: var(--fl-bg-chrome);
+  border-right: 1px solid var(--fl-line-hairline);
+  display: flex;
+  flex-direction: column;
+  padding: var(--fl-space-3) var(--fl-space-2);
+  gap: var(--fl-space-1);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.fl-nav__group-label {
+  font-size: var(--fl-fs-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.09em;
+  color: var(--fl-text-dim);
+  padding: var(--fl-space-3) var(--fl-space-2) var(--fl-space-1);
+}
+
+.fl-nav__item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--fl-space-2);
+  padding: 5px var(--fl-space-2);
+  border-radius: var(--fl-radius-sm);
+  color: var(--fl-text-muted);
+  text-decoration: none;
+  font-size: var(--fl-fs);
+  border: 1px solid transparent;
+  transition: background var(--fl-dur-fast) var(--fl-ease), color var(--fl-dur-fast) var(--fl-ease);
+}
+
+.fl-nav__item:hover {
+  background: var(--fl-bg-hover);
+  color: var(--fl-text);
+}
+
+/* `aria-current="page"` is the state, and the style hangs off it — so the visual and the
+ * accessible state cannot disagree, because there is only one of them. */
+.fl-nav__item[aria-current="page"] {
+  background: var(--fl-bg-active);
+  color: var(--fl-foreground);
+  border-color: color-mix(in srgb, var(--fl-accent) 30%, transparent);
+}
+
+.fl-nav__key {
+  margin-left: auto;
+  font-family: var(--fl-font-mono);
+  font-size: var(--fl-fs-xs);
+  color: var(--fl-text-dim);
+}
+
+.fl-nav__item[aria-current="page"] .fl-nav__key {
+  color: color-mix(in srgb, var(--fl-accent) 75%, var(--fl-foreground));
+}
+
+.fl-sidebar__foot {
+  margin-top: auto;
+  padding: var(--fl-space-3) var(--fl-space-2) var(--fl-space-1);
+  font-size: var(--fl-fs-xs);
+  color: var(--fl-text-dim);
+  border-top: 1px solid var(--fl-line-hairline);
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Screen: an immovable header and one scrolling body
+ * --------------------------------------------------------------------------------------------- */
+
+.fl-screen {
+  grid-area: screen;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  background: var(--fl-bg);
+}
+
+.fl-screen__header {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--fl-space-4);
+  padding: var(--fl-space-4) var(--fl-space-5) var(--fl-space-3);
+  border-bottom: 1px solid var(--fl-line-hairline);
+}
+
+.fl-screen__title {
+  font-size: var(--fl-fs-lg);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.fl-screen__subtitle {
+  font-size: var(--fl-fs-sm);
+  color: var(--fl-text-muted);
+  margin-top: 2px;
+}
+
+.fl-screen__actions {
+  margin-left: auto;
+  display: flex;
+  gap: var(--fl-space-2);
+  align-items: center;
+}
+
+/* THE one scrolling region in the window. `overscroll-behavior: contain` keeps a wheel that has
+ * hit the end here instead of passing it to the frame. */
+.fl-screen__body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--fl-space-5);
+  user-select: text;
+}
+
+.fl-screen__inner {
+  max-width: var(--fl-content-max);
+}
+
+/* One per mounted screen, created by router.js — see the note there about why a screen is never
+ * handed the outlet itself. The vertical rhythm lives here rather than on the outlet so that a
+ * screen's own top-level sections are what the gap falls between; putting it on the outlet would
+ * space the panes from each other, of which there is only ever one. */
+.fl-pane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fl-space-5);
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Status bar
+ * --------------------------------------------------------------------------------------------- */
+
+.fl-statusbar {
+  grid-area: status;
+  display: flex;
+  align-items: center;
+  gap: var(--fl-space-3);
+  padding: 0 var(--fl-space-3);
+  background: var(--fl-bg-chrome);
+  border-top: 1px solid var(--fl-line-hairline);
+  font-size: var(--fl-fs-xs);
+  color: var(--fl-text-dim);
+}
+
+.fl-statusbar__spacer {
+  flex: 1;
+}
+
+.fl-statusbar kbd {
+  font-family: var(--fl-font-mono);
+  font-size: var(--fl-fs-xs);
+  color: var(--fl-text-muted);
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Layout primitives used by screens
+ * --------------------------------------------------------------------------------------------- */
+
+.fl-row {
+  display: flex;
+  align-items: center;
+  gap: var(--fl-space-2);
+  flex-wrap: wrap;
+}
+
+.fl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--fl-space-3);
+}
+
+.fl-caption {
+  font-size: var(--fl-fs-sm);
+  color: var(--fl-text-muted);
+  max-width: 68ch;
+}
+
+/* Narrow windows: the sidebar loses its labels' breathing room before anything else does, and the
+ * content padding tightens. The sidebar never collapses to a hamburger — a persistent sidebar is
+ * one of the two things that make this read as an application rather than a page, and a window
+ * narrow enough to need a drawer is a window the user has deliberately made too small. */
+@media (max-width: 860px) {
+  :root {
+    --fl-sidebar-w: 156px;
+  }
+  .fl-screen__body,
+  .fl-screen__header {
+    padding-left: var(--fl-space-4);
+    padding-right: var(--fl-space-4);
+  }
+}

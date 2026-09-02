@@ -1,0 +1,839 @@
+/* components.css — the visual half of lib/components.js.
+ *
+ * One rule, same as layout.css: **no hex literals**. Every colour is a token from the generated
+ * tokens.css or a color-mix() over one. If a component needs a shade that cannot be expressed that
+ * way, the shade is wrong or theme.py is missing a role — those are the only two possibilities, and
+ * both are fixed upstream.
+ *
+ * Class names are `fl-<component>` with `__element` and `--modifier`, matching the constructor
+ * names in components.js one-to-one so a node in the devtools inspector names the function that
+ * made it. State that the DOM already expresses (`[aria-current]`, `[disabled]`, `[open]`,
+ * `[data-verdict]`) is styled from that attribute rather than from a parallel `is-` class, so the
+ * accessible state and the visible state cannot drift apart.
+ */
+
+/* ================================================================================================
+ * Buttons
+ *
+ * Real <button>s. 26px tall — desktop-dense, not the 44px touch target a phone needs. The hover
+ * transition is colour only, 80 ms; nothing here moves, grows, or lifts on hover, because a button
+ * that moves under the cursor is a button that can be missed.
+ * ============================================================================================= */
+
+.fl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  font-family: inherit;
+  font-size: var(--fl-fs);
+  line-height: 1;
+  color: var(--fl-text);
+  background: var(--fl-bg-raised);
+  border: 1px solid var(--fl-line);
+  border-radius: var(--fl-radius-sm);
+  cursor: default;
+  white-space: nowrap;
+  transition: background var(--fl-dur-fast) var(--fl-ease), border-color var(--fl-dur-fast) var(--fl-ease),
+    color var(--fl-dur-fast) var(--fl-ease);
+}
+
+.fl-btn:hover:not(:disabled) {
+  background: var(--fl-bg-hover);
+  border-color: var(--fl-line-strong);
+}
+
+.fl-btn:active:not(:disabled) {
+  background: var(--fl-bg-active);
+}
+
+.fl-btn:disabled {
+  color: var(--fl-text-dim);
+  background: var(--fl-bg-panel);
+  border-color: var(--fl-line-hairline);
+  /* No `cursor: not-allowed`: the "no entry" cursor reads as a system-level refusal. A disabled
+   * control in this app means "not yet", and its title says which precondition is missing. */
+}
+
+.fl-btn--primary {
+  color: var(--fl-background);
+  background: var(--fl-accent);
+  border-color: var(--fl-accent);
+  font-weight: 600;
+}
+
+.fl-btn--primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--fl-accent) 88%, var(--fl-foreground));
+  border-color: color-mix(in srgb, var(--fl-accent) 88%, var(--fl-foreground));
+}
+
+.fl-btn--quiet {
+  background: transparent;
+  border-color: transparent;
+  color: var(--fl-text-muted);
+}
+
+.fl-btn--quiet:hover:not(:disabled) {
+  background: var(--fl-bg-hover);
+  border-color: var(--fl-line-hairline);
+  color: var(--fl-text);
+}
+
+/* Destructive. Outlined rather than filled: a solid red button is the most eye-catching thing on
+ * the screen, and the most eye-catching thing on the screen should not be the one that deletes an
+ * 18 GB download. It is unmistakable when you look at it and does not shout when you do not. */
+.fl-btn--danger {
+  color: var(--fl-error);
+  background: var(--fl-tint-error);
+  border-color: color-mix(in srgb, var(--fl-error) 45%, transparent);
+}
+
+.fl-btn--danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--fl-error) 22%, var(--fl-background));
+  border-color: var(--fl-error);
+}
+
+.fl-btn svg {
+  fill: currentColor;
+  flex: none;
+}
+
+/* ================================================================================================
+ * The estimated badge
+ *
+ * The most important three pixels in the app, and deliberately the quietest. It sits next to a
+ * number on nearly every screen; a badge loud enough to argue with the number is a badge people
+ * learn to stop seeing, and then a prior reads as a measurement again.
+ *
+ * Warning-hued because that is what it means — proceed, but know what you are looking at — and
+ * outlined rather than filled so it reads as an annotation on the number rather than as a second
+ * value beside it.
+ * ============================================================================================= */
+
+.fl-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 14px;
+  padding: 0 4px;
+  border-radius: 2px;
+  font-size: var(--fl-fs-xs);
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  vertical-align: 2px;
+  cursor: help;
+}
+
+.fl-badge--estimated {
+  color: var(--fl-warning);
+  background: var(--fl-tint-warning);
+  border: 1px solid color-mix(in srgb, var(--fl-warning) 35%, transparent);
+}
+
+/* ================================================================================================
+ * Values and stat tiles
+ * ============================================================================================= */
+
+.fl-value {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.fl-value__label {
+  font-size: var(--fl-fs-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--fl-text-dim);
+}
+
+.fl-value__body {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fl-value__text {
+  font-size: var(--fl-fs-md);
+  overflow-wrap: anywhere;
+}
+
+.fl-value__hint {
+  font-size: var(--fl-fs-xs);
+  color: var(--fl-text-muted);
+}
+
+.fl-stat {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fl-space-1);
+  padding: var(--fl-space-3);
+  background: var(--fl-bg-panel);
+  border: 1px solid var(--fl-line-hairline);
+  border-radius: var(--fl-radius);
+  min-width: 0;
+}
+
+.fl-stat__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: space-between;
+}
+
+.fl-stat__label {
+  font-size: var(--fl-fs-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--fl-text-dim);
+}
+
+.fl-stat__value {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+}
+
+.fl-stat__number {
+  font-size: var(--fl-fs-xl);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: currentColor;
+  overflow-wrap: anywhere;
+}
+
+.fl-stat__unit {
+  font-size: var(--fl-fs-sm);
+  color: var(--fl-text-dim);
+}
+
+.fl-stat__hint {
+  font-size: var(--fl-fs-xs);
+  color: var(--fl-text-muted);
+}
+
+/* ================================================================================================
+ * Fit verdict pill
+ *
+ * Colour AND a word AND a dot — never colour alone. `data-verdict` is on the element so the state
+ * is inspectable and greppable, and so the styling hangs off the same attribute a test would read.
+ * ============================================================================================= */
+
+.fl-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 10px;
+  font-size: var(--fl-fs-sm);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+
+.fl-pill__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.fl-pill--ok {
+  color: var(--fl-success);
+  background: var(--fl-tint-success);
+  border-color: color-mix(in srgb, var(--fl-success) 32%, transparent);
+}
+
+.fl-pill--warn {
+  color: var(--fl-warning);
+  background: var(--fl-tint-warning);
+  border-color: color-mix(in srgb, var(--fl-warning) 32%, transparent);
+}
+
+.fl-pill--bad {
+  color: var(--fl-error);
+  background: var(--fl-tint-error);
+  border-color: color-mix(in srgb, var(--fl-error) 32%, transparent);
+}
+
+.fl-pill--muted {
+  color: var(--fl-text-dim);
+  background: var(--fl-tint-dim);
+  border-color: color-mix(in srgb, var(--fl-dim) 32%, transparent);
+}
+
+.fl-pill-group {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fl-space-2);
+  font-size: var(--fl-fs-sm);
+}
+
+/* ================================================================================================
+ * Panels and tables
+ * ============================================================================================= */
+
+.fl-panel {
+  background: var(--fl-bg-panel);
+  border: 1px solid var(--fl-line-hairline);
+  border-radius: var(--fl-radius);
+  overflow: hidden;
+}
+
+.fl-panel__head {
+  display: flex;
+  align-items: center;
+  gap: var(--fl-space-3);
+  padding: var(--fl-space-3) var(--fl-space-4);
+  border-bottom: 1px solid var(--fl-line-hairline);
+  background: color-mix(in srgb, var(--fl-bg-panel) 70%, var(--fl-border));
+}
+
+.fl-panel__titles {
+  min-width: 0;
+}
+
+.fl-panel__title {
+  font-size: var(--fl-fs-md);
+  font-weight: 600;
+}
+
+.fl-panel__subtitle {
+  font-size: var(--fl-fs-sm);
+  color: var(--fl-text-muted);
+}
+
+.fl-panel__actions {
+  margin-left: auto;
+  display: flex;
+  gap: var(--fl-space-2);
+  flex: none;
+}
+
+.fl-panel__body {
+  padding: var(--fl-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--fl-space-4);
+}
+
+.fl-panel--dense .fl-panel__body {
+  padding: var(--fl-space-2);
+  gap: var(--fl-space-2);
+}
+
+/* A wide table scrolls inside its own box rather than widening the window. The frame must never
+ * scroll horizontally; see layout.css. */
+.fl-table-wrap {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.fl-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fl-fs);
+}
+
+.fl-table caption {
+  text-align: left;
+  font-size: var(--fl-fs-sm);
+  color: var(--fl-text-muted);
+  padding-bottom: var(--fl-space-2);
+}
+
+.fl-table th {
+  text-align: left;
+  font-size: var(--fl-fs-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  font-weight: 500;
+  color: var(--fl-text-dim);
+  padding: 0 var(--fl-space-3) var(--fl-space-2);
+  border-bottom: 1px solid var(--fl-line);
+  white-space: nowrap;
+}
+
+.fl-table td {
+  padding: 6px var(--fl-space-3);
+  border-bottom: 1px solid var(--fl-line-hairline);
+  vertical-align: middle;
+}
+
+.fl-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.fl-table tbody tr:hover td {
+  background: var(--fl-bg-hover);
+}
+
+.fl-table th.fl-num,
+.fl-table td.fl-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ================================================================================================
+ * Copy field
+ * ============================================================================================= */
+
+.fl-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fl-space-1);
+  min-width: 0;
+}
+
+.fl-copy__label {
+  font-size: var(--fl-fs-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--fl-text-dim);
+}
+
+.fl-copy__row {
+  display: flex;
+  align-items: stretch;
+  gap: var(--fl-space-1);
+  min-width: 0;
+}
+
+.fl-copy__value {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 5px var(--fl-space-2);
+  background: var(--fl-bg-sunken);
+  color: var(--fl-text);
+  border: 1px solid var(--fl-line-hairline);
+  border-radius: var(--fl-radius-sm);
+  font-family: var(--fl-font-mono);
+  font-size: var(--fl-fs-sm);
+  user-select: text;
+}
+
+.fl-copy__value--block {
+  max-height: 210px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre;
+  line-height: 1.5;
+}
+
+.fl-copy__btn {
+  flex: none;
+  height: auto;
+  align-self: stretch;
+}
+
+.fl-copy__btn.is-ok {
+  color: var(--fl-success);
+}
+
+.fl-copy__btn.is-bad {
+  color: var(--fl-error);
+}
+
+.fl-copy__hint {
+  font-size: var(--fl-fs-xs);
+  color: var(--fl-text-muted);
+}
+
+/* A secret shown once. Bordered in the accent so it is visibly the thing to act on before leaving
+ * the screen — the key screen cannot show it again, and the styling should say so before the
+ * sentence underneath has to. */
+.fl-copy--secret .fl-copy__value {
+  border-color: color-mix(in srgb, var(--fl-accent) 50%, transparent);
+  background: color-mix(in srgb, var(--fl-accent) 8%, var(--fl-bg-sunken));
+}
+
+/* ================================================================================================
+ * Progress
+ * ============================================================================================= */
+
+.fl-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.fl-progress__row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--fl-space-3);
+  font-size: var(--fl-fs-sm);
+}
+
+.fl-progress__label {
+  color: var(--fl-text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.fl-progress__detail {
+  margin-left: auto;
+  color: var(--fl-text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.fl-progress__track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--fl-bg-sunken);
+  border: 1px solid var(--fl-line-hairline);
+  overflow: hidden;
+}
+
+.fl-progress__fill {
+  height: 100%;
+  width: 0;
+  background: var(--fl-accent);
+  transition: width var(--fl-dur) var(--fl-ease);
+}
+
+/* Indeterminate: a slow shimmer that stays put, not a bar that marches left to right. A moving bar
+ * is a claim about progress; a shimmer is a claim about being alive, which is the only claim we can
+ * make when the total is unknown. 1.4 s is one cycle — slow enough not to nag during a 20-minute
+ * download, fast enough to look responsive. */
+.fl-progress.is-indeterminate .fl-progress__fill {
+  width: 100%;
+  transition: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--fl-tint-accent) 35%,
+    var(--fl-accent) 50%,
+    var(--fl-tint-accent) 65%,
+    transparent 100%
+  );
+  background-size: 220% 100%;
+  animation: fl-shimmer 1.4s linear infinite;
+}
+
+@keyframes fl-shimmer {
+  from {
+    background-position: 120% 0;
+  }
+  to {
+    background-position: -120% 0;
+  }
+}
+
+/* ================================================================================================
+ * Log pane
+ * ============================================================================================= */
+
+.fl-log {
+  position: relative;
+  border: 1px solid var(--fl-line-hairline);
+  border-radius: var(--fl-radius);
+  background: var(--fl-bg-sunken);
+  overflow: hidden;
+}
+
+.fl-log__body {
+  height: 260px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: var(--fl-space-2);
+  font-family: var(--fl-font-mono);
+  font-size: var(--fl-fs-sm);
+  line-height: 1.55;
+  user-select: text;
+}
+
+.fl-log__line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--fl-text-muted);
+}
+
+/* stderr is where the fleet's CLI writes progress, not only errors — so it is tinted, not alarmed.
+ * Colouring it error-red would make a normal llama.cpp build look like a catastrophe. */
+.fl-log__line--stderr {
+  color: var(--fl-warning);
+}
+
+/* Shown when the user has scrolled up: following is paused, and the pane says so rather than
+ * silently yanking them back to the bottom on the next line. */
+.fl-log::after {
+  content: "paused — scroll to the end to follow again";
+  position: absolute;
+  right: var(--fl-space-2);
+  bottom: var(--fl-space-2);
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: var(--fl-fs-xs);
+  color: var(--fl-background);
+  background: var(--fl-warning);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--fl-dur) var(--fl-ease);
+}
+
+.fl-log.is-detached::after {
+  opacity: 1;
+}
+
+/* ================================================================================================
+ * Empty state, busy line
+ * ============================================================================================= */
+
+.fl-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--fl-space-2);
+  padding: var(--fl-space-6) var(--fl-space-4);
+  text-align: center;
+  border: 1px dashed var(--fl-line);
+  border-radius: var(--fl-radius);
+  background: color-mix(in srgb, var(--fl-bg-panel) 60%, transparent);
+}
+
+.fl-empty--compact {
+  padding: var(--fl-space-4);
+}
+
+.fl-empty__title {
+  font-size: var(--fl-fs-md);
+  color: var(--fl-text);
+}
+
+.fl-empty__body {
+  font-size: var(--fl-fs-sm);
+  color: var(--fl-text-muted);
+  max-width: 52ch;
+}
+
+.fl-empty__actions {
+  display: flex;
+  gap: var(--fl-space-2);
+  margin-top: var(--fl-space-1);
+}
+
+.fl-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--fl-space-2);
+  font-size: var(--fl-fs-sm);
+  color: var(--fl-text-muted);
+}
+
+.fl-busy__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fl-accent);
+  animation: fl-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes fl-pulse {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* ================================================================================================
+ * Error notice
+ *
+ * The headline is a sentence Rust wrote for a person. The raw text is in a collapsed <details>,
+ * because it is exactly what a bug report needs and exactly what the user should not be handed
+ * first. The code line at the bottom is small and dim on purpose: it is for whoever reads the
+ * screenshot, not for whoever took it.
+ * ============================================================================================= */
+
+.fl-error {
+  border: 1px solid color-mix(in srgb, var(--fl-error) 40%, transparent);
+  background: var(--fl-tint-error);
+  border-radius: var(--fl-radius);
+  padding: var(--fl-space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--fl-space-2);
+}
+
+.fl-error--compact {
+  padding: var(--fl-space-2) var(--fl-space-3);
+}
+
+.fl-error__head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--fl-space-3);
+}
+
+.fl-error__mark {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  margin-top: 1px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: var(--fl-fs-sm);
+  font-weight: 700;
+  color: var(--fl-background);
+  background: var(--fl-error);
+}
+
+.fl-error__text {
+  min-width: 0;
+  flex: 1;
+}
+
+.fl-error__message {
+  color: var(--fl-text);
+  overflow-wrap: anywhere;
+}
+
+.fl-error__hint {
+  font-size: var(--fl-fs-sm);
+  color: var(--fl-text-muted);
+  margin-top: 2px;
+}
+
+.fl-error__details summary {
+  font-size: var(--fl-fs-sm);
+  color: var(--fl-text-muted);
+  cursor: default;
+  padding: 2px 0;
+  width: fit-content;
+}
+
+.fl-error__details summary:hover {
+  color: var(--fl-text);
+}
+
+.fl-error__details[open] summary {
+  margin-bottom: var(--fl-space-2);
+}
+
+.fl-error__code {
+  font-family: var(--fl-font-mono);
+  font-size: var(--fl-fs-xs);
+  color: var(--fl-text-dim);
+  user-select: text;
+}
+
+/* ================================================================================================
+ * Confirm dialog
+ * ============================================================================================= */
+
+.fl-dialog {
+  padding: 0;
+  border: 1px solid var(--fl-line);
+  border-radius: var(--fl-radius-lg);
+  background: var(--fl-bg-raised);
+  color: var(--fl-text);
+  max-width: 420px;
+  box-shadow: 0 12px 34px rgb(0 0 0 / 0.5);
+}
+
+.fl-dialog::backdrop {
+  background: rgb(0 0 0 / 0.5);
+}
+
+.fl-dialog__form {
+  padding: var(--fl-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--fl-space-3);
+}
+
+.fl-dialog__title {
+  font-size: var(--fl-fs-md);
+  font-weight: 600;
+}
+
+.fl-dialog__body {
+  font-size: var(--fl-fs);
+  color: var(--fl-text-muted);
+}
+
+.fl-dialog__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--fl-space-2);
+  margin-top: var(--fl-space-1);
+}
+
+.fl-dialog--danger {
+  border-color: color-mix(in srgb, var(--fl-error) 45%, var(--fl-line));
+}
+
+/* ================================================================================================
+ * Styleguide (the #/styleguide route only)
+ * ============================================================================================= */
+
+.fl-sg__section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fl-space-3);
+}
+
+.fl-sg__specimens {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--fl-space-3);
+}
+
+.fl-sg__note {
+  font-size: var(--fl-fs-sm);
+  color: var(--fl-text-muted);
+  max-width: 74ch;
+  border-left: 2px solid var(--fl-line);
+  padding-left: var(--fl-space-3);
+}
+
+.fl-sg__swatches {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: var(--fl-space-2);
+}
+
+.fl-sg__swatch {
+  display: flex;
+  align-items: center;
+  gap: var(--fl-space-2);
+  padding: var(--fl-space-2);
+  border: 1px solid var(--fl-line-hairline);
+  border-radius: var(--fl-radius-sm);
+  background: var(--fl-bg-panel);
+  font-size: var(--fl-fs-xs);
+}
+
+.fl-sg__chip {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--fl-radius-sm);
+  border: 1px solid var(--fl-line);
+  flex: none;
+}
+
+.fl-sg__swatch-name {
+  font-family: var(--fl-font-mono);
+  color: var(--fl-text);
+}
+
+.fl-sg__swatch-hex {
+  font-family: var(--fl-font-mono);
+  color: var(--fl-text-dim);
+}

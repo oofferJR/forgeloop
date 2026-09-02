@@ -1,0 +1,16 @@
+{
+  "name": "forgeloop-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "ForgeLoop's desktop application. There are no dependencies and no build step: see the comment field below and apps/desktop/README.md.",
+  "//": "THIS FILE INSTALLS NOTHING. It exists to hold the four commands people actually type, so `npm run dev` works the way it does in every other desktop project and nobody has to remember the cargo incantation. There is deliberately no `dependencies` block, no `devDependencies`, no bundler and no framework: the frontend in src/ is plain HTML, CSS and ES modules that Tauri serves directly, which removes an entire class of toolchain fragility and keeps the shipped app readable. `npm install` here is a no-op and is not required for anything. If a future change adds a real npm dependency, it also adds a build step, a lockfile and a class of failure this project does not currently have -- so it should be a decision, not a convenience.",
+  "scripts": {
+    "dev": "cargo tauri dev --features tauri-app",
+    "build": "cargo tauri build --features tauri-app",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "lint": "cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --features tauri-app -- -D warnings",
+    "fmt": "cargo fmt --manifest-path src-tauri/Cargo.toml",
+    "icons": "python tools/make_icons.py"
+  }
+}

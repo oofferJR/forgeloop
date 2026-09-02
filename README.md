@@ -388,6 +388,28 @@ The runtime installer and the setup conversation — the backend decision table,
 confirmation gate, the progress state machine and the honest "what breaks with a small model"
 section: **[docs/SETUP_ASSISTANT.md](./docs/SETUP_ASSISTANT.md)**.
 
+### The desktop app — the same fleet, in a window
+
+`apps/desktop/` is a Tauri application: a native window that profiles the machine, ranks the models
+it can run, shows the plan before anything downloads, starts the server and talks to it.
+
+```
+python packaging/build_desktop_gui.py     # -> ForgeLoop_0.1.0_x64-setup.exe   (2.4 MiB)
+cd apps/desktop && npm run dev            # develop against the live window
+```
+
+**It is a view, not a second implementation.** Every number on every screen comes out of
+`forgeloop fleet <command> --json`; the Rust layer spawns the CLI and renders what comes back. It
+computes no memory footprint, ranks no model, handles no key — so anything the CLI cannot do, the
+app cannot either, and that is the trade being made on purpose. The frontend is plain HTML, CSS and
+ES modules with no bundler and no build step. Windows is the only tested target; Python is still
+required, because the fleet *is* Python.
+
+The build script checks its prerequisites first and then **verifies the installer instead of
+trusting the exit code** — a Tauri build can compile cleanly, produce an installer, and ship a
+window that opens blank. Full guide, including the architecture diagram, the security posture and
+what a green build still does not prove: **[docs/DESKTOP.md](./docs/DESKTOP.md)**.
+
 ## Generate — synthetic bug-injection tasks
 
 Mint tasks by *breaking* a repo that already passes. Point `generate` at a passing source
@@ -702,6 +724,7 @@ forgeloop/
 │   ├── training/              # format, train_lora, model_registry, eval_gate
 │   └── storage/               # store.py (trajectory + dataset export)
 ├── scripts/                   # forgeloop_ml.py (torch-first shim), setup_gpu_training.ps1
-├── docs/                      # GPU_RUNBOOK.md, LOCAL_FLEET.md, TRAIN_ON_GPU.md, TRAIN_DEFERRED.md
+├── apps/desktop/              # the Tauri desktop app: src/ (no-build frontend), src-tauri/ (bridge)
+├── docs/                      # GPU_RUNBOOK.md, LOCAL_FLEET.md, DESKTOP.md, TRAIN_ON_GPU.md, TRAIN_DEFERRED.md
 └── tests/                     # standalone: python tests/test_*.py  (12 files)
 ```
